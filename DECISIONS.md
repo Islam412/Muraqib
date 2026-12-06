@@ -5,3 +5,10 @@
 - 2026-12-06: Keep generated `Product Cards` as an additional sheet in the same exported workbook, plus `ملخص الفحص`/`Issues`/`Products` for review.
 - 2026-12-06: Store `excel_path` in `batches` and `sheet_name`/original `row_index` in `products` so issues map back to the exact uploaded row; add lightweight SQLite migrations for existing DBs.
 - 2026-12-06: During reruns preserve ingest mapping/metadata in `batches.summary_json` (merge analysis results instead of overwriting whole summary).
+- 2026-12-07: New findings pipeline replaces ad-hoc issue dicts; `findings` table is the only source for UI, CSV and Excel. Types come from `app/types.json`; unknown detector output maps to `OTHER`.
+- 2026-12-07: Column mapping is auto-detected and exposed for confirmation/override before analysis (`POST /api/batches/{id}/mapping`); re-ingest deletes and rebuilds products/findings for the batch only.
+- 2026-12-07: Technical failures are recorded as `not_checked` reason codes (`text_ai_no_key`, `vision_no_key`, `market_price_no_key`, `*_disabled`) and never become findings; provider details stay out of UI/export text.
+- 2026-12-07: Image filenames group by base SKU with `_N` variants; original uploaded workbook is loaded only for read and report sheets are appended, never editing existing cells.
+- 2026-12-07: Analysis runs as a background job with SSE progress and polling fallback; AI calls are parallel per product with two-pass vision (blind describe → compare) plus an auditor pass.
+- 2026-12-07: Golden files live under `tests/golden/` and are read only by `app/evaluate.py`; a test enforces detectors never reference golden data. Evaluation matches by (sku, type) then (sku, field).
+- 2026-12-07: UI is a dependency-free SPA with AR/EN strings in `static/i18n.js`, RTL/LTR and light/dark persisted in localStorage, Amiri for Arabic; keys/thresholds shown masked/read-only in Settings.

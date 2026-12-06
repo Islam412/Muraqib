@@ -1,0 +1,24 @@
+sku,field,type,severity,description
+SCST1000,name_ar,MISSING_SPACE,low,Missing space between the Arabic word and the Latin brand
+SCST1001,name_ar,MISSING_SPACE,low,Missing space between the Arabic word and the Latin brand
+SCST1002,name_ar,MISSING_SPACE,low,Missing space between the Arabic word and the Latin brand
+SCST1003,name_ar,MISSING_SPACE,low,Missing space between the Arabic word and the Latin brand
+SCST1004,name_ar,MISSING_SPACE,low,Missing space between the Arabic word and the Latin brand
+SCST1017,name_ar,MISSING_SPACE,low,Mixed Arabic/Latin without a space in the Arabic name
+SCST1018,name_ar,MISSING_SPACE,low,Size is attached to the Arabic word without a space
+SCST1000,desc_en,BRAND_SPELLING,medium,Brand spelled BIKKIMBERGS in the name and BIKKEMBERGS in the description
+SCST1003,desc_en,BRAND_SPELLING,medium,Brand spelled BIKKIMBERGS in the name and BIKKEMBERGS in the description
+SCST1024,desc_en,BRAND_SPELLING,medium,Name says TRUCKSUIT while the description says tracksuit
+SCST1025,desc_en,BRAND_SPELLING,medium,Name says TRUCKSUIT while the description says tracksuit
+SCST1026,desc_en,BRAND_SPELLING,medium,Name says TRUCKSUIT while the description says tracksuit
+SCST1004,desc_en,BRAND_MISMATCH,high,Name is DSQ but the description talks about BIKKEMBERGS
+SCST1004,desc_en,COLOR_MISMATCH,high,Name says black but the description says yellow
+SCST1005,desc_en,BRAND_MISMATCH,high,Name is PAUL&SHARK but the description talks about DSQ
+SCST1005,desc_en,COLOR_MISMATCH,high,Name says blue but the description says black
+SCST1019,name_en,DUPLICATE_WORD,low,The word Size is repeated in the English name
+SCST1020,name,SIZE_MISMATCH,high,English name lists sizes l and xl while the Arabic name says xxl
+SCST1023,image,IMG_MISSING,high,No image file for this product
+SCST1024,image,IMG_MISSING,high,No image file for this product
+SCST1025,image,IMG_MISSING,high,No image file for this product
+SCST1026,image,IMG_MISSING,high,No image file for this product
+SCST1027,image,IMG_MISSING,high,No image file for this product

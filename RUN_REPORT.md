@@ -1,0 +1,99 @@
+# RUN REPORT
+
+Latest run: 2026-12-07 (phases B→H).
+
+## Summary
+All phases A→H implemented and verified locally. `pytest` 16/16, `python -m app.selftest`
+21/21, live upload (Excel + images ZIP) → mapping → analyze → review → evaluate →
+export smoke-tested over HTTP. No valid provider keys were available, so AI/vision/search
+paths were verified only through the `Not checked` (missing-key) behaviour; live-provider
+calls remain unverified (keys leaked earlier must be rotated).
+
+## File-by-file changes
+- `app/ingest.py` — robust header/sheet/start-row detection; `detect_mapping` with
+  confidence; safe formula evaluation; `price/sale_price/has_sale/extra/formulas/row_hash`;
+  `_1`/`_2` image grouping via `index_images`/`images_for_product`; `mapping_override`
+  + `ncols` validation in `read_excel`.
+- `app/db.py` — `findings` + `evaluations` tables, migrations, dedupe-aware `add_finding`,
+  `get_findings`, content-hash cache helpers.
+- `app/types.json` / `app/findings.py` — fixed taxonomy, `validate_type`,
+  `normalize_finding`, `product_status` (`OK|Fix|Needs review|Not checked`),
+  EN/AR labels, field labels.
+- `app/providers.py` — provider chains (text/vision/search), circuit breaker
+  (3 failures / 300 s), typed `ProviderError(kind, code)`, `llm_health`,
+  `llm_json`, `search_market`, `search_images`, `circuits_snapshot`; keys sent in
+  headers, never in URLs; no HTML scraping.
+- `app/checks_images.py` — `image_stats` (dimensions, format, aspect, size, blur,
+  white-background ratio, corrupt) and `check_image(path, reference)` returning
+  `(type, severity, field, description, fix)` without `getdata()` deprecation.
+- `app/detectors.py` — layer 1 within-row (required fields, missing spaces, repeated
+  words, AR/Latin boundaries, bidi/punctuation, size/colour, brand spelling vs
+  mismatch, sale consistency); layer 2 cross-row (price outlier/formula outlier,
+  high discount, brand spelling clusters from `name_en`, duplicate/near-duplicate
+  names, generic descriptions, description duplicates); layer 3 local image checks,
+  image↔SKU references, orphans. Generic: no hard-coded SKUs/brands/columns.
+- `app/service.py` — `create_batch` (returns `batch_id`), `_insert_products`,
+  `reingest_batch`, `get_mapping`, `analyze_batch` (delete non-manual findings,
+  rules → image refs → parallel two-pass vision + auditor + market via
+  `ThreadPoolExecutor`, `not_checked` reason codes, low-confidence list),
+  `get_batch_summary`, `get_product_images`, `update_finding`, `add_manual_finding`,
+  `export_findings_csv` (UTF-8 BOM), `export_batch_excel` (Summary, Products,
+  Issues, Prices, Orphans-Missing; original sheet untouched).
+- `app/evaluate.py` — `save_golden`, `list_golden`, `evaluate_batch`
+  (two-pass sku+type then sku+field matching; precision/recall/per-type recall,
+  missed/extra, prior trend persisted to `evaluations`).
+- `app/main.py` — upload (Excel + images + ZIP extraction with zip-slip guard),
+  batch list/detail, mapping get/update, analyze background job, job polling +
+  SSE (`/api/jobs/{id}/events`), product image list/serve, Excel/CSV export,
+  finding PATCH, manual finding, golden save/list, evaluate, settings, index.
+- `app/selftest.py` — `python -m app.selftest` runs the acceptance checklist on a
+  temporary DB/export dir and exits non-zero on failure.
+- `app/static/i18n.js` — complete AR/EN UI strings.
+- `app/static/index.html` — Upload/mapping, Results (+ preview), Review,
+  Evaluate, Settings pages; skip link; Amiri; `dir="rtl"`/`data-theme`.
+- `app/static/app.js` — i18n + persisted AR/EN and light/dark; uploads
+  (files/folder/ZIP), mapping confirmation, SSE progress with polling fallback,
+  results filters/search/sort/thumbnails/image preview, review accept/reject/type
+  edits + missed-finding form, golden save, evaluation report, provider/settings
+  view, recent batches, toasts, skeleton loading.
+- `app/static/styles.css` — theme variables (light/dark + system), responsive
+  mobile-first layout, cards/tables/badges/preview/toast.
+- `tests/conftest.py`, `tests/test_mapping.py`, `tests/test_images.py`,
+  `tests/test_statuses.py`, `tests/test_pipeline.py`, `tests/test_golden.py` —
+  16 tests (mapping, image grouping, statuses, export/original preservation,
+  golden recall, detectors never read golden).
+- `tests/golden/golden_scabali.csv` — 23 curated findings.
+- `requirements.txt` — removed `ddgs`; added `pytest>=8.0.0`.
+- `.gitignore` — added `data/exports/`.
+
+## Verification
+- `pytest -q` → **16 passed**.
+- `py_compile app/*.py` → OK.
+- `python -m app.selftest` → **21/21 PASS**, `ACCEPTANCE CHECKLIST: PASS`:
+  - Scabali 28 products, 28 Arabic names, 23 images linked, 5 missing, 0 orphans,
+    numeric formula-resolved prices.
+  - `_1` suffix grouped under base SKU.
+  - Missing keys → `text_ai_no_key`, `vision_no_key`, `market_price_no_key`;
+    no fake `UNVERIFIED_BRAND`; no raw provider/error text; every finding has
+    evidence + confidence (65/65).
+  - CSV/Excel Issues counts equal findings; CSV UTF-8 BOM; original sheet
+    unchanged (29×39, 0 diffs).
+  - Golden saved; Scabali vs `golden_scabali.csv`: recall 1.0, precision 0.3538,
+    tp/fp/fn = 23/42/0.
+  - Cosmo header row 500, 655 products, SKUs populated, analysis completes.
+  - UI markers: Amiri, RTL/`data-theme`, all five pages, SSE, mapping, i18n, dark CSS.
+  - No API keys in tracked text files; `.env` key values empty.
+- Live HTTP smoke (port 8011): upload Excel + images ZIP → batch 36 (28 products,
+  23 images, 0 orphans); analyze job done (65 findings); export xlsx/csv 200;
+  SSE event received; PATCH finding, manual finding, evaluate (recall 1.0) all OK.
+- Scabali findings by type: MISSING_SPACE 25, BRAND_SPELLING 8, BRAND_MISMATCH 4,
+  COLOR_MISMATCH 2, DUPLICATE_WORD 1, SIZE_MISMATCH 1, OTHER 5,
+  PRICE_FORMULA_OUTLIER 10, ASPECT_OUTLIER 4, IMG_MISSING 5; statuses
+  Fix 8 / Needs review 20.
+
+## Known limits / next
+- Rotate the previously pasted Gemini/Groq keys; no valid keys were configured, so
+  text/vision/search providers and market-price checks were not exercised live.
+- Live AI latency/cost on 655-product Cosmo with real images was not measured.
+- `data/` now holds generated uploads/exports (ignored); DB smoke batch 36 exists
+  locally only.

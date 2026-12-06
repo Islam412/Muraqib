@@ -2,13 +2,13 @@
 
 ## Execution (PROMPT.md A→H)
 - [x] Phase A — Audit (`GAP_REPORT.md`); fixtures copied to `tests/fixtures/`.
-- [ ] Phase B — Ingest (mapping / formula prices / SKU suffix images).
-- [ ] Phase C — Reliability (statuses, providers, single findings source, untouched original).
-- [ ] Phase D — Detection layers.
-- [ ] Phase E — Exports (findings.csv + Excel sheets).
-- [ ] Phase F — Review + golden + evaluate.
-- [ ] Phase G — UI/design.
-- [ ] Phase H — Tests + selftest + Cosmo run.
+- [x] Phase B — Ingest (mapping / formula prices / SKU suffix images).
+- [x] Phase C — Reliability (statuses, providers, single findings source, untouched original).
+- [x] Phase D — Detection layers.
+- [x] Phase E — Exports (findings.csv + Excel sheets).
+- [x] Phase F — Review + golden + evaluate.
+- [x] Phase G — UI/design.
+- [x] Phase H — Tests + selftest + Cosmo run.
 
 ## Done before this session
 - Export preserves original Excel (openpyxl load + annotate) and writes `<original_name>_audited.xlsx`.
@@ -16,13 +16,39 @@
 - DB stores `batches.excel_path`, `products.sheet_name`; ingest stores `sheet_name`/`row_index`.
 - Synthetic tests passed (TEST_RUN.md).
 
-## Bugs queued (see GAP_REPORT.md)
-- P0: name_ar mapping, formula prices, `_1` image suffix, statuses, technical-failure
-  isolation, remove DDGS scraping, untouched original sheet, findings table + CSV.
-- P1: provider health/retry/circuit/fallback, ZIP upload, mapping confirmation, SSE,
-  layered detectors, market prices.
-- P2: review/evaluate/golden, UI redesign, selftest, pytest.
+## Done this session
+- Ingest: `mapping_override`, confidence, safe formula eval, numeric prices, `_1/_2` grouping.
+- Findings single source of truth: `findings` table + `types.json` + `findings.py` statuses.
+- Providers: text/vision/search chains, typed errors, health, circuit breaker, no scraping.
+- Detectors: within-row (names/desc/price/sale/colour/size/brand spelling), cross-row
+  (price/formula outliers, high discount, brand clusters, duplicates/generic desc),
+  local image checks + references + orphans.
+- Service: batch create/reingest/analyze (parallel AI two-pass + auditor + market),
+  not-checked reasons, low-confidence list, summary, image serving, review edits,
+  manual findings, CSV + Excel exports (original preserved).
+- Evaluate: golden save/list, two-pass scoring (precision/recall/per-type/missed/extra/trend).
+- API: Excel/images/ZIP upload, mapping confirm, background analyze job + SSE, exports,
+  PATCH/manual findings, golden, evaluate, settings.
+- UI: Upload/mapping, Results+preview, Review, Evaluate, Settings; AR/EN RTL/LTR,
+  light/dark, Amiri, SSE progress with polling fallback, skeleton loading, toasts.
+- Tests: 16 pytest (mapping/images/statuses/pipeline/golden/no-golden-in-detectors)
+  and `app/selftest.py` (21 checks).
+
+## Verified acceptance
+- Scabali: 28 products, 28 Arabic names, 23 images, 5 missing, 0 orphans; prices numeric.
+- No keys → `Not checked` (`text_ai_no_key`, `vision_no_key`, `market_price_no_key`);
+  no fake `UNVERIFIED_BRAND`; no raw errors; all findings have evidence + confidence.
+- CSV/Excel counts match; UTF-8 BOM; original sheet unchanged (29×39, 0 diffs).
+- Golden Scabali: recall 1.0, precision 0.3538, tp/fp/fn 23/42/0.
+- Cosmo: header row 500, 655 products, SKUs, full no-key analysis completes.
+- API smoke: upload ZIP → mapping → analyze (SSE) → export → PATCH/manual → evaluate.
+- `pytest` 16/16; `python -m app.selftest` 21/21; `py_compile` OK.
+
+## Known limits
+- Previously pasted provider keys are leaked and must be rotated; no live provider test.
+- Cosmo live AI run with 1,153 images not timed/costed.
+- `data/` holds local smoke artifacts (ignored).
 
 ## Next
-Phase B: fix `_header_hints` separators + content validation; safe formula evaluation;
-SKU suffix image matching; verify Scabali gate (28 / 23 / 5 / 0, Name AR populated).
+- Rotate keys, set `.env`, run a small live AI/vision/market pass and re-run evaluate.
+- Optionally tune precision (current extra findings come from broad spelling/price rules).

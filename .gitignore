@@ -7,3 +7,5 @@ data/db/*.sqlite
 data/db/*.db
 data/uploads/
 *.log
+
+data/exports/
