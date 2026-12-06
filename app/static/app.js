@@ -1,346 +1,760 @@
-const i18n = {
-  ar: {
-    appName: "مُراقِب", appSub: "مراجعة جودة المنتجات بالذكاء الاصطناعي",
-    dark: "الوضع الداكن", light: "الوضع الفاتح",
-    eyebrow: "جاهز للفحص",
-    heroTitle: "ارفع ملف الإكسيل والصور، ودَع مُراقِب يكتشف الأخطاء.",
-    heroBody: "يفحص الاسم والوصف بالعربي والإنجليزي، جودة الصورة وصحتها، والسعر مقابل السوق المصري. اسحب الملفات وأفلتها هنا.",
-    excelLabel: "ملف الإكسيل", excelHint: ".xlsx — اسحب وأفلت أو اضغط للاختيار",
-    imagesLabel: "صور المنتجات", imagesHint: "اسم الملف = SKU — اسحب وأفلت أو اختر ملفات/مجلد",
-    pickFolder: "اختيار مجلد صور",
-    uploadBtn: "رفع الملفات", startBtn: "ابدأ الفحص", exportBtn: "تصدير Excel",
-    statusIdle: "الخادم يعمل — جاهز",
-    statusUploading: "جارٍ رفع الملفات...", statusAnalyzing: "جارٍ الفحص (صور + نص + سعر)...",
-    statusDone: "اكتمل الفحص.", statusError: "حدث خطأ: ",
-    statProducts: "المنتجات", statImages: "الصور المرتبطة", statIssues: "المشكلات",
-    resultsTitle: "النتائج", resultsHint: "راجع المشكلات والاقتراحات لكل منتج.",
-    allSev: "كل الخطورة", sevHigh: "عالية", sevMed: "متوسطة", sevLow: "منخفضة",
-    allTypes: "كل الأنواع",
-    thSku: "SKU", thName: "الاسم", thPrice: "السعر", thSeverity: "الخطورة", thType: "النوع", thComment: "التعليق (يشمل فحص الصورة/المطابقة)", thFix: "الحل المقترح",
-    empty: "لا توجد بيانات بعد.",
-    noExcel: "اختر ملف إكسيل أولاً.",
-    batch: "دفعة",
-    products: "منتج",
-    images: "صورة",
-    issues: "مشكلة",
-    selected: "تم اختيار",
-    dropHere: "أفلت الملفات هنا"
-  },
-  en: {
-    appName: "Muraqib", appSub: "AI-powered product quality review",
-    dark: "Dark mode", light: "Light mode",
-    eyebrow: "Ready to review",
-    heroTitle: "Upload your Excel and images. Let Muraqib find the issues.",
-    heroBody: "Checks Arabic/English names and descriptions, image quality and correctness, and price vs. the Egyptian market. Drag & drop files here.",
-    excelLabel: "Excel file", excelHint: ".xlsx — drag & drop or click to choose",
-    imagesLabel: "Product images", imagesHint: "filename = SKU — drag & drop or choose files/folder",
-    pickFolder: "Choose image folder",
-    uploadBtn: "Upload files", startBtn: "Start review", exportBtn: "Export Excel",
-    statusIdle: "Server running — ready",
-    statusUploading: "Uploading files...", statusAnalyzing: "Analyzing (images + text + price)...",
-    statusDone: "Review complete.", statusError: "Error: ",
-    statProducts: "Products", statImages: "Linked images", statIssues: "Issues",
-    resultsTitle: "Results", resultsHint: "Review issues and suggested fixes for each product.",
-    allSev: "All severities", sevHigh: "High", sevMed: "Medium", sevLow: "Low",
-    allTypes: "All types",
-    thSku: "SKU", thName: "Name", thPrice: "Price", thSeverity: "Severity", thType: "Type", thComment: "Comment (incl. image/match check)", thFix: "Suggested fix",
-    empty: "No data yet.",
-    noExcel: "Choose an Excel file first.",
-    batch: "Batch",
-    products: "products",
-    images: "images",
-    issues: "issues",
-    selected: "Selected",
-    dropHere: "Drop files here"
-  }
-};
+const I18N = window.I18N;
+const TYPES = [
+  "IMG_MISSING","IMG_ORPHAN","LOW_RESOLUTION","ASPECT_OUTLIER","FILE_TOO_LARGE","BLUR",
+  "MULTIPLE_ITEMS","GARBLED_TEXT","COLOR_MISMATCH","PRODUCT_TYPE_MISMATCH","BRAND_MISMATCH",
+  "UNVERIFIED_BRAND","BRAND_SPELLING","MISSING_SPACE","DUPLICATE_WORD","SIZE_MISMATCH",
+  "NAME_EN_AR_MISMATCH","DESC_GENERIC","DESC_DUPLICATE","PRICE_FORMULA_OUTLIER","HIGH_DISCOUNT",
+  "SALE_INCONSISTENT","PRICE_ABOVE_MARKET","PRICE_BELOW_MARKET","OTHER"
+];
+const MAPPING_FIELDS = ["sku","name_en","name_ar","desc_en","desc_ar","price","sale_price","has_sale"];
 
 const state = {
   lang: localStorage.getItem("muraqib.lang") || "ar",
   theme: localStorage.getItem("muraqib.theme") || "light",
+  page: "upload",
   excelFile: null,
   imageFiles: [],
   batchId: null,
-  batchData: null
+  batchData: null,
+  mappingData: null,
+  jobSource: null
 };
 
 const $ = (id) => document.getElementById(id);
 
-function t(key) { return (i18n[state.lang] && i18n[state.lang][key]) || key; }
+function t(key) {
+  const pack = I18N[state.lang] || I18N.ar;
+  return pack[key] || I18N.ar[key] || key;
+}
 
-function apply() {
+function esc(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function toast(message, kind) {
+  let el = $("toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "toast";
+    el.className = "toast";
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    document.body.appendChild(el);
+  }
+  el.textContent = message;
+  el.dataset.kind = kind || "info";
+  el.classList.add("show");
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => el.classList.remove("show"), 4200);
+}
+
+function applyI18n() {
+  const isAr = state.lang === "ar";
   document.documentElement.lang = state.lang;
-  document.documentElement.dir = state.lang === "ar" ? "rtl" : "ltr";
+  document.documentElement.dir = isAr ? "rtl" : "ltr";
   document.documentElement.dataset.theme = state.theme;
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const key = el.dataset.i18n;
-    if (key === "dark") el.textContent = state.theme === "dark" ? t("light") : t("dark");
-    else el.textContent = t(key);
+    el.textContent = key === "dark" ? t(state.theme === "dark" ? "light" : "dark") : t(key);
   });
-  $("langBtn").textContent = state.lang === "ar" ? "EN" : "AR";
-  // update dynamic option labels
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+    el.placeholder = t(el.dataset.i18nPlaceholder);
+  });
+  $("langBtn").textContent = isAr ? "EN" : "AR";
   const sev = $("severityFilter");
-  sev.options[0].text = t("allSev"); sev.options[1].text = t("sevHigh"); sev.options[2].text = t("sevMed"); sev.options[3].text = t("sevLow");
-  const tf = $("typeFilter");
-  if (tf.options.length) tf.options[0].text = t("allTypes");
+  if (sev) {
+    sev.options[0].text = t("allSeverities");
+    sev.options[1].text = t("sevHigh");
+    sev.options[2].text = t("sevMed");
+    sev.options[3].text = t("sevLow");
+  }
+  const sf = $("statusFilter");
+  if (sf) {
+    sf.options[0].text = t("allStatuses");
+    sf.options[1].value = "OK"; sf.options[1].text = t("ok");
+    sf.options[2].value = "Fix"; sf.options[2].text = t("fix");
+    sf.options[3].value = "Needs review"; sf.options[3].text = t("needsReview");
+    sf.options[4].value = "Not checked"; sf.options[4].text = t("notChecked");
+  }
+  const typeSel = $("typeFilter");
+  if (typeSel) typeSel.options[0].text = t("allTypes");
   localStorage.setItem("muraqib.lang", state.lang);
   localStorage.setItem("muraqib.theme", state.theme);
-  if (state.batchData) renderResults();
   updateFileLabels();
+  if (state.batchData) { renderStats(); renderResults(); renderReview(); }
+  if (state.mappingData) renderMapping(state.mappingData);
 }
 
-function setStatus(msg, busy = false) {
-  $("status").textContent = msg;
-  $("progressWrap").classList.toggle("active", busy);
-  $("progressBar").style.width = busy ? "65%" : "0%";
+function setStatus(message, busy) {
+  const el = $("status");
+  if (el) el.textContent = message;
+  $("progressWrap").classList.toggle("active", !!busy);
+  if (!busy) $("progressBar").style.width = "0%";
+}
+
+function setProgress(pct, message) {
+  $("progressBar").style.width = Math.max(4, Math.min(100, pct || 0)) + "%";
+  if (message) setStatus(message, true);
 }
 
 function updateFileLabels() {
   $("excelName").textContent = state.excelFile ? state.excelFile.name : t("excelHint");
-  $("imagesName").textContent = state.imageFiles.length ? `${t("selected")} ${state.imageFiles.length} ${t("images")}` : t("imagesHint");
+  const images = state.imageFiles.filter((f) => !/\.zip$/i.test(f.name)).length;
+  const zips = state.imageFiles.filter((f) => /\.zip$/i.test(f.name)).length;
+  const parts = [];
+  if (images) parts.push(`${images} ${t("images")}`);
+  if (zips) parts.push(`${zips} ${t("zipHint")}`);
+  $("imagesName").textContent = parts.length ? `${t("selected")} ${parts.join(" + ")}` : t("imagesHint");
 }
 
-function isExcel(file) {
-  return /\.xlsx?$/i.test(file.name);
-}
-function isImage(file) {
-  return /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(file.name) || (file.type || "").startsWith("image/");
-}
+const isExcel = (f) => /\.xlsx?$/i.test(f.name);
+const isImage = (f) => /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(f.name) || (f.type || "").startsWith("image/");
+const isZip = (f) => /\.zip$/i.test(f.name);
 
 function addFiles(fileList) {
-  const files = Array.from(fileList || []);
-  for (const f of files) {
+  for (const f of Array.from(fileList || [])) {
     if (isExcel(f)) state.excelFile = f;
-    else if (isImage(f)) state.imageFiles.push(f);
+    else if (isZip(f) || isImage(f)) state.imageFiles.push(f);
   }
-  // dedupe images by name+size
   const seen = new Set();
-  state.imageFiles = state.imageFiles.filter(f => {
-    const k = f.name + "|" + f.size;
-    if (seen.has(k)) return false; seen.add(k); return true;
+  state.imageFiles = state.imageFiles.filter((f) => {
+    const key = f.name + "|" + f.size;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
   });
   updateFileLabels();
 }
 
-async function traverseDropItems(dataTransfer) {
-  const items = dataTransfer?.items;
-  if (!items || !items.length) { addFiles(dataTransfer?.files); return; }
+async function walkEntry(entry, out) {
+  if (!entry) return;
+  if (entry.isFile) {
+    await new Promise((resolve) => entry.file((f) => { out.push(f); resolve(); }, resolve));
+  } else if (entry.isDirectory) {
+    const reader = entry.createReader();
+    for (;;) {
+      const batch = await new Promise((resolve) => reader.readEntries(resolve, () => resolve([])));
+      if (!batch.length) break;
+      await Promise.all(batch.map((en) => walkEntry(en, out)));
+    }
+  }
+}
+
+async function traverseDrop(dataTransfer) {
+  const items = dataTransfer && dataTransfer.items;
+  if (!items || !items.length) { addFiles(dataTransfer && dataTransfer.files); return; }
   const files = [];
   const walkers = [];
   for (const item of Array.from(items)) {
     const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
     if (entry) walkers.push(walkEntry(entry, files));
-    else if (item.kind === 'file') { const f = item.getAsFile(); if (f) files.push(f); }
+    else if (item.kind === "file") { const f = item.getAsFile(); if (f) files.push(f); }
   }
   await Promise.all(walkers);
-  if (files.length) addFiles(files);
-  else addFiles(dataTransfer.files);
-}
-
-function walkEntry(entry, out) {
-  return new Promise((resolve) => {
-    if (!entry) return resolve();
-    if (entry.isFile) {
-      entry.file((f) => { out.push(f); resolve(); }, () => resolve());
-    } else if (entry.isDirectory) {
-      const reader = entry.createReader();
-      const readBatch = () => {
-        reader.readEntries(async (entries) => {
-          if (!entries || !entries.length) return resolve();
-          await Promise.all(entries.map((en) => walkEntry(en, out)));
-          readBatch(); // directories can return batches
-        }, () => resolve());
-      };
-      readBatch();
-    } else {
-      resolve();
-    }
-  });
+  addFiles(files.length ? files : (dataTransfer && dataTransfer.files));
 }
 
 function setupDropZone(box) {
+  if (!box) return;
   box.addEventListener("dragover", (e) => { e.preventDefault(); box.classList.add("drag"); });
   box.addEventListener("dragleave", () => box.classList.remove("drag"));
   box.addEventListener("drop", async (e) => {
-    e.preventDefault(); box.classList.remove("drag");
-    if (e.dataTransfer) await traverseDropItems(e.dataTransfer);
-  });
-}
-
-// global drop on hero
-function setupGlobalDrop() {
-  const hero = document.querySelector(".hero");
-  hero.addEventListener("dragover", (e) => { e.preventDefault(); });
-  hero.addEventListener("drop", async (e) => {
-    if (e.target.closest(".upload-box")) return;
     e.preventDefault();
-    if (e.dataTransfer) await traverseDropItems(e.dataTransfer);
+    box.classList.remove("drag");
+    if (e.dataTransfer) await traverseDrop(e.dataTransfer);
   });
 }
 
 async function uploadBatch() {
-  if (!state.excelFile) { setStatus(t("noExcel")); return; }
+  if (!state.excelFile) { setStatus(t("noExcel")); toast(t("noExcel"), "error"); return; }
   setStatus(t("statusUploading"), true);
   $("uploadBtn").disabled = true;
   try {
     const fd = new FormData();
-    fd.append("excel", state.excelFile);
+    fd.append("excel", state.excelFile, state.excelFile.name);
     for (const img of state.imageFiles) fd.append("images", img, img.name);
     const res = await fetch("/api/batches", { method: "POST", body: fd });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("statusError"));
     state.batchId = data.batch_id;
+    state.batchData = null;
+    state.mappingData = data;
     $("analyzeBtn").disabled = false;
-    $("exportBtn").disabled = false;
-    $("batchInfo").textContent = `${t("batch")} #${state.batchId} — ${state.imageFiles.length} ${t("images")}`;
+    $("batchInfo").textContent = `${t("batch")} #${state.batchId} — ${data.total_products ?? 0} ${t("products")} — ${data.images_received ?? 0} ${t("images")}`;
+    renderMapping(data);
+    $("mappingCard").hidden = false;
     setStatus(`${t("statusIdle")} (#${state.batchId})`);
-    await loadBatch();
+    await loadRecent();
   } catch (e) {
-    setStatus(t("statusError") + e.message);
+    setStatus(t("statusError"));
+    toast(e.message, "error");
   } finally {
     $("uploadBtn").disabled = false;
     $("progressWrap").classList.remove("active");
   }
 }
 
+function renderMapping(data) {
+  const grid = $("mappingGrid");
+  const headers = data.headers || [];
+  const mapping = data.mapping || {};
+  grid.innerHTML = MAPPING_FIELDS.map((field) => {
+    const options = [`<option value="">${esc(t("none"))}</option>`].concat(
+      headers.map((h, i) => `<option value="${i}" ${Number(mapping[field]) === i ? "selected" : ""}>${esc(h || "col_" + (i + 1))}</option>`)
+    );
+    return `<label><span>${esc(t("field" + field.charAt(0).toUpperCase() + field.slice(1).replace(/_([a-z])/g, (_, c) => c.toUpperCase())))}</span>
+      <select class="pill select" data-field="${esc(field)}">${options.join("")}</select></label>`;
+  }).join("");
+  const sample = data.sample || [];
+  $("mappingSample").innerHTML = sample.length
+    ? sample.map((p) => `<tr>
+        <td class="mono">${esc(p.sku || "—")}</td>
+        <td>${esc(p.name_en || "—")}</td>
+        <td>${esc(p.name_ar || "—")}</td>
+        <td>${esc(p.price ?? "—")}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="4" class="empty">${esc(t("noData"))}</td></tr>`;
+}
+
+async function confirmMapping() {
+  if (!state.batchId) return;
+  const mapping = {};
+  document.querySelectorAll("#mappingGrid select[data-field]").forEach((sel) => {
+    mapping[sel.dataset.field] = sel.value === "" ? null : Number(sel.value);
+  });
+  $("confirmMappingBtn").disabled = true;
+  try {
+    const res = await fetch(`/api/batches/${state.batchId}/mapping`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mapping })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("statusError"));
+    state.mappingData = data;
+    renderMapping(data);
+    toast(t("mappingTitle"), "ok");
+    await runAnalyze();
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    $("confirmMappingBtn").disabled = false;
+  }
+}
+
 async function runAnalyze() {
   if (!state.batchId) return;
   setStatus(t("statusAnalyzing"), true);
+  setProgress(8, t("statusAnalyzing"));
   $("analyzeBtn").disabled = true;
-  $("progressBar").style.width = "10%";
   try {
     const res = await fetch(`/api/batches/${state.batchId}/analyze?use_ai=true&do_price=true`, { method: "POST" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
-    await pollJob(data.job_id);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("statusError"));
+    await watchJob(data.job_id);
     setStatus(t("statusDone"));
     await loadBatch();
+    showPage("results");
   } catch (e) {
-    setStatus(t("statusError") + e.message);
+    setStatus(t("statusError"));
+    toast(e.message || t("statusError"), "error");
   } finally {
     $("analyzeBtn").disabled = false;
     $("progressWrap").classList.remove("active");
   }
 }
 
+function watchJob(jobId) {
+  return new Promise((resolve, reject) => {
+    if (state.jobSource) state.jobSource.close();
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (state.jobSource) state.jobSource.close();
+      fn(value);
+    };
+    const source = new EventSource(`/api/jobs/${jobId}/events`);
+    state.jobSource = source;
+    source.onmessage = (event) => {
+      let job;
+      try { job = JSON.parse(event.data); } catch { return; }
+      setProgress(job.progress || 5, `${t("statusAnalyzing")} (${job.progress || 0}%)`);
+      if (job.status === "done") finish(resolve, job);
+      else if (job.status === "error") finish(reject, new Error(t("statusError")));
+    };
+    source.onerror = () => {
+      source.close();
+      if (!settled) pollJob(jobId).then((j) => finish(resolve, j), (e) => finish(reject, e));
+    };
+  });
+}
+
 async function pollJob(jobId) {
-  for (;;) {
+  for (let i = 0; i < 600; i += 1) {
     const r = await fetch(`/api/jobs/${jobId}`);
-    const j = await r.json();
-    if (!r.ok) throw new Error(j.detail || "job error");
-    $("progressBar").style.width = Math.max(10, j.progress || 10) + "%";
-    setStatus(`${t("statusAnalyzing")} (${j.progress || 0}%)`, true);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(t("statusError"));
+    setProgress(j.progress || 5, `${t("statusAnalyzing")} (${j.progress || 0}%)`);
     if (j.status === "done") return j;
-    if (j.status === "error") throw new Error(j.message || "analysis failed");
-    await new Promise(res => setTimeout(res, 1200));
+    if (j.status === "error") throw new Error(t("statusError"));
+    await new Promise((res) => setTimeout(res, 1200));
   }
+  throw new Error(t("statusError"));
 }
 
 async function loadBatch() {
   if (!state.batchId) return;
   const res = await fetch(`/api/batches/${state.batchId}`);
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.detail || "load failed");
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || t("statusError"));
   state.batchData = data;
   renderStats();
-  populateTypeFilter();
+  populateFilters();
   renderResults();
+  renderReview();
+  $("batchInfo").textContent = `${t("batch")} #${state.batchId} — ${(data.batch && data.batch.excel_name) || ""}`;
+}
+
+function productFor(finding) {
+  if (!state.batchData || !finding.product_id) return null;
+  return (state.batchData.products || []).find((p) => p.id === finding.product_id) || null;
+}
+
+function statusLabel(status) {
+  return status === "OK" ? t("ok")
+    : status === "Fix" ? t("fix")
+    : status === "Not checked" ? t("notChecked")
+    : status === "Needs review" ? t("needsReview")
+    : t("needsReview");
+}
+
+function statusClass(status) {
+  return status === "OK" ? "ok"
+    : status === "Fix" ? "fix"
+    : status === "Not checked" ? "not"
+    : "needs";
+}
+
+function severityLabel(sev) {
+  return sev === "high" ? t("sevHigh") : sev === "medium" ? t("sevMed") : t("sevLow");
+}
+
+function badge(text, cls) {
+  return `<span class="badge ${cls}">${esc(text)}</span>`;
 }
 
 function renderStats() {
   const d = state.batchData;
   if (!d) return;
   const products = d.products || [];
-  const issues = d.issues || [];
-  const linked = products.filter(p => p.image_path || p.image_file).length;
+  const counts = d.counts || {};
+  const statuses = counts.statuses || {};
   $("statProducts").textContent = products.length;
-  $("statImages").textContent = linked;
-  $("statIssues").textContent = issues.filter(i => i.status !== "resolved").length;
+  $("statImages").textContent = products.filter((p) => (p.image_files || []).length).length;
+  $("statFindings").textContent = counts.findings || 0;
+  $("statFix").textContent = statuses.Fix || 0;
+  $("statNotChecked").textContent = statuses["Not checked"] || 0;
 }
 
-function populateTypeFilter() {
-  const d = state.batchData; if (!d) return;
-  const types = Array.from(new Set((d.issues || []).map(i => i.issue_type))).sort();
+function activeFindings() {
+  return (state.batchData && state.batchData.findings || []).filter((f) => f.status !== "rejected");
+}
+
+function populateFilters() {
+  const types = Array.from(new Set(activeFindings().map((f) => f.type))).sort();
   const sel = $("typeFilter");
   const current = sel.value || "all";
-  sel.innerHTML = `<option value="all">${t("allTypes")}</option>` + types.map(tp => `<option value="${esc(tp)}">${esc(tp)}</option>`).join("");
+  sel.innerHTML = `<option value="all">${esc(t("allTypes"))}</option>` +
+    types.map((tp) => `<option value="${esc(tp)}">${esc(tp)}</option>`).join("");
   sel.value = types.includes(current) ? current : "all";
 }
 
-function esc(s) {
-  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
-}
-
-function severityBadge(sev) {
-  const cls = sev === "high" ? "sev-high" : sev === "medium" ? "sev-medium" : "sev-low";
-  const label = sev === "high" ? t("sevHigh") : sev === "medium" ? t("sevMed") : t("sevLow");
-  return `<span class="badge ${cls}">${esc(label)}</span>`;
-}
-
 function renderResults() {
-  const d = state.batchData;
   const body = $("resultsBody");
-  if (!d) { body.innerHTML = `<tr><td colspan="7" class="empty">${esc(t("empty"))}</td></tr>`; return; }
-  const sevFilter = $("severityFilter").value;
-  const typeFilter = $("typeFilter").value;
-  const productById = new Map((d.products || []).map(p => [p.id, p]));
-  let issues = (d.issues || []).filter(i => i.status !== "resolved");
-  if (sevFilter !== "all") issues = issues.filter(i => i.severity === sevFilter);
-  if (typeFilter !== "all") issues = issues.filter(i => i.issue_type === typeFilter);
-
-  if (!issues.length) {
-    body.innerHTML = `<tr><td colspan="7" class="empty">${esc(t("empty"))}</td></tr>`;
+  if (!body) return;
+  const d = state.batchData;
+  if (!d) {
+    body.innerHTML = `<tr><td colspan="9" class="empty">${esc(t("noData"))}</td></tr>`;
     return;
   }
-  body.innerHTML = issues.map(i => {
-    const p = productById.get(i.product_id) || {};
+  const sev = $("severityFilter").value;
+  const type = $("typeFilter").value;
+  const status = $("statusFilter").value;
+  const sort = $("sortSelect").value;
+  const search = ($("searchInput").value || "").trim().toLowerCase();
+  const products = new Map((d.products || []).map((p) => [p.id, p]));
+
+  let rows = activeFindings().filter((f) => {
+    if (sev !== "all" && f.severity !== sev) return false;
+    if (type !== "all" && f.type !== type) return false;
+    const p = products.get(f.product_id) || {};
+    const pstatus = p.status || "OK";
+    if (status !== "all" && pstatus !== status) return false;
+    if (search) {
+      const hay = [f.sku, p.sku, p.name_en, p.name_ar, f.type, f.field].join(" ").toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+
+  const sevRank = { high: 0, medium: 1, low: 2 };
+  if (sort === "sku") rows.sort((a, b) => String(a.sku || "").localeCompare(String(b.sku || "")));
+  else rows.sort((a, b) => (sevRank[a.severity] ?? 3) - (sevRank[b.severity] ?? 3));
+
+  $("resultsMeta").textContent = `${rows.length} / ${activeFindings().length}`;
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="9" class="empty">${esc(t("empty"))}</td></tr>`;
+    return;
+  }
+  body.innerHTML = rows.map((f) => {
+    const p = products.get(f.product_id) || {};
     const name = state.lang === "ar" ? (p.name_ar || p.name_en || "") : (p.name_en || p.name_ar || "");
-    const price = p.price != null ? Number(p.price).toLocaleString(state.lang === "ar" ? "ar-EG" : "en-US") : "—";
+    const hasImage = (p.image_files || []).length > 0;
+    const imageCell = hasImage
+      ? `<button class="preview-btn" type="button" data-preview="${esc(p.id)}" data-finding="${esc(f.id)}" aria-label="${esc(t("preview"))}">
+           <img class="thumb" loading="lazy" src="/api/batches/${esc(state.batchId)}/products/${esc(p.id)}/image/0" alt="${esc(name)}" />
+         </button>`
+      : "—";
+    const st = p.status || "OK";
     return `<tr>
-      <td class="mono">${esc(i.sku || p.sku || "—")}</td>
-      <td>${esc(name || "—")}</td>
-      <td>${esc(price)}</td>
-      <td>${severityBadge(i.severity)}</td>
-      <td class="mono">${esc(i.issue_type)}</td>
-      <td>${esc(i.comment || "")}</td>
-      <td>${esc(i.suggested_fix || "")}</td>
+      <td class="mono">${esc(f.sku || p.sku || "—")}<div class="muted small">${esc(name)}</div></td>
+      <td>${badge(statusLabel(st), "st-" + statusClass(st))}</td>
+      <td>${imageCell}</td>
+      <td class="mono">${esc(f.field || "—")}</td>
+      <td class="mono">${esc(f.type)}</td>
+      <td>${badge(severityLabel(f.severity), "sev-" + esc(f.severity))}</td>
+      <td>${esc(f.description || "")}</td>
+      <td class="muted">${esc(f.evidence || "")}</td>
+      <td class="muted">${esc(f.suggested_fix || "")}</td>
     </tr>`;
   }).join("");
 }
 
+async function preview(productId, findingId) {
+  const panel = $("previewPanel");
+  const body = $("previewBody");
+  const product = (state.batchData.products || []).find((p) => String(p.id) === String(productId));
+  $("previewTitle").textContent = product ? (state.lang === "ar" ? (product.name_ar || product.name_en) : (product.name_en || product.name_ar)) || product.sku : t("preview");
+  panel.hidden = false;
+  body.innerHTML = `<p class="muted">${esc(t("statusAnalyzing"))}</p>`;
+  try {
+    const res = await fetch(`/api/batches/${state.batchId}/products/${productId}/images`);
+    const images = await res.json();
+    if (!images.length) { body.innerHTML = `<p class="muted">${esc(t("noData"))}</p>`; return; }
+    body.innerHTML = images.map((img) =>
+      `<img loading="lazy" src="/api/batches/${state.batchId}/products/${productId}/image/${img.index}" alt="${esc(img.name)}" />`
+    ).join("");
+  } catch {
+    body.innerHTML = `<p class="muted">${esc(t("statusError"))}</p>`;
+  }
+}
+
+function renderReview() {
+  const list = $("reviewList");
+  if (!list) return;
+  if (!state.batchData) {
+    list.innerHTML = `<p class="muted">${esc(t("noData"))}</p>`;
+    return;
+  }
+  const rows = activeFindings();
+  if (!rows.length) {
+    list.innerHTML = `<p class="muted">${esc(t("empty"))}</p>`;
+    return;
+  }
+  const typeOptions = (current) => TYPES.map((tp) => `<option value="${tp}" ${tp === current ? "selected" : ""}>${tp}</option>`).join("");
+  list.innerHTML = rows.map((f) => {
+    const p = productFor(f);
+    const name = p ? (state.lang === "ar" ? (p.name_ar || p.name_en) : (p.name_en || p.name_ar)) : "";
+    return `<div class="review-item" data-id="${esc(f.id)}">
+      <div class="row">
+        <span class="mono">${esc(f.sku || "ALL")}</span>
+        ${name ? `<span class="grow">${esc(name)}</span>` : ""}
+        ${badge(f.type, "st-needs")}
+        ${badge(severityLabel(f.severity), "sev-" + esc(f.severity))}
+      </div>
+      <div>${esc(f.description || "")}</div>
+      ${f.evidence ? `<div class="muted small">${esc(f.evidence)}</div>` : ""}
+      <div class="row">
+        <label class="grow"><span class="muted small">${esc(t("editType"))}</span>
+          <select class="pill select" data-act="type">${typeOptions(f.type)}</select>
+        </label>
+        <button class="pill" type="button" data-act="accept">${esc(t("accept"))}</button>
+        <button class="pill" type="button" data-act="reject">${esc(t("reject"))}</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function patchFinding(id, body) {
+  const res = await fetch(`/api/findings/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) throw new Error(t("statusError"));
+  await loadBatch();
+}
+
+async function submitMissed(event) {
+  event.preventDefault();
+  if (!state.batchId) { toast(t("noData"), "error"); return; }
+  const form = event.target;
+  const body = {
+    sku: form.sku.value.trim(),
+    field: form.field.value.trim(),
+    type: form.type.value,
+    severity: form.severity.value,
+    description: form.description.value.trim(),
+    evidence: form.evidence.value.trim(),
+    suggested_fix: form.suggested_fix.value.trim()
+  };
+  if (!body.description) return;
+  try {
+    const res = await fetch(`/api/batches/${state.batchId}/findings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) throw new Error(t("statusError"));
+    form.reset();
+    populateMissedTypes();
+    await loadBatch();
+    toast(t("add"), "ok");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+function populateMissedTypes() {
+  const sel = $("missedType");
+  if (!sel || sel.options.length) return;
+  sel.innerHTML = TYPES.map((tp) => `<option value="${tp}">${tp}</option>`).join("");
+}
+
+async function saveGolden() {
+  if (!state.batchId) { toast(t("noData"), "error"); return; }
+  try {
+    const res = await fetch(`/api/batches/${state.batchId}/golden`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({})
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("statusError"));
+    toast(t("savedGolden") + " " + (data.name || ""), "ok");
+    await loadGoldenList();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function loadGoldenList() {
+  const sel = $("goldenSelect");
+  if (!sel) return;
+  try {
+    const res = await fetch("/api/golden");
+    const files = await res.json();
+    sel.innerHTML = files.length
+      ? files.map((g) => `<option value="${esc(g.name)}">${esc(g.name)} (${g.rows})</option>`).join("")
+      : `<option value="">${esc(t("noData"))}</option>`;
+  } catch {
+    sel.innerHTML = `<option value="">${esc(t("noData"))}</option>`;
+  }
+}
+
+async function runEvaluate() {
+  if (!state.batchId) { toast(t("noData"), "error"); return; }
+  const golden = $("goldenSelect").value;
+  if (!golden) { toast(t("noData"), "error"); return; }
+  $("evaluateBtn").disabled = true;
+  const report = $("evaluateReport");
+  report.innerHTML = `<p class="muted">${esc(t("statusAnalyzing"))}</p>`;
+  try {
+    const res = await fetch(`/api/batches/${state.batchId}/evaluate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ golden })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("statusError"));
+    renderEvaluation(data);
+  } catch (e) {
+    report.innerHTML = `<p class="muted">${esc(t("statusError"))}</p>`;
+    toast(e.message, "error");
+  } finally {
+    $("evaluateBtn").disabled = false;
+  }
+}
+
+function renderEvaluation(r) {
+  const pct = (v) => `${Math.round((Number(v) || 0) * 1000) / 10}%`;
+  const perType = Object.entries(r.per_type_recall || {}).map(([k, v]) =>
+    `<tr><td class="mono">${esc(k)}</td><td>${pct(v)}</td></tr>`
+  ).join("");
+  const prior = (r.prior || []).map((p) =>
+    `<tr><td>${esc(p.created_at || "")}</td><td>${pct(p.precision)}</td><td>${pct(p.recall)}</td></tr>`
+  ).join("");
+  const list = (rows) => rows.length
+    ? `<table class="mini-table"><thead><tr><th>${esc(t("sku"))}</th><th>${esc(t("type"))}</th><th>${esc(t("description"))}</th></tr></thead><tbody>` +
+      rows.map((x) => `<tr><td class="mono">${esc(x.sku || "ALL")}</td><td class="mono">${esc(x.type || "")}</td><td>${esc(x.description || "")}</td></tr>`).join("") +
+      "</tbody></table>"
+    : `<p class="muted">${esc(t("noData"))}</p>`;
+  $("evaluateReport").innerHTML = `
+    <div class="metrics">
+      <div class="metric"><span>${esc(t("precision"))}</span><b>${pct(r.precision)}</b></div>
+      <div class="metric"><span>${esc(t("recall"))}</span><b>${pct(r.recall)}</b></div>
+      <div class="metric"><span>TP / FP / FN</span><b>${r.tp} / ${r.fp} / ${r.fn}</b></div>
+      <div class="metric"><span>${esc(t("goldenFile"))}</span><b class="small">${esc(r.golden)}</b></div>
+    </div>
+    <details open><summary>${esc(t("perType"))}</summary>
+      <table class="mini-table"><tbody>${perType || `<tr><td>${esc(t("noData"))}</td></tr>`}</tbody></table>
+    </details>
+    <details><summary>${esc(t("missed"))} (${(r.missed || []).length})</summary>${list(r.missed || [])}</details>
+    <details><summary>${esc(t("extra"))} (${(r.extra || []).length})</summary>${list(r.extra || [])}</details>
+    <details><summary>${esc(t("trend"))}</summary>
+      <table class="mini-table"><thead><tr><th>${esc(t("status"))}</th><th>${esc(t("precision"))}</th><th>${esc(t("recall"))}</th></tr></thead>
+      <tbody>${prior || `<tr><td colspan="3" class="muted">${esc(t("noData"))}</td></tr>`}</tbody></table>
+    </details>`;
+}
+
+async function loadSettings() {
+  try {
+    const res = await fetch("/api/settings");
+    const data = await res.json();
+    const health = data.health || {};
+    const rows = ["text", "vision", "search"].map((kind) => {
+      const configured = data.providers ? !!data.providers[kind] : false;
+      const h = health[kind] || {};
+      const ok = h.ok === true;
+      const circuit = (data.circuits || {})[kind];
+      const circuitText = circuit
+        ? `${circuit.failures ?? 0}${circuit.open ? " · " + (circuit.retry_in_s ?? 0) + "s" : ""}`
+        : "—";
+      return `<tr><td>${esc(t(kind + "Provider"))}</td>
+        <td>${configured ? "✓" : "—"}</td>
+        <td>${ok ? badge(t("healthy"), "st-ok") : "—"}</td>
+        <td class="mono small">${esc(circuitText)}</td></tr>`;
+    }).join("");
+    $("providerRows").innerHTML = rows;
+    $("thresholdsBox").textContent = JSON.stringify(data.thresholds || {}, null, 2);
+  } catch {
+    $("providerRows").innerHTML = `<tr><td colspan="4" class="muted">${esc(t("statusError"))}</td></tr>`;
+  }
+}
+
+async function loadRecent() {
+  const box = $("recentList");
+  if (!box) return;
+  try {
+    const res = await fetch("/api/batches");
+    const rows = await res.json();
+    box.classList.remove("skeleton-block");
+    box.setAttribute("aria-busy", "false");
+    box.innerHTML = rows.length
+      ? rows.map((b) => `<div class="recent-item">
+          <div><b>#${b.id}</b> ${esc(b.excel_name || "")} <span class="muted small">${esc(b.created_at || "")} — ${b.products} ${esc(t("products"))} — ${b.findings} ${esc(t("findings"))}</span></div>
+          <button class="pill" type="button" data-open="${b.id}">${esc(t("loadBatch"))}</button>
+        </div>`).join("")
+      : `<p class="muted">${esc(t("noData"))}</p>`;
+  } catch {
+    box.classList.remove("skeleton-block");
+    box.innerHTML = `<p class="muted">${esc(t("statusError"))}</p>`;
+  }
+}
+
+function showPage(page) {
+  state.page = page;
+  document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
+  document.querySelectorAll(".page-section").forEach((s) => s.classList.toggle("active", s.id === "page-" + page));
+  if (page === "results" || page === "review") {
+    if (state.batchId && !state.batchData) loadBatch().catch(() => toast(t("statusError"), "error"));
+  }
+  if (page === "evaluate") loadGoldenList();
+  if (page === "settings") loadSettings();
+  if (page === "upload") loadRecent();
+}
+
 function wire() {
-  $("langBtn").addEventListener("click", () => { state.lang = state.lang === "ar" ? "en" : "ar"; apply(); });
-  $("themeBtn").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; apply(); });
+  $("langBtn").addEventListener("click", () => { state.lang = state.lang === "ar" ? "en" : "ar"; applyI18n(); });
+  $("themeBtn").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; applyI18n(); });
+  document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => showPage(b.dataset.page)));
 
   $("excelInput").addEventListener("change", (e) => addFiles(e.target.files));
   $("imagesInput").addEventListener("change", (e) => addFiles(e.target.files));
   $("folderInput").addEventListener("change", (e) => addFiles(e.target.files));
   $("pickFolderBtn").addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); $("folderInput").click(); });
-  $("imagesDrop").addEventListener("click", (e) => { if (e.target.id === 'pickFolderBtn') { e.preventDefault(); } });
 
-  const boxes = document.querySelectorAll(".upload-box");
-  setupDropZone(boxes[0]);
-  setupDropZone(boxes[1]);
-  setupGlobalDrop();
-
-  // also allow dropping anywhere on page
-  document.addEventListener("dragover", (e) => { if (e.dataTransfer?.types?.includes("Files")) e.preventDefault(); });
+  setupDropZone($("excelDrop"));
+  setupDropZone($("imagesDrop"));
+  setupDropZone(document.querySelector(".hero"));
+  document.addEventListener("dragover", (e) => { if (e.dataTransfer && e.dataTransfer.types.includes("Files")) e.preventDefault(); });
   document.addEventListener("drop", async (e) => {
     if (e.target.closest(".upload-box") || e.target.closest(".hero")) return;
-    if (e.dataTransfer?.files?.length || e.dataTransfer?.items?.length) { e.preventDefault(); await traverseDropItems(e.dataTransfer); }
+    if (e.dataTransfer && e.dataTransfer.files.length) { e.preventDefault(); await traverseDrop(e.dataTransfer); }
   });
 
   $("uploadBtn").addEventListener("click", uploadBatch);
   $("analyzeBtn").addEventListener("click", runAnalyze);
-  $("exportBtn").addEventListener("click", () => {
-    if (!state.batchId) return;
-    window.location.href = `/api/batches/${state.batchId}/export`;
+  $("confirmMappingBtn").addEventListener("click", confirmMapping);
+  $("exportBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/export`));
+  $("csvBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/findings.csv`));
+  $("goldenBtn").addEventListener("click", saveGolden);
+  $("reviewGoldenBtn").addEventListener("click", saveGolden);
+  $("evaluateBtn").addEventListener("click", runEvaluate);
+  $("closePreview").addEventListener("click", () => { $("previewPanel").hidden = true; });
+
+  ["severityFilter", "typeFilter", "statusFilter", "sortSelect"].forEach((id) => $(id).addEventListener("change", renderResults));
+  $("searchInput").addEventListener("input", renderResults);
+
+  $("resultsBody").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-preview]");
+    if (btn) preview(btn.dataset.preview, btn.dataset.finding);
   });
-  $("severityFilter").addEventListener("change", renderResults);
-  $("typeFilter").addEventListener("change", renderResults);
+
+  $("reviewList").addEventListener("click", async (e) => {
+    const item = e.target.closest(".review-item");
+    if (!item) return;
+    const id = item.dataset.id;
+    const btn = e.target.closest("button[data-act]");
+    if (!btn) return;
+    const act = btn.dataset.act;
+    try {
+      if (act === "accept") await patchFinding(id, { status: "accepted" });
+      else if (act === "reject") await patchFinding(id, { status: "rejected" });
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  $("reviewList").addEventListener("change", async (e) => {
+    const sel = e.target.closest("select[data-act='type']");
+    if (!sel) return;
+    const item = sel.closest(".review-item");
+    try { await patchFinding(item.dataset.id, { type: sel.value }); }
+    catch (err) { toast(err.message, "error"); }
+  });
+
+  $("missedForm").addEventListener("submit", submitMissed);
+
+  $("recentList").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-open]");
+    if (!btn) return;
+    state.batchId = Number(btn.dataset.open);
+    state.batchData = null;
+    try {
+      await loadBatch();
+      showPage("results");
+    } catch (err) { toast(err.message, "error"); }
+  });
 }
 
 wire();
-apply();
+populateMissedTypes();
+applyI18n();
+loadRecent();
 
-fetch("/api/health").then(r=>r.json()).catch(() => { $("status").textContent = state.lang === "ar" ? "تعذر الاتصال بالخادم" : "Cannot reach server"; });
+fetch("/api/health")
+  .then((r) => r.json())
+  .then(() => setStatus(t("statusIdle")))
+  .catch(() => setStatus(t("statusError")));
