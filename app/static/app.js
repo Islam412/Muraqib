@@ -233,8 +233,10 @@ async function confirmMapping() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || t("statusError"));
-    state.mappingData = data;
-    renderMapping(data);
+    const full = await fetch(`/api/batches/${state.batchId}/mapping`).then((r) => r.json()).catch(() => data);
+    state.mappingData = full;
+    state.batchData = null;
+    renderMapping(full);
     toast(t("mappingTitle"), "ok");
     await runAnalyze();
   } catch (e) {
