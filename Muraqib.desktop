@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Muraqib
+Name[ar]=مُراقِب
+Comment=Run Muraqib Product QA
+Path=/run/media/islam/1C95FAA833129ACA/project/LYVO
+Exec=bash -lc 'cd "/run/media/islam/1C95FAA833129ACA/project/LYVO" && bash ./start.sh; status=$?; echo; echo "Exit code: $status"; read -r -p "Press Enter to close..."'
+Terminal=true
+Icon=utilities-terminal
+Categories=Utility;
+StartupNotify=false

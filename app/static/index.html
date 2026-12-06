@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ar" dir="rtl" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Muraqib | مُراقِب</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">م</div>
+        <div>
+          <div class="brand-name" data-i18n="appName">مُراقِب</div>
+          <div class="brand-sub" data-i18n="appSub">مراجعة جودة المنتجات بالذكاء الاصطناعي</div>
+        </div>
+      </div>
+      <div class="controls">
+        <button id="langBtn" class="pill" type="button">EN</button>
+        <button id="themeBtn" class="pill" type="button" data-i18n="dark">الوضع الداكن</button>
+      </div>
+    </header>
+
+    <main class="shell">
+      <section class="hero card">
+        <p class="eyebrow" data-i18n="eyebrow">جاهز للفحص</p>
+        <h1 data-i18n="heroTitle">ارفع ملف الإكسيل والصور، ودَع مُراقِب يكتشف الأخطاء.</h1>
+        <p class="muted" data-i18n="heroBody">يفحص الاسم والوصف بالعربي والإنجليزي، جودة الصورة وصحتها، والسعر مقابل السوق المصري.</p>
+
+        <div class="upload-row">
+          <label class="upload-box">
+            <span class="upload-title" data-i18n="excelLabel">ملف الإكسيل</span>
+            <span class="upload-hint" id="excelName" data-i18n="excelHint">.xlsx</span>
+            <input id="excelInput" type="file" accept=".xlsx,.xls" />
+          </label>
+          <label class="upload-box" id="imagesDrop">
+            <span class="upload-title" data-i18n="imagesLabel">صور المنتجات</span>
+            <span class="upload-hint" id="imagesName" data-i18n="imagesHint">اسم الملف = SKU</span>
+            <input id="imagesInput" type="file" accept="image/*" multiple />
+            <div class="mini-actions">
+              <button type="button" class="link-btn" id="pickFolderBtn" data-i18n="pickFolder">اختيار مجلد صور</button>
+            </div>
+            <input id="folderInput" type="file" accept="image/*" multiple webkitdirectory directory style="display:none" />
+          </label>
+        </div>
+
+        <div class="actions">
+          <button id="uploadBtn" class="primary" type="button" data-i18n="uploadBtn">رفع الملفات</button>
+          <button id="analyzeBtn" class="primary secondary" type="button" disabled data-i18n="startBtn">ابدأ الفحص</button>
+          <button id="exportBtn" class="pill" type="button" disabled data-i18n="exportBtn">تصدير Excel</button>
+          <span class="status" id="status" data-i18n="statusIdle">الخادم يعمل — جاهز</span>
+        </div>
+        <div class="progress-wrap" id="progressWrap" aria-hidden="true">
+          <div class="progress-bar" id="progressBar"></div>
+        </div>
+        <p class="muted small" id="batchInfo"></p>
+      </section>
+
+      <section class="grid">
+        <div class="card stat"><div class="stat-label" data-i18n="statProducts">المنتجات</div><div class="stat-value" id="statProducts">—</div></div>
+        <div class="card stat"><div class="stat-label" data-i18n="statImages">الصور المرتبطة</div><div class="stat-value" id="statImages">—</div></div>
+        <div class="card stat"><div class="stat-label" data-i18n="statIssues">المشكلات</div><div class="stat-value" id="statIssues">—</div></div>
+      </section>
+
+      <section class="card table-card">
+        <div class="table-head">
+          <div>
+            <h2 data-i18n="resultsTitle">النتائج</h2>
+            <span class="muted" data-i18n="resultsHint">راجع المشكلات والاقتراحات لكل منتج.</span>
+          </div>
+          <div class="filters">
+            <select id="severityFilter" class="pill select">
+              <option value="all" data-i18n="allSev">كل الخطورة</option>
+              <option value="high" data-i18n="sevHigh">عالية</option>
+              <option value="medium" data-i18n="sevMed">متوسطة</option>
+              <option value="low" data-i18n="sevLow">منخفضة</option>
+            </select>
+            <select id="typeFilter" class="pill select">
+              <option value="all" data-i18n="allTypes">كل الأنواع</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="results">
+            <thead>
+              <tr>
+                <th data-i18n="thSku">SKU</th>
+                <th data-i18n="thName">الاسم</th>
+                <th data-i18n="thPrice">السعر</th>
+                <th data-i18n="thSeverity">الخطورة</th>
+                <th data-i18n="thType">النوع</th>
+                <th data-i18n="thComment">التعليق</th>
+                <th data-i18n="thFix">الحل المقترح</th>
+              </tr>
+            </thead>
+            <tbody id="resultsBody">
+              <tr><td colspan="7" class="empty" data-i18n="empty">لا توجد بيانات بعد.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
