@@ -1,706 +1,740 @@
 from __future__ import annotations
 
-import base64
+import csv
 import json
 import os
 import re
+import time
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import httpx
 from openpyxl import Workbook, load_workbook
-from openpyxl.comments import Comment
-from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from .checks_images import check_image
-from .db import cache_get, cache_set, get_conn, price_cache_get, price_cache_set, q, q1, utc_now
-from .ingest import index_images, match_image_for_product, read_excel
-from .providers import has_llm, llm_json, search_market
-from .utils import normalize_sku, parse_price, row_hash, sha256_bytes
+from .db import (
+    add_finding,
+    cache_get,
+    cache_set,
+    get_conn,
+    q,
+    q1,
+    utc_now,
+)
+from .detectors import (
+    detect_colors,
+    image_reference,
+    layer1_within_row,
+    layer2_cross_row,
+    layer3_images_local,
+    orphans,
+)
+from .findings import FIELD_LABELS, STATUS_AR, STATUS_EN, normalize_finding, product_status, validate_type
+from .ingest import index_images, images_for_product, read_excel
+from .providers import (
+    ProviderError,
+    has_llm,
+    has_search,
+    has_vision_llm,
+    llm_health,
+    llm_json,
+    search_market,
+)
+from .utils import normalize_sku
 
 ROOT = Path(__file__).resolve().parent.parent
 UPLOADS = ROOT / "data" / "uploads"
+EXPORTS = ROOT / "data" / "exports"
+TAXONOMY = [
+    "IMG_MISSING", "IMG_ORPHAN", "LOW_RESOLUTION", "ASPECT_OUTLIER", "FILE_TOO_LARGE",
+    "BLUR", "MULTIPLE_ITEMS", "GARBLED_TEXT", "COLOR_MISMATCH", "PRODUCT_TYPE_MISMATCH",
+    "BRAND_MISMATCH", "UNVERIFIED_BRAND", "BRAND_SPELLING", "MISSING_SPACE", "DUPLICATE_WORD",
+    "SIZE_MISMATCH", "NAME_EN_AR_MISMATCH", "DESC_GENERIC", "DESC_DUPLICATE",
+    "PRICE_FORMULA_OUTLIER", "HIGH_DISCOUNT", "SALE_INCONSISTENT", "PRICE_ABOVE_MARKET",
+    "PRICE_BELOW_MARKET", "OTHER",
+]
+
+_AI_TYPE_MAP = {
+    "IMG_WRONG_PRODUCT": "PRODUCT_TYPE_MISMATCH",
+    "IMG_BLURRY": "BLUR",
+    "IMG_BAD_ASPECT": "ASPECT_OUTLIER",
+    "IMG_TEXT_OVERLAY": "GARBLED_TEXT",
+    "NAME_MISMATCH_AR_EN": "NAME_EN_AR_MISMATCH",
+    "NAME_TYPO": "OTHER",
+    "DESC_WEAK": "OTHER",
+    "DESC_MISSING": "OTHER",
+    "PRICE_HIGH": "PRICE_ABOVE_MARKET",
+    "PRICE_LOW": "PRICE_BELOW_MARKET",
+}
 
 
-def _save_upload(fileobj, dest: Path) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with dest.open("wb") as f:
-        while True:
-            chunk = fileobj.read(1024 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-    return dest
+# ---------------------------------------------------------------------------
+# Ingest / rows
+# ---------------------------------------------------------------------------
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
 
 
-def create_batch(excel_path: Path, image_paths: list[Path]) -> int:
-    ingest = read_excel(excel_path)
+def _load_json(text: Any, default: Any) -> Any:
+    if isinstance(text, (dict, list)):
+        return text
+    try:
+        return json.loads(text or "")
+    except Exception:
+        return default
+
+
+def hydrate_product(p: dict[str, Any]) -> dict[str, Any]:
+    p = dict(p)
+    p["extra"] = _load_json(p.get("extra_json"), {})
+    p["meta"] = _load_json(p.get("meta_json"), {})
+    p["image_paths"] = _load_json(p.get("image_paths_json"), [])
+    if not isinstance(p["image_paths"], list):
+        p["image_paths"] = []
+    if not p["image_paths"] and p.get("image_path"):
+        p["image_paths"] = [{"path": p["image_path"], "hash": p.get("image_hash"), "name": Path(p["image_path"]).name}]
+    p["image_path"] = p["image_paths"][0]["path"] if p["image_paths"] else None
+    p["formulas"] = p["meta"].get("formulas") or {}
+    return p
+
+
+def create_batch(excel_path: Path, image_paths: list[Path], mapping_override: dict[str, Any] | None = None) -> int:
+    ingest = read_excel(excel_path, mapping_override=mapping_override)
     image_index = index_images(image_paths)
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
         "INSERT INTO batches(created_at, excel_name, excel_hash, excel_path, status, summary_json) VALUES(?,?,?,?,?,?)",
-        (utc_now(), excel_path.name, ingest["excel_hash"], str(excel_path), "ingested", json.dumps({"mapping": ingest["mapping"], "total_rows_read": ingest["total_rows_read"], "sheet_name": ingest.get("sheet_name")}, ensure_ascii=False)),
+        (
+            utc_now(),
+            excel_path.name,
+            ingest["excel_hash"],
+            str(excel_path),
+            "ingested",
+            json.dumps(
+                {
+                    "mapping": ingest["mapping"],
+                    "mapping_confidence": ingest.get("mapping_confidence", {}),
+                    "header_row": ingest.get("header_row"),
+                    "headers": ingest.get("headers", []),
+                    "sheet_name": ingest.get("sheet_name"),
+                    "total_rows_read": ingest.get("total_rows_read"),
+                    "image_paths": [str(p) for p in image_paths],
+                },
+                ensure_ascii=False,
+            ),
+        ),
     )
     batch_id = int(cur.lastrowid)
-
-    used_image_paths: set[str] = set()
-    for p in ingest["products"]:
-        sku = normalize_sku(p.get("sku"))
-        img, match_by = match_image_for_product(p, image_index, used_image_paths=used_image_paths)
-        if img:
-            used_image_paths.add(img["path"])
-        meta = {"source_row": p.get("row_index"), "source_sheet": p.get("sheet_name"), "image_match": match_by}
-        cur.execute(
-            """INSERT INTO products(batch_id,row_index,sheet_name,sku,name_en,name_ar,desc_en,desc_ar,price,currency,row_hash,image_path,image_hash,meta_json)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                batch_id,
-                p.get("row_index"),
-                p.get("sheet_name"),
-                sku,
-                p.get("name_en"),
-                p.get("name_ar"),
-                p.get("desc_en"),
-                p.get("desc_ar"),
-                p.get("price"),
-                "EGP",
-                p.get("row_hash"),
-                img["path"] if img else None,
-                img["hash"] if img else None,
-                json.dumps(meta, ensure_ascii=False),
-            ),
-        )
-        product_id = int(cur.lastrowid)
-        if not img:
-            _add_issue(conn, batch_id, product_id, sku, "IMG_MISSING", "high", "image", "No image found for product (matched by SKU/name)", "Add product image named with SKU or product name")
-
-    # orphan images (not used by any product)
-    for it in image_index.get("items", []):
-        if it["path"] in used_image_paths:
-            continue
-        _add_issue(conn, batch_id, None, it.get("sku"), "IMG_ORPHAN", "low", "image", f"Image has no matching product row ({it['name']})", "Rename image to SKU/product name or add matching row")
+    _insert_products(conn, batch_id, ingest, image_index)
     conn.commit()
     conn.close()
     return batch_id
 
 
-def _add_issue(conn, batch_id: int, product_id: int | None, sku: str | None, issue_type: str, severity: str, field: str | None, comment: str, suggested_fix: str, source: str = "rule", meta: dict[str, Any] | None = None) -> None:
-    # simple dedupe
-    row = q1(conn, "SELECT id FROM issues WHERE batch_id=? AND ifnull(product_id,0)=ifnull(?,0) AND issue_type=? AND ifnull(field,'')=ifnull(?, '')", (batch_id, product_id, issue_type, field or ""))
-    if row:
-        conn.execute("UPDATE issues SET comment=?, suggested_fix=?, source=?, meta_json=? WHERE id=?", (comment, suggested_fix, source, json.dumps(meta or {}, ensure_ascii=False), row["id"]))
-        return
-    conn.execute(
-        """INSERT INTO issues(batch_id,product_id,sku,issue_type,severity,field,comment,suggested_fix,source,status,meta_json,created_at)
-             VALUES(?,?,?,?,?,?,?,?,?,'open',?,?)""",
-        (batch_id, product_id, sku, issue_type, severity, field, comment, suggested_fix, source, json.dumps(meta or {}, ensure_ascii=False), utc_now()),
+def _insert_products(conn, batch_id: int, ingest: dict[str, Any], image_index: dict[str, Any]) -> None:
+    cur = conn.cursor()
+    for prod in ingest["products"]:
+        sku = normalize_sku(prod.get("sku"))
+        images = images_for_product(prod, image_index)
+        primary = images[0] if images else None
+        meta = {
+            "source_row": prod.get("row_index"),
+            "source_sheet": prod.get("sheet_name"),
+            "formulas": prod.get("formulas") or {},
+            "image_match": "sku" if primary and sku in image_index.get("by_sku", {}) else ("name" if primary else None),
+        }
+        cur.execute(
+            """INSERT INTO products(batch_id,row_index,sheet_name,sku,name_en,name_ar,desc_en,desc_ar,price,sale_price,has_sale,currency,row_hash,image_path,image_hash,extra_json,image_paths_json,meta_json)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                batch_id,
+                prod.get("row_index"),
+                prod.get("sheet_name"),
+                sku,
+                prod.get("name_en"),
+                prod.get("name_ar"),
+                prod.get("desc_en"),
+                prod.get("desc_ar"),
+                prod.get("price"),
+                prod.get("sale_price"),
+                1 if prod.get("has_sale") is True else (0 if prod.get("has_sale") is False else None),
+                "EGP",
+                prod.get("row_hash"),
+                primary["path"] if primary else None,
+                primary["hash"] if primary else None,
+                json.dumps(prod.get("extra") or {}, ensure_ascii=False, default=str),
+                json.dumps(images, ensure_ascii=False, default=str),
+                json.dumps(meta, ensure_ascii=False, default=str),
+            ),
+        )
+        if not images:
+            add_finding(
+                conn, batch_id, int(cur.lastrowid), sku, "image", "IMG_MISSING", "high",
+                "No image found for this product",
+                evidence=f"sku={sku}" if sku else "no SKU and no image",
+                confidence=1.0, source="rule",
+                suggested_fix="Upload an image named with the SKU",
+            )
+
+    for of in orphans(image_index, ingest["products"]):
+        add_finding(
+            conn, batch_id, None, of["sku"], of["field"], of["type"], of["severity"],
+            of["description"], evidence=of.get("evidence"), confidence=of.get("confidence"),
+            source=of.get("source", "rule"), suggested_fix=of.get("suggested_fix"), meta=of.get("meta"),
+        )
+
+
+def reingest_batch(batch_id: int, mapping_override: dict[str, Any]) -> dict[str, Any]:
+    conn = get_conn()
+    batch = q1(conn, "SELECT * FROM batches WHERE id=?", (batch_id,))
+    if not batch:
+        conn.close()
+        raise ValueError("batch not found")
+    source = Path(batch.get("excel_path") or "")
+    if not source.exists():
+        conn.close()
+        raise ValueError("source workbook not found")
+    summary = _load_json(batch.get("summary_json"), {})
+    image_paths = [Path(p) for p in (summary.get("image_paths") or []) if Path(p).exists()]
+    ingest = read_excel(source, mapping_override=mapping_override)
+    image_index = index_images(image_paths)
+
+    conn.execute("DELETE FROM findings WHERE batch_id=?", (batch_id,))
+    conn.execute("DELETE FROM products WHERE batch_id=?", (batch_id,))
+    _insert_products(conn, batch_id, ingest, image_index)
+    summary.update(
+        {
+            "mapping": ingest["mapping"],
+            "mapping_confidence": ingest.get("mapping_confidence", {}),
+            "header_row": ingest.get("header_row"),
+            "headers": ingest.get("headers", []),
+            "sheet_name": ingest.get("sheet_name"),
+            "total_rows_read": ingest.get("total_rows_read"),
+            "image_paths": [str(p) for p in image_paths],
+        }
     )
-
-
-def _image_match_text(p: dict[str, Any], web: dict[str, Any]) -> str:
-    items = web.get("items") or []
-    if not items:
-        if web.get("provider") in (None, "none"):
-            return "Reference web image: not checked (no search API key)."
-        if web.get("error"):
-            return f"Reference web image check failed: {web.get('error')}"
-        return "No reference web image found."
-    top = items[0]
-    src = top.get("source") or top.get("link") or ""
-    title = top.get("title") or "reference image"
-    return f"Reference web image found: {title} ({src})"
-
-
-def run_image_checks(batch_id: int, use_ai: bool = False) -> dict[str, Any]:
-    conn = get_conn()
-    products = q(conn, "SELECT * FROM products WHERE batch_id=? ORDER BY id", (batch_id,))
-    checked = 0
-    ai_used = 0
-    web_checked = 0
-    for p in products:
-        path = p.get("image_path")
-        if not path:
-            _add_issue(conn, batch_id, p["id"], p["sku"], "IMG_MISSING", "high", "image", "No image found for product (matched by SKU/name)", "Add product image named with SKU or product name", source="rule")
-            continue
-        pth = Path(path)
-        if not pth.exists():
-            _add_issue(conn, batch_id, p["id"], p["sku"], "IMG_MISSING", "high", "image", "Mapped image file is missing on disk", "Re-upload image named with the SKU", source="rule")
-            continue
-
-        cache_key = f"img2:{p['image_hash']}" if p.get("image_hash") else None
-        cached = cache_get(conn, cache_key) if cache_key else None
-        result = cached or check_image(pth)
-        if cache_key and not cached:
-            cache_set(conn, cache_key, "image", result)
-            conn.commit()
-        checked += 1
-        for itype, sev, field, comment, fix in result.get("issues", []):
-            _add_issue(conn, batch_id, p["id"], p["sku"], itype, sev, field, comment, fix, source="pillow", meta={"width": result.get("width"), "height": result.get("height"), "blur": result.get("blur_score"), "size_kb": result.get("size_kb")})
-
-        # Web reference image (by product name) for comparison evidence
-        # Only when a search key is configured; ddgs is too slow/unreliable for bulk runs.
-        query = (p.get("name_en") or p.get("name_ar") or "").strip()
-        web = {"provider": "none", "items": []}
-        can_web_ref = bool(os.environ.get("SERPER_API_KEY") or os.environ.get("TAVILY_API_KEY"))
-        if query and can_web_ref:
-            qtxt = re.sub(r"\s+", " ", query)[:90] + " product image"
-            wkey = "imgref:" + sha256_bytes(qtxt.lower().encode("utf-8"))
-            web = price_cache_get(conn, wkey, max_age_hours=24) or _search_product_images(qtxt)
-            if not price_cache_get(conn, wkey, max_age_hours=24):
-                price_cache_set(conn, wkey, qtxt, web)
-            web_checked += 1
-
-        ref_text = _image_match_text(p, web)
-        local_meta = {"width": result.get("width"), "height": result.get("height"), "blur": result.get("blur_score"), "size_kb": result.get("size_kb"), "reference": (web.get("items") or [])[:2], "image_match": (json.loads(p.get('meta_json') or '{}').get('image_match') if p.get('meta_json') else None)}
-
-        if use_ai and has_llm():
-            vkey = f"vision5:{p.get('image_hash')}:{p.get('row_hash')}:{(web.get('items') or [{}])[0].get('imageUrl','')[:80]}"
-            vcached = cache_get(conn, vkey)
-            vres = vcached or _ai_image_review(p, pth, web)
-            if not vcached and vres.get("ai") == "ok":
-                cache_set(conn, vkey, "vision", vres)
-                conn.commit()
-            if vres.get("ai") == "ok":
-                ai_used += 1
-                issues = vres.get("issues", [])
-                base = f"SKU {p.get('sku')}: {result.get('width','?')}x{result.get('height','?')}px, {result.get('size_kb','?')}KB, blur={result.get('blur_score','?')}. "
-                if issues:
-                    for issue in issues:
-                        comment = issue.get("comment", "")
-                        if ref_text and ref_text not in comment:
-                            comment = (base + comment + " " + ref_text).strip()
-                        _add_issue(conn, batch_id, p["id"], p["sku"], issue.get("type","IMG_WRONG_PRODUCT"), issue.get("severity","medium"), issue.get("field","image"), comment, issue.get("suggested_fix",""), source="ai-vision", meta=local_meta)
-                else:
-                    _add_issue(conn, batch_id, p["id"], p["sku"], "IMG_MATCH_OK", "low", "image", f"{base}Image appears to match product name/description (AI check). {ref_text}".strip(), "No action", source="ai-vision", meta=local_meta)
-            else:
-                base = f"SKU {p.get('sku')}: {result.get('width','?')}x{result.get('height','?')}px, {result.get('size_kb','?')}KB, blur={result.get('blur_score','?')}. "
-                _add_issue(conn, batch_id, p["id"], p["sku"], "IMG_MATCH_UNVERIFIED", "low", "image", f"{base}Could not auto-verify image vs product name/web reference. {ref_text}".strip(), "Configure AI key (GEMINI_API_KEY/GROQ_API_KEY) for visual match check", source="rule", meta=local_meta)
-        else:
-            base = f"SKU {p.get('sku')}: {result.get('width','?')}x{result.get('height','?')}px, {result.get('size_kb','?')}KB, blur={result.get('blur_score','?')}. "
-            _add_issue(conn, batch_id, p["id"], p["sku"], "IMG_MATCH_UNVERIFIED", "low", "image", f"{base}Local quality checked; product-image match not AI-verified. {ref_text}".strip(), "Configure AI key (GEMINI_API_KEY/GROQ_API_KEY) to verify image matches product name/web reference", source="rule", meta=local_meta)
+    conn.execute("UPDATE batches SET status='ingested', summary_json=? WHERE id=?", (json.dumps(summary, ensure_ascii=False, default=str), batch_id))
     conn.commit()
     conn.close()
-    return {"checked": checked, "ai_used": ai_used, "web_refs_checked": web_checked}
-
-
-AR_BRAND_ALIASES = {
-    "topface": ["توب فيس", "توبفيس"],
-    "dragon": ["دراجون"],
-    "beauty": ["بيوتي"],
-    "cosmo": ["كوزمو", "كوسمو"],
-    "loreal": ["لوريال"],
-    "l'oreal": ["لوريال"],
-    "maybelline": ["ميبلين"],
-    "nyx": ["نيكس"],
-    "essence": ["ايسنس", "إيسنس"],
-    "catrice": ["كاتريس"],
-    "flormar": ["فلورمار"],
-    "note": ["نوت"],
-    "sivanna": ["سيفانا"],
-    "bourjois": ["برجوا"],
-    "pink": ["بينك"],
-    "rose": ["روز"],
-}
-
-
-def _norm_ar(s: str) -> str:
-    s = (s or "").strip().lower()
-    # normalize common Arabic variants
-    repl = {"أ":"ا","إ":"ا","آ":"ا","ة":"ه","ى":"ي","ؤ":"و","ئ":"ي","ـ":""}
-    for a,b in repl.items(): s = s.replace(a,b)
-    s = re.sub(r"[\s\-_]+", " ", s)
-    return s
-
-
-def _phonetic_key_en(token: str) -> str:
-    t = re.sub(r"[^a-z0-9]", "", token.lower())
-    t = t.replace("ph","f").replace("ck","k").replace("ce","s").replace("ci","s")
-    t = re.sub(r"[aeiouy]+", "", t)
-    return t
-
-
-def _phonetic_key_ar(token: str) -> str:
-    t = _norm_ar(token)
-    t = re.sub(r"[^اآبپتثجچحخدذرزژسشصضطظعغفقكلمنهوي0-9 ]", "", t)
-    # rough consonant skeleton
-    keep = []
-    vowels = set("اوي")
-    for ch in t:
-        if ch == " ":
-            continue
-        if ch not in vowels:
-            keep.append(ch)
-    return "".join(keep)
-
-
-def _brand_mentioned(name_en: str, name_ar: str) -> tuple[bool, str | None]:
-    m = re.match(r"([A-Za-z][A-Za-z0-9\-']+)", (name_en or "").strip())
-    if not m:
-        return True, None
-    brand = m.group(1).lower()
-    ar = _norm_ar(name_ar)
-    # direct latin mention
-    if brand in name_ar.lower():
-        return True, brand
-    # known aliases
-    for alias in AR_BRAND_ALIASES.get(brand, []):
-        if _norm_ar(alias) in ar:
-            return True, brand
-    # phonetic/substring fallback (conservative): check if any arabic token skeleton contains brand skeleton
-    brand_key = _phonetic_key_en(brand)
-    if len(brand_key) < 3:
-        return True, brand
-    ar_tokens = re.split(r"\s+", ar)
-    for tok in ar_tokens:
-        if not tok:
-            continue
-        # transliteration-like rough match: brand appears as latin-ish sound in arabic token skeleton
-        if brand in tok:
-            return True, brand
-        tk = _phonetic_key_ar(tok)
-        if brand_key and (brand_key == tk or (len(brand_key) >= 4 and (brand_key in tk or tk in brand_key))):
-            return True, brand
-    # also try common first token alias by loose startswith
-    return False, brand
-
-
-def _extract_size_tokens(text: str) -> set[str]:
-    t = (text or "").lower().replace("مل", "ml").replace("جم", "g")
-    out = set()
-    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(ml|g|kg|oz|l)\b", t, re.I):
-        out.add(m.group(1).lstrip('0') + m.group(2).lower())
-    # shade numbers like 01, 02
-    for m in re.finditer(r"\b(?:no\.?|shade|رقم)\s*([0-9]{1,3})\b", t, re.I):
-        out.add("no"+m.group(1).lstrip('0'))
-    return out
-
-
-def _heuristic_text_issues(p: dict[str, Any]) -> list[tuple]:
-    issues = []
-    name_en = (p.get("name_en") or "").strip()
-    name_ar = (p.get("name_ar") or "").strip()
-    desc_en = (p.get("desc_en") or "").strip()
-    desc_ar = (p.get("desc_ar") or "").strip()
-    if not name_en:
-        issues.append(("NAME_MISSING", "high", "name_en", "English name is missing", "Add English product name"))
-    if not name_ar:
-        issues.append(("NAME_MISSING", "high", "name_ar", "Arabic name is missing", "Add Arabic product name"))
-    if name_en and name_ar:
-        # numeric/size mismatch (real issue)
-        en_nums = _extract_size_tokens(name_en) or set(re.findall(r"\d+(?:\.\d+)?", name_en))
-        ar_nums = _extract_size_tokens(name_ar) or set(re.findall(r"\d+(?:\.\d+)?", name_ar))
-        if en_nums and ar_nums and not (en_nums & ar_nums):
-            issues.append(("NAME_MISMATCH_AR_EN", "high", "name", f"Size/number differs between AR and EN names ({'/'.join(sorted(en_nums))} vs {'/'.join(sorted(ar_nums))})", "Align size/shade number in both names"))
-
-        # Brand transliteration is common (Topface -> توب فيس). 
-        # Do NOT flag by rule to avoid false positives; real conflicts are handled by AI when available.
-    for field, val, lang in [("desc_en", desc_en, "English"), ("desc_ar", desc_ar, "Arabic")]:
-        if not val:
-            issues.append(("DESC_MISSING", "high", field, f"{lang} description is missing", f"Write a clear {lang} product description"))
-        elif len(val) < 30:
-            issues.append(("DESC_WEAK", "medium", field, f"{lang} description is too short", f"Expand {lang} description with key benefits/use/size"))
-    return issues
-
-
-def run_text_checks(batch_id: int, use_ai: bool = True) -> dict[str, Any]:
-    conn = get_conn()
-    products = q(conn, "SELECT * FROM products WHERE batch_id=? ORDER BY id", (batch_id,))
-    # duplicate description detection
-    desc_map: dict[str, list[int]] = {}
-    for p in products:
-        for field in ("desc_en", "desc_ar"):
-            v = (p.get(field) or "").strip().lower()
-            if len(v) >= 40:
-                desc_map.setdefault(f"{field}:{v}", []).append(p["id"])
-    dup_ids = {pid for ids in desc_map.values() if len(ids) > 1 for pid in ids}
-
-    ai_used = 0
-    for p in products:
-        # rule-based first
-        for itype, sev, field, comment, fix in _heuristic_text_issues(p):
-            _add_issue(conn, batch_id, p["id"], p["sku"], itype, sev, field, comment, fix, source="rule")
-        for field in ("desc_en", "desc_ar"):
-            v = (p.get(field) or "").strip().lower()
-            key = f"{field}:{v}"
-            if len(v) >= 40 and len(desc_map.get(key, [])) > 1:
-                _add_issue(conn, batch_id, p["id"], p["sku"], "DESC_DUPLICATE", "medium", field, "Description is duplicated across multiple products", "Write a product-specific description")
-            if len(v) >= 40 and _looks_generic(v):
-                _add_issue(conn, batch_id, p["id"], p["sku"], "DESC_GENERIC", "medium", field, "Description looks generic/template-like", "Replace with specific benefits, ingredients, size, usage")
-
-        # AI (optional, cached) - only when there is a reason or description is generic/missing
-        desc_en = (p.get("desc_en") or "").strip()
-        desc_ar = (p.get("desc_ar") or "").strip()
-        needs_ai = (not desc_en) or (not desc_ar) or _looks_generic(desc_en.lower()) or _looks_generic(desc_ar.lower())
-        if use_ai and has_llm() and needs_ai:
-            cache_key = "txt3:" + (p.get("row_hash") or row_hash({k: p.get(k) for k in ("sku","name_en","name_ar","desc_en","desc_ar","price")}))
-            cached = cache_get(conn, cache_key)
-            result = cached
-            if result is None:
-                result = _ai_text_review(p)
-                if result.get("ai") == "ok":
-                    cache_set(conn, cache_key, "text", result)
-                    conn.commit()
-            if result.get("ai") == "ok":
-                ai_used += 1
-                for issue in result.get("issues", []):
-                    _add_issue(conn, batch_id, p["id"], p["sku"], issue.get("type","DESC_WEAK"), issue.get("severity","medium"), issue.get("field"), issue.get("comment",""), issue.get("suggested_fix",""), source="ai", meta=issue.get("meta"))
-    conn.commit()
-    conn.close()
-    return {"products": len(products), "ai_used": ai_used, "duplicate_desc_products": len(dup_ids)}
-
-
-def _looks_generic(text: str) -> bool:
-    markers = [
-        "targeted skincare step", "designed to support", "easy to add to your routine",
-        "منتج للعناية", "مصمم لدعم", "سهل الإضافة إلى روتينك", "خطوة مستهدفة"
-    ]
-    t = text.lower()
-    hits = sum(1 for m in markers if m in t)
-    return hits >= 2
-
-
-def _ai_text_review(p: dict[str, Any]) -> dict[str, Any]:
-    prompt = {
-        "sku": p.get("sku"),
-        "name_en": p.get("name_en"),
-        "name_ar": p.get("name_ar"),
-        "desc_en": p.get("desc_en"),
-        "desc_ar": p.get("desc_ar"),
-        "price_egp": p.get("price"),
+    return {
+        "batch_id": batch_id,
+        "mapping": ingest["mapping"],
+        "mapping_confidence": ingest.get("mapping_confidence", {}),
+        "products": len(ingest["products"]),
+        "name_ar_populated": sum(1 for p in ingest["products"] if p.get("name_ar")),
+        "with_images": sum(1 for p in ingest["products"] if images_for_product(p, image_index)),
+        "missing_images": sum(1 for p in ingest["products"] if not images_for_product(p, image_index)),
     }
-    system = (
-        "You are a product QA reviewer for Egyptian e-commerce listings. Return STRICT JSON: {\"issues\":[...]}. "
-        "Each issue: {type,severity,field,comment,suggested_fix}. "
-        "Allowed types: NAME_MISMATCH_AR_EN,NAME_TYPO,DESC_GENERIC,DESC_WEAK,DESC_MISSING. "
-        "Rules: "
-        "1) NAME_MISMATCH_AR_EN only for REAL conflicts (different product/brand/size/shade). "
-        "Arabic transliteration of brand names is NORMAL (Topface=توب فيس, Dragon=دراجون) - do NOT flag it. "
-        "2) Flag missing/very weak/generic descriptions. "
-        "3) When description is generic or weak, suggested_fix MUST contain a better replacement description in the same language (concise, specific: product type, use, size/shade if known). "
-        "4) Do not invent medical claims or unknown specs."
-    )
-    return llm_json(system, prompt)
 
 
-def _openai_json(system: str, payload: dict[str, Any]) -> dict[str, Any]:
-    key = os.environ["OPENAI_API_KEY"]
-    model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-    body = {
-        "model": model,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+def get_mapping(batch_id: int, sample_limit: int = 8) -> dict[str, Any] | None:
+    conn = get_conn()
+    batch = q1(conn, "SELECT * FROM batches WHERE id=?", (batch_id,))
+    if not batch:
+        conn.close()
+        return None
+    summary = _load_json(batch.get("summary_json"), {})
+    products = q(conn, "SELECT * FROM products WHERE batch_id=? ORDER BY id LIMIT ?", (batch_id, sample_limit))
+    total = q1(conn, "SELECT COUNT(*) c FROM products WHERE batch_id=?", (batch_id,))
+    conn.close()
+    headers = summary.get("headers") or []
+    return {
+        "batch_id": batch_id,
+        "mapping": summary.get("mapping") or {},
+        "mapping_confidence": summary.get("mapping_confidence") or {},
+        "headers": headers,
+        "header_row": summary.get("header_row"),
+        "sheet_name": summary.get("sheet_name"),
+        "total_products": (total or {}).get("c", 0),
+        "sample": [
+            {
+                "row": p.get("row_index"), "sku": p.get("sku"), "name_en": p.get("name_en"),
+                "name_ar": p.get("name_ar"), "desc_en": p.get("desc_en"), "desc_ar": p.get("desc_ar"),
+                "price": p.get("price"), "sale_price": p.get("sale_price"), "has_sale": p.get("has_sale"),
+            }
+            for p in products
         ],
-        "temperature": 0.2,
     }
-    r = httpx.post("https://api.openai.com/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body, timeout=60)
-    r.raise_for_status()
-    content = r.json()["choices"][0]["message"]["content"]
-    data = json.loads(content)
-    data["ai"] = "ok"
-    data.setdefault("issues", [])
-    return data
 
 
-def _anthropic_json(system: str, payload: dict[str, Any]) -> dict[str, Any]:
-    key = os.environ["ANTHROPIC_API_KEY"]
-    model = os.environ.get("ANTHROPIC_MODEL", "claude-3-5-haiku-latest")
-    body = {
-        "model": model,
-        "max_tokens": 800,
-        "system": system,
-        "messages": [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-    }
-    r = httpx.post("https://api.anthropic.com/v1/messages", headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}, json=body, timeout=60)
-    r.raise_for_status()
-    content = r.json()["content"][0]["text"]
-    # extract JSON
-    m = re.search(r"\{.*\}", content, re.S)
-    data = json.loads(m.group(0) if m else content)
-    data["ai"] = "ok"
-    data.setdefault("issues", [])
-    return data
+
+# ---------------------------------------------------------------------------
+# Persistence helpers
+# ---------------------------------------------------------------------------
+
+def _persist(conn, batch_id: int, f: dict[str, Any], source: str | None = None) -> bool:
+    ftype = validate_type(str(f.get("type") or "OTHER"))
+    desc = str(f.get("description") or f.get("comment") or "").strip()
+    evidence = str(f.get("evidence") or "").strip() or None
+    if not desc and not evidence:
+        return False
+    severity = str(f.get("severity") or "medium").lower()
+    if severity not in ("high", "medium", "low", "info"):
+        severity = "medium"
+    add_finding(
+        conn,
+        batch_id,
+        f.get("product_id"),
+        f.get("sku"),
+        f.get("field"),
+        ftype,
+        severity,
+        desc,
+        evidence=evidence,
+        confidence=f.get("confidence"),
+        source=source or f.get("source") or "rule",
+        suggested_fix=f.get("suggested_fix"),
+        meta=f.get("meta"),
+    )
+    return True
 
 
-def run_price_checks(batch_id: int, max_items: int | None = None) -> dict[str, Any]:
-    conn = get_conn()
-    if max_items is None:
-        products = q(conn, "SELECT * FROM products WHERE batch_id=? AND price IS NOT NULL ORDER BY id", (batch_id,))
-    else:
-        products = q(conn, "SELECT * FROM products WHERE batch_id=? AND price IS NOT NULL ORDER BY id LIMIT ?", (batch_id, max_items))
-    checked = 0
-    provider = None
-    has_search_key = bool(os.environ.get("SERPER_API_KEY") or os.environ.get("TAVILY_API_KEY"))
-    for idx, p in enumerate(products, start=1):
-        query = _price_query(p)
-        if not query:
-            continue
-        key = "price2:" + sha256_bytes(query.lower().encode("utf-8"))
-        cached = price_cache_get(conn, key, max_age_hours=24)
-        if cached is None:
-            if not has_search_key:
-                # no point hammering ddgs for 600+ items
-                cached = {"provider": "none", "items": [], "error": "No search API key configured"}
-            else:
-                cached = _search_price(query)
-            price_cache_set(conn, key, query, cached)
-        result = cached
-        provider = result.get("provider") or provider
-        checked += 1
-        _apply_price_result(conn, batch_id, p, result)
-        if idx % 25 == 0:
+def _normalize_ai_issue(raw: dict[str, Any], field_hint: str | None = None) -> dict[str, Any] | None:
+    raw = dict(raw)
+    raw["type"] = _AI_TYPE_MAP.get(str(raw.get("type") or "").upper(), raw.get("type"))
+    norm = normalize_finding(raw)
+    if not norm:
+        return None
+    if not norm.get("evidence"):
+        return None
+    if norm.get("confidence") is None:
+        norm["confidence"] = 0.55
+    if norm["confidence"] < 0.5:
+        return None
+    if not norm.get("field"):
+        norm["field"] = field_hint
+    return norm
+
+
+# ---------------------------------------------------------------------------
+# AI: vision (two passes), auditor, description improvements
+# ---------------------------------------------------------------------------
+
+_VISION_BLIND_SYSTEM = (
+    "You are a product-image analyst for an e-commerce catalog. "
+    "Look at the image and return STRICT JSON: "
+    '{"product_type":"","colors":[],"brand_text":"","item_count":0,"view":"","garbled_text":false,"description":""}. '
+    "Describe only what is visibly verifiable. Do not infer size, fit, material or price. "
+    "If printed text is garbled/unreadable, set garbled_text true and quote what is visible."
+)
+
+_VISION_COMPARE_SYSTEM = (
+    "You are a meticulous catalog QA reviewer. You will receive image FACTS and the product row. "
+    "Compare the image with the product name/description and return STRICT JSON: "
+    '{"match":"correct|wrong|uncertain","confidence":0.0,"evidence":"","issues":[]}. '
+    "Each issue: {type,severity,field,description,evidence,confidence,suggested_fix}. "
+    "Allowed types: PRODUCT_TYPE_MISMATCH, COLOR_MISMATCH, BRAND_MISMATCH, MULTIPLE_ITEMS, GARBLED_TEXT, BLUR, OTHER. "
+    "Flag only clear conflicts and quote the visible evidence. Arabic transliteration of brand names is NORMAL - never flag it. "
+    "Never claim size, fit, material or authenticity."
+)
+
+_AUDITOR_SYSTEM = (
+    "You are a meticulous e-commerce catalog editor. Given one product row, its existing findings and batch statistics, "
+    "list every problem a careful editor would find. Return STRICT JSON {\"issues\":[...]}. "
+    "Each issue: {type,severity,field,description,evidence,confidence,suggested_fix}. "
+    "Allowed types: " + ", ".join(TAXONOMY) + ". "
+    "Rules: every issue MUST include evidence quoting the exact field value or image fact; never invent specs, materials or claims; "
+    "never flag Arabic transliteration of brand names; use OTHER only when no specific type fits. "
+    "If descriptions are generic/template-like, put a concrete improved description in BOTH languages inside suggested_fix. "
+    "Return an empty issues list if the row is fine. Temperature is low; be conservative."
+)
+
+
+def _image_hash(p: dict[str, Any]) -> str | None:
+    paths = p.get("image_paths") or []
+    return paths[0].get("hash") if paths else p.get("image_hash")
+
+
+def _vision_product(p: dict[str, Any], conn) -> tuple[list[dict[str, Any]], str | None]:
+    path = p.get("image_path")
+    if not path or not Path(path).exists():
+        return [], "image_not_checked"
+    ih = _image_hash(p) or ""
+    blind_key = f"vis_blind:{ih}"
+    blind = cache_get(conn, blind_key)
+    if blind is None:
+        blind = llm_json(_VISION_BLIND_SYSTEM, {"sku": p.get("sku")}, image_path=path)
+        if blind.get("ai") == "ok":
+            cache_set(conn, blind_key, "vision_blind", blind)
             conn.commit()
-    conn.commit()
-    conn.close()
-    note = "ok"
-    if provider in (None, "none"):
-        note = "No market price check (configure SERPER_API_KEY or TAVILY_API_KEY in .env)."
-    return {"checked": checked, "provider": provider, "note": note}
+    if blind.get("ai") != "ok":
+        return [], "vision_unavailable"
 
+    facts = {k: blind.get(k) for k in ("product_type", "colors", "brand_text", "item_count", "view", "garbled_text", "description")}
+    compare_key = f"vis_cmp:{ih}:{p.get('row_hash')}"
+    cmp_res = cache_get(conn, compare_key)
+    if cmp_res is None:
+        payload = {
+            "image_facts": facts,
+            "sku": p.get("sku"),
+            "name_en": p.get("name_en"),
+            "name_ar": p.get("name_ar"),
+            "desc_en": (p.get("desc_en") or "")[:500],
+            "desc_ar": (p.get("desc_ar") or "")[:500],
+        }
+        cmp_res = llm_json(_VISION_COMPARE_SYSTEM, payload, image_path=path)
+        if cmp_res.get("ai") == "ok":
+            cache_set(conn, compare_key, "vision_compare", cmp_res)
+            conn.commit()
+    if cmp_res.get("ai") != "ok":
+        return [], "vision_unavailable"
+
+    out: list[dict[str, Any]] = []
+    if facts.get("garbled_text") is True:
+        ev = str(facts.get("brand_text") or facts.get("description") or "").strip()
+        out.append({
+            "product_id": p["id"], "sku": p.get("sku"), "field": "image", "type": "GARBLED_TEXT",
+            "severity": "medium", "description": "Printed text in the image appears garbled/unreadable",
+            "evidence": ev or "garbled_text=true", "confidence": 0.6, "source": "ai-vision",
+            "suggested_fix": "Replace with a clean product image", "meta": facts,
+        })
+    for raw in cmp_res.get("issues") or []:
+        norm = _normalize_ai_issue(raw, "image")
+        if not norm:
+            continue
+        norm.update({"product_id": p["id"], "sku": p.get("sku"), "source": "ai-vision",
+                     "meta": {**(norm.get("meta") or {}), "image_facts": facts}})
+        out.append(norm)
+    return out, None
+
+
+def _auditor_product(p: dict[str, Any], conn, batch_stats: dict[str, Any], existing: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str | None]:
+    key = f"audit:{p.get('row_hash')}"
+    cached = cache_get(conn, key)
+    if cached is None:
+        payload = {
+            "row": {
+                "sku": p.get("sku"), "name_en": p.get("name_en"), "name_ar": p.get("name_ar"),
+                "desc_en": p.get("desc_en"), "desc_ar": p.get("desc_ar"),
+                "price": p.get("price"), "sale_price": p.get("sale_price"), "has_sale": p.get("has_sale"),
+                "extra": p.get("extra") or {},
+            },
+            "existing_findings": [
+                {"field": f.get("field"), "type": f.get("type"), "severity": f.get("severity"),
+                 "description": f.get("description"), "evidence": f.get("evidence")}
+                for f in existing[:25]
+            ],
+            "batch_stats": batch_stats,
+        }
+        cached = llm_json(_AUDITOR_SYSTEM, payload)
+        if cached.get("ai") == "ok":
+            cache_set(conn, key, "audit", cached)
+            conn.commit()
+    if cached.get("ai") != "ok":
+        return [], "text_ai_unavailable"
+    out = []
+    for raw in cached.get("issues") or []:
+        norm = _normalize_ai_issue(raw, raw.get("field") or "name")
+        if not norm:
+            continue
+        norm.update({"product_id": p["id"], "sku": p.get("sku"), "source": "ai-auditor"})
+        out.append(norm)
+    return out, None
+
+
+# ---------------------------------------------------------------------------
+# AI: market prices
+# ---------------------------------------------------------------------------
 
 def _price_query(p: dict[str, Any]) -> str | None:
-    name = (p.get("name_en") or "").strip()
-    if not name:
-        name = (p.get("name_ar") or "").strip()
+    name = (p.get("name_en") or p.get("name_ar") or "").strip()
     if not name:
         return None
-    # keep meaningful tokens (brand + product + size/shade) for better matching
-    name = re.sub(r"\s+", " ", name).strip()[:100]
+    name = re.sub(r"\s+", " ", name)[:100]
     return f"{name} price Egypt site:amazon.eg OR site:noon.com OR site:jumia.com.eg"
 
 
-def _search_price(query: str) -> dict[str, Any]:
-    res = search_market(query)
-    res.setdefault("items", [])
-    return res
-
-
-def _search_product_images(query: str) -> dict[str, Any]:
-    from .providers import search_images
-    res = search_images(query, limit=5)
-    res.setdefault("items", [])
-    return res
-
-
-def _extract_price_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    out = []
-    for it in items:
-        title = it.get("title") or ""
-        link = it.get("link") or ""
-        snippet = it.get("snippet") or ""
-        blob = " ".join([title, snippet])
-        # extract EGP-like numbers
-        prices = []
-        for m in re.finditer(r"(?:EGP|LE|ج\.م|جم)?\s*([0-9]{2,6}(?:\.[0-9]{1,2})?)", blob, re.I):
-            v = parse_price(m.group(1))
-            if v and 20 <= v <= 200000:
-                prices.append(v)
-        # prefer plausible ones
-        if prices:
-            out.append({"title": title, "link": link, "price": min(prices), "all": prices[:4]})
-    return out[:5]
-
-
-
-
-def _ai_image_review(p: dict[str, Any], image_path: Path, web: dict[str, Any] | None = None) -> dict[str, Any]:
-    system = (
-        "You are a product image QA reviewer. Return STRICT JSON: {\"issues\":[...]}. "
-        "Each issue: {type,severity,field,comment,suggested_fix}. "
-        "Allowed types: IMG_WRONG_PRODUCT,IMG_TEXT_OVERLAY,IMG_BLURRY,IMG_BAD_ASPECT. "
-        "Compare uploaded image to product name/description and any reference web image hints. "
-        "Flag only clear problems: wrong product type/brand/shade cues, obvious watermark/text overlay, clearly blurry/unusable image. "
-        "If image plausibly matches the named product, return no issues. Do not guess unseen details."
-    )
-    refs = []
-    for it in (web or {}).get("items", [])[:3]:
-        refs.append({"title": it.get("title"), "source": it.get("source") or it.get("link"), "imageUrl": it.get("imageUrl")})
-    payload = {"sku": p.get("sku"), "name_en": p.get("name_en"), "name_ar": p.get("name_ar"), "desc_en": (p.get("desc_en") or "")[:300], "desc_ar": (p.get("desc_ar") or "")[:300], "reference_images": refs}
-    return llm_json(system, payload, image_path=str(image_path))
-
-
-def _openai_vision_json(system: str, payload: dict[str, Any], image_path: Path) -> dict[str, Any]:
-    key = os.environ["OPENAI_API_KEY"]
-    model = os.environ.get("OPENAI_VISION_MODEL", os.environ.get("OPENAI_MODEL", "gpt-4o-mini"))
-    mime = "image/png" if image_path.suffix.lower() == ".png" else "image/webp" if image_path.suffix.lower() == ".webp" else "image/jpeg"
-    b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-    body = {
-        "model": model,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": [
-                {"type": "text", "text": json.dumps(payload, ensure_ascii=False)},
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
-            ]}
-        ],
-        "temperature": 0.1,
-    }
-    r = httpx.post("https://api.openai.com/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body, timeout=90)
-    r.raise_for_status()
-    content = r.json()["choices"][0]["message"]["content"]
-    data = json.loads(content)
-    data["ai"] = "ok"; data.setdefault("issues", [])
-    return data
-
-
-def _anthropic_vision_json(system: str, payload: dict[str, Any], image_path: Path) -> dict[str, Any]:
-    key = os.environ["ANTHROPIC_API_KEY"]
-    model = os.environ.get("ANTHROPIC_MODEL", "claude-3-5-haiku-latest")
-    media = "image/png" if image_path.suffix.lower() == ".png" else "image/webp" if image_path.suffix.lower() == ".webp" else "image/jpeg"
-    b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-    body = {
-        "model": model,
-        "max_tokens": 800,
-        "system": system,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": json.dumps(payload, ensure_ascii=False)},
-            {"type": "image", "source": {"type": "base64", "media_type": media, "data": b64}}
-        ]}],
-    }
-    r = httpx.post("https://api.anthropic.com/v1/messages", headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}, json=body, timeout=90)
-    r.raise_for_status()
-    content = r.json()["content"][0]["text"]
-    m = re.search(r"\{.*\}", content, re.S)
-    data = json.loads(m.group(0) if m else content)
-    data["ai"] = "ok"; data.setdefault("issues", [])
-    return data
-
-def _overall_status(issues: list[dict[str, Any]]) -> str:
-    sevs = {str(i.get("severity")) for i in issues if i.get("status") != "resolved"}
-    if "high" in sevs:
-        return "Fix"
-    if "medium" in sevs or "low" in sevs:
-        return "Review"
-    return "OK"
-
-
-def _issues_for(product_issues: list[dict[str, Any]], fields: set[str], types: set[str] | None = None) -> list[dict[str, Any]]:
-    out = []
-    for i in product_issues:
-        if i.get("status") == "resolved":
-            continue
-        if types is not None and i.get("issue_type") not in types:
-            continue
-        f = i.get("field") or ""
-        if f in fields or (not f and types is not None):
-            out.append(i)
-    return out
-
-
-def _field_label(field: str | None, issue_type: str = "") -> str:
-    f = (field or "").lower()
-    t = (issue_type or "").upper()
-    if f.startswith("name") or "NAME" in t:
-        return "الاسم/Name"
-    if f == "price" or t.startswith("PRICE_"):
-        return "السعر/Price"
-    if f == "image" or t.startswith("IMG_"):
-        return "الصورة/Image"
-    if f.startswith("desc") or t.startswith("DESC_"):
-        return "الوصف/Description"
-    return "أخرى/Other"
-
-
-def _fmt_issues(items: list[dict[str, Any]], with_category: bool = False) -> str:
-    parts = []
-    for i in items:
-        msg = (i.get("comment") or i.get("issue_type") or "").strip()
-        if not msg:
-            continue
-        if with_category:
-            msg = f"[{_field_label(i.get('field'), i.get('issue_type',''))}] {msg}"
-        parts.append(msg)
-    # dedupe preserve order
-    seen=set(); out=[]
-    for p in parts:
-        if p not in seen:
-            seen.add(p); out.append(p)
-    return " | ".join(out)
-
-
-def _fmt_fixes(items: list[dict[str, Any]]) -> str:
-    parts = []
-    for i in items:
-        msg = (i.get("suggested_fix") or "").strip()
-        if msg:
-            parts.append(msg)
-    seen=set(); out=[]
-    for p in parts:
-        if p not in seen:
-            seen.add(p); out.append(p)
-    return " | ".join(out)
-
-def _apply_price_result(conn, batch_id: int, p: dict[str, Any], result: dict[str, Any]) -> None:
-    items = [it for it in (result.get("items") or []) if it.get("price")]
+def _market_product(p: dict[str, Any], conn) -> tuple[list[dict[str, Any]], str | None, dict[str, Any] | None]:
+    price = p.get("price")
+    if not price:
+        return [], None, None
+    query = _price_query(p)
+    if not query:
+        return [], None, None
+    key = f"market:{p.get('row_hash')}"
+    res = cache_get(conn, key)
+    if res is None:
+        res = search_market(query)
+        if res.get("items") or res.get("provider") in ("none", "error"):
+            cache_set(conn, key, "market", res)
+            conn.commit()
+    items = [it for it in (res.get("items") or []) if it.get("price")]
     if not items:
-        # No search provider configured: skip noisy per-product errors.
-        if result.get("provider") in (None, "none") and not result.get("error"):
-            return
-        reason = result.get("error") or "No market price found"
-        if result.get("provider") in (None, "none"):
-            reason = "No market price found (search API key not configured)"
-        _add_issue(conn, batch_id, p["id"], p["sku"], "PRICE_UNKNOWN", "low", "price", reason, "Configure SERPER_API_KEY/TAVILY_API_KEY in .env, then rerun price check", source="price", meta=result)
-        return
+        if res.get("provider") == "error" or res.get("errors"):
+            return [], "market_price_unavailable", None
+        return [], "market_price_not_found", None
     prices = sorted(float(it["price"]) for it in items)
-    # median is more robust than min
-    mid = len(prices)//2
-    market = prices[mid] if len(prices) % 2 == 1 else (prices[mid-1] + prices[mid]) / 2
-    local = float(p["price"])
-    diff_pct = ((local - market) / market) * 100 if market else 0
-    best = min(items, key=lambda x: abs(float(x.get("price", 10**12)) - market))
-    meta = {"local": local, "market": market, "diff_pct": round(diff_pct, 1), "source": best.get("link"), "provider": result.get("provider"), "samples": prices[:5]}
+    mid = len(prices) // 2
+    market = prices[mid] if len(prices) % 2 == 1 else (prices[mid - 1] + prices[mid]) / 2
+    diff_pct = ((float(price) - market) / market) * 100 if market else 0.0
+    best = min(items, key=lambda x: abs(float(x.get("price", 0)) - market))
+    meta = {
+        "local": float(price), "market": round(market, 2), "diff_pct": round(diff_pct, 1),
+        "url": best.get("link"), "provider": res.get("provider"),
+        "checked_at": datetime.now(timezone.utc).date().isoformat(), "samples": prices[:5],
+    }
+    out = []
     if diff_pct >= 20:
-        _add_issue(conn, batch_id, p["id"], p["sku"], "PRICE_HIGH", "medium", "price", f"Price is {diff_pct:.0f}% above market median ({market:.0f} EGP)", f"Review price; market median {market:.0f} EGP. Source: {best.get('link','')}", source="price", meta=meta)
+        out.append({
+            "product_id": p["id"], "sku": p.get("sku"), "field": "price", "type": "PRICE_ABOVE_MARKET",
+            "severity": "medium", "description": f"Store price is {diff_pct:.0f}% above the market median ({market:.0f} EGP)",
+            "evidence": f"store={price:.0f} EGP, market median={market:.0f} EGP; {best.get('link') or 'source n/a'} ({meta['checked_at']})",
+            "confidence": 0.6 if len(items) >= 3 else 0.5, "source": "market",
+            "suggested_fix": "Review the price against the linked market listings", "meta": meta,
+        })
     elif diff_pct <= -20:
-        _add_issue(conn, batch_id, p["id"], p["sku"], "PRICE_LOW", "low", "price", f"Price is {abs(diff_pct):.0f}% below market median ({market:.0f} EGP)", f"Confirm price is intentional; market median {market:.0f} EGP. Source: {best.get('link','')}", source="price", meta=meta)
-    else:
-        conn.execute("UPDATE issues SET status='resolved' WHERE batch_id=? AND product_id=? AND issue_type IN ('PRICE_UNKNOWN','PRICE_HIGH','PRICE_LOW')", (batch_id, p["id"]))
+        out.append({
+            "product_id": p["id"], "sku": p.get("sku"), "field": "price", "type": "PRICE_BELOW_MARKET",
+            "severity": "low", "description": f"Store price is {abs(diff_pct):.0f}% below the market median ({market:.0f} EGP)",
+            "evidence": f"store={price:.0f} EGP, market median={market:.0f} EGP; {best.get('link') or 'source n/a'} ({meta['checked_at']})",
+            "confidence": 0.55 if len(items) >= 3 else 0.45, "source": "market",
+            "suggested_fix": "Confirm the price is intentional", "meta": meta,
+        })
+    return out, None, meta
 
+
+# ---------------------------------------------------------------------------
+# Analysis orchestration
+# ---------------------------------------------------------------------------
 
 def analyze_batch(batch_id: int, use_ai: bool = True, do_price: bool = True, progress_cb=None) -> dict[str, Any]:
-    def _p(pct: int, msg: str):
+    def _p(pct: int, msg: str) -> None:
         if progress_cb:
-            try: progress_cb(pct, msg)
-            except Exception: pass
+            try:
+                progress_cb(pct, msg)
+            except Exception:
+                pass
 
     conn = get_conn()
+    batch = q1(conn, "SELECT * FROM batches WHERE id=?", (batch_id,))
+    if not batch:
+        conn.close()
+        raise ValueError("batch not found")
     conn.execute("UPDATE batches SET status='analyzing' WHERE id=?", (batch_id,))
-    # clear previous auto issues so reruns don't leave stale results,
-    # but keep ingest-structural issues (missing/orphan) which are rechecked below as needed.
-    conn.execute(
-        "DELETE FROM issues WHERE batch_id=? AND (source IN ('pillow','ai','ai-vision','price') OR (source='rule' AND issue_type NOT IN ('IMG_MISSING','IMG_ORPHAN')))",
-        (batch_id,),
-    )
+    # Keep manual review edits; recompute everything else.
+    conn.execute("DELETE FROM findings WHERE batch_id=? AND source!='manual'", (batch_id,))
+    conn.commit()
+    rows = [hydrate_product(p) for p in q(conn, "SELECT * FROM products WHERE batch_id=? ORDER BY id", (batch_id,))]
+    conn.close()
+
+    _p(5, "preparing")
+
+    health: dict[str, Any] = {}
+    ai_ok = use_ai and has_llm()
+    vision_ok = use_ai and has_vision_llm()
+    market_ok = do_price and has_search()
+    if use_ai:
+        try:
+            health = llm_health()
+        except Exception:
+            health = {}
+
+    not_checked: dict[int, list[str]] = defaultdict(list)
+    low_confidence: list[dict[str, Any]] = []
+    batch_stats = {
+        "products": len(rows),
+        "with_price": sum(1 for p in rows if p.get("price")),
+        "with_sale": sum(1 for p in rows if p.get("has_sale")),
+        "with_images": sum(1 for p in rows if p.get("image_paths")),
+        "duplicate_names": 0,
+    }
+    name_counts = Counter((p.get("name_en") or "").strip().lower() for p in rows if (p.get("name_en") or "").strip())
+    batch_stats["duplicate_names"] = sum(1 for c in name_counts.values() if c > 1)
+
+    conn = get_conn()
+    _p(15, "text and price rules")
+    rule_findings = layer1_within_row(rows) + layer2_cross_row(rows)
+    _p(30, "image checks")
+    ref = image_reference(rows)
+    image_findings, _ = layer3_images_local(rows, reference=ref)
+    for f in rule_findings + image_findings:
+        _persist(conn, batch_id, f)
     conn.commit()
     conn.close()
-    _p(20, "image checks")
-    img = run_image_checks(batch_id, use_ai=use_ai)
-    _p(65, "text checks")
-    txt = run_text_checks(batch_id, use_ai=use_ai)
-    _p(85, "price checks")
-    price = run_price_checks(batch_id) if do_price else {"checked": 0}
-    _p(95, "saving")
+
+    # Image vision (two passes) + auditor + market, parallel where possible.
+    workers = _int_env("ANALYSIS_WORKERS", 4)
+    vision_tasks = 0
+    audit_tasks = 0
+    price_tasks = 0
+    ai_findings_all: list[dict[str, Any]] = []
+
+    if use_ai:
+        _p(45, "vision checks")
+        conn = get_conn()
+        existing_by_pid: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for f in q(conn, "SELECT * FROM findings WHERE batch_id=?", (batch_id,)):
+            if f.get("product_id"):
+                existing_by_pid[f["product_id"]].append(f)
+        conn.close()
+
+        def _vision_worker(p: dict[str, Any]):
+            c = get_conn()
+            try:
+                return p["id"], _vision_product(p, c)
+            except Exception:
+                return p["id"], ([], "vision_unavailable")
+            finally:
+                c.close()
+
+        if vision_ok:
+            targets = [p for p in rows if p.get("image_path")]
+            vision_tasks = len(targets)
+            if targets:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    for pid, (fs, reason) in ex.map(_vision_worker, targets):
+                        if reason:
+                            not_checked[pid].append(reason)
+                        ai_findings_all.extend(fs)
+        else:
+            for p in rows:
+                if p.get("image_path"):
+                    not_checked[p["id"]].append("vision_no_key")
+
+        _p(70, "catalog auditor")
+        if ai_ok:
+            def _audit_worker(item: tuple[dict[str, Any], list[dict[str, Any]]]):
+                p, existing = item
+                c = get_conn()
+                try:
+                    return p["id"], _auditor_product(p, c, batch_stats, existing)
+                except Exception:
+                    return p["id"], ([], "text_ai_unavailable")
+                finally:
+                    c.close()
+
+            audit_items = [(p, existing_by_pid.get(p["id"], [])) for p in rows]
+            audit_tasks = len(audit_items)
+            if audit_items:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    for pid, (fs, reason) in ex.map(_audit_worker, audit_items):
+                        if reason:
+                            not_checked[pid].append(reason)
+                        ai_findings_all.extend(fs)
+        else:
+            for p in rows:
+                not_checked[p["id"]].append("text_ai_no_key")
+    else:
+        for p in rows:
+            if p.get("image_path"):
+                not_checked[p["id"]].append("vision_disabled")
+            not_checked[p["id"]].append("text_ai_disabled")
+
+    # Persist AI findings (drop low confidence into a separate list).
     conn = get_conn()
-    counts = q(conn, "SELECT issue_type, COUNT(*) c FROM issues WHERE batch_id=? AND status!='resolved' GROUP BY issue_type ORDER BY c DESC", (batch_id,))
-    total = q1(conn, "SELECT COUNT(*) c FROM issues WHERE batch_id=? AND status!='resolved'", (batch_id,))
-    existing = q1(conn, "SELECT summary_json FROM batches WHERE id=?", (batch_id,)) or {}
-    try:
-        base = json.loads(existing.get("summary_json") or "{}")
-    except Exception:
-        base = {}
-    if not isinstance(base, dict):
-        base = {}
-    base.update({"image": img, "text": txt, "price": price, "issue_counts": counts, "open_issues": (total or {}).get("c", 0)})
-    conn.execute("UPDATE batches SET status='done', summary_json=? WHERE id=?", (json.dumps(base, ensure_ascii=False), batch_id))
+    for f in ai_findings_all:
+        conf = f.get("confidence")
+        if conf is not None and float(conf) < 0.5:
+            low_confidence.append({k: f.get(k) for k in ("sku", "field", "type", "description", "evidence", "confidence", "source")})
+            continue
+        _persist(conn, batch_id, f)
+    conn.commit()
+
+    # Market prices.
+    market_meta: dict[int, dict[str, Any]] = {}
+    if do_price:
+        _p(85, "market prices")
+        priced = [p for p in rows if p.get("price")]
+        if market_ok:
+            def _price_worker(p: dict[str, Any]):
+                c = get_conn()
+                try:
+                    return p["id"], _market_product(p, c)
+                except Exception:
+                    return p["id"], ([], "market_price_unavailable", None)
+                finally:
+                    c.close()
+
+            price_tasks = len(priced)
+            if priced:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    for pid, (fs, reason, meta) in ex.map(_price_worker, priced):
+                        if reason:
+                            not_checked[pid].append(reason)
+                        if meta:
+                            market_meta[pid] = meta
+                        for f in fs:
+                            _persist(conn, batch_id, f)
+        else:
+            for p in priced:
+                not_checked[p["id"]].append("market_price_no_key")
+    conn.commit()
+
+    # Build summary from the single findings table.
+    findings = q(conn, "SELECT * FROM findings WHERE batch_id=? AND status!='rejected'", (batch_id,))
+    by_type = Counter(f["type"] for f in findings)
+    by_sev = Counter(f["severity"] for f in findings)
+    status_by_pid: dict[int, str] = {}
+    status_counts = Counter()
+    for p in rows:
+        pfind = [f for f in findings if f.get("product_id") == p["id"]]
+        st = product_status(pfind, not_checked.get(p["id"]))
+        status_by_pid[p["id"]] = st
+        status_counts[st] += 1
+
+    base = _load_json(batch.get("summary_json"), {})
+    base.update(
+        {
+            "generated_at": utc_now(),
+            "health": _sanitize_health(health),
+            "ai_enabled": bool(use_ai),
+            "not_checked": {str(k): v for k, v in not_checked.items()},
+            "batch_not_checked": [],
+            "low_confidence": low_confidence[:200],
+            "market": {str(k): v for k, v in market_meta.items()},
+            "findings_count": len(findings),
+            "by_type": dict(by_type),
+            "by_severity": dict(by_sev),
+            "status_counts": dict(status_counts),
+            "batch_stats": batch_stats,
+            "tasks": {"vision": vision_tasks, "auditor": audit_tasks, "price": price_tasks},
+        }
+    )
+    if not has_search():
+        base["batch_not_checked"].append("market_price_no_key")
+    if use_ai and not has_llm():
+        base["batch_not_checked"].append("text_ai_no_key")
+    if use_ai and not has_vision_llm():
+        base["batch_not_checked"].append("vision_no_key")
+    conn.execute("UPDATE batches SET status='done', summary_json=? WHERE id=?", (json.dumps(base, ensure_ascii=False, default=str), batch_id))
     conn.commit()
     conn.close()
     _p(100, "done")
-    return {"batch_id": batch_id, "image": img, "text": txt, "price": price, "issue_counts": counts}
+    return {
+        "batch_id": batch_id,
+        "findings_count": len(findings),
+        "by_type": dict(by_type),
+        "by_severity": dict(by_sev),
+        "status_counts": dict(status_counts),
+        "not_checked": {str(k): v for k, v in not_checked.items()},
+    }
 
+
+def _sanitize_health(health: dict[str, Any]) -> dict[str, Any]:
+    out = {}
+    for provider, value in (health or {}).items():
+        if not isinstance(value, dict):
+            continue
+        out[provider] = {
+            "configured": bool(value.get("configured")),
+            "ok": value.get("ok"),
+            "error_kind": value.get("error_kind"),
+            "error_code": value.get("error_code"),
+        }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Summary / read APIs
+# ---------------------------------------------------------------------------
 
 def get_batch_summary(batch_id: int, include_meta: bool = False) -> dict[str, Any] | None:
     conn = get_conn()
@@ -708,171 +742,184 @@ def get_batch_summary(batch_id: int, include_meta: bool = False) -> dict[str, An
     if not b:
         conn.close()
         return None
-    products = q(conn, "SELECT * FROM products WHERE batch_id=? ORDER BY row_index, id", (batch_id,))
-    issues = q(conn, "SELECT * FROM issues WHERE batch_id=? ORDER BY severity DESC, id DESC", (batch_id,))
+    rows = [hydrate_product(p) for p in q(conn, "SELECT * FROM products WHERE batch_id=? ORDER BY row_index, id", (batch_id,))]
+    findings = q(conn, "SELECT * FROM findings WHERE batch_id=? ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, id", (batch_id,))
     conn.close()
-    if not include_meta:
-        for p in products:
+
+    summary = _load_json(b.get("summary_json"), {})
+    not_checked = summary.get("not_checked") or {}
+    by_pid: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for f in findings:
+        if f.get("product_id"):
+            by_pid[f["product_id"]].append(f)
+
+    for p in rows:
+        pid = p["id"]
+        reasons = not_checked.get(str(pid)) or []
+        st = product_status(by_pid.get(pid, []), reasons)
+        p["status"] = st
+        p["status_ar"] = STATUS_AR.get(st, st)
+        p["not_checked"] = reasons
+        p["findings_count"] = len([f for f in by_pid.get(pid, []) if f.get("status") != "rejected"])
+        p["image_files"] = [Path(it["path"]).name for it in p.get("image_paths", []) if it.get("path")]
+        if not include_meta:
             p.pop("meta_json", None)
-        for i in issues:
-            i.pop("meta_json", None)
-    return {"batch": b, "products": products, "issues": issues}
+            p.pop("extra_json", None)
+            p.pop("image_paths_json", None)
+            p.pop("meta", None)
+            p.pop("extra", None)
+            p.pop("image_paths", None)
+            p.pop("image_path", None)
+            p.pop("image_hash", None)
+    if not include_meta:
+        for f in findings:
+            f.pop("meta_json", None)
+
+    return {
+        "batch": b,
+        "summary": summary,
+        "products": rows,
+        "findings": findings,
+        "not_checked": not_checked,
+        "batch_not_checked": summary.get("batch_not_checked") or [],
+        "counts": {
+            "findings": len([f for f in findings if f.get("status") != "rejected"]),
+            "by_type": Counter(f["type"] for f in findings if f.get("status") != "rejected"),
+            "by_severity": Counter(f["severity"] for f in findings if f.get("status") != "rejected"),
+            "statuses": Counter(p["status"] for p in rows),
+        },
+    }
 
 
-def _sev_fill(sev: str | None):
+def get_product_images(batch_id: int, product_id: int) -> list[Path]:
+    conn = get_conn()
+    p = q1(conn, "SELECT * FROM products WHERE id=? AND batch_id=?", (product_id, batch_id))
+    conn.close()
+    if not p:
+        return []
+    hp = hydrate_product(p)
+    return [Path(it["path"]) for it in hp.get("image_paths", []) if it.get("path") and Path(it["path"]).exists()]
+
+
+def update_finding(finding_id: int, status: str | None = None, ftype: str | None = None, description: str | None = None, suggested_fix: str | None = None) -> dict[str, Any] | None:
+    conn = get_conn()
+    row = q1(conn, "SELECT * FROM findings WHERE id=?", (finding_id,))
+    if not row:
+        conn.close()
+        return None
+    sets = []
+    args: list[Any] = []
+    if status in ("open", "accepted", "rejected"):
+        sets.append("status=?")
+        args.append(status)
+    if ftype:
+        sets.append("type=?")
+        args.append(validate_type(ftype))
+    if description is not None:
+        sets.append("description=?")
+        args.append(description)
+    if suggested_fix is not None:
+        sets.append("suggested_fix=?")
+        args.append(suggested_fix)
+    if sets:
+        sets.append("source='manual'")
+        args.append(finding_id)
+        conn.execute(f"UPDATE findings SET {', '.join(sets)} WHERE id=?", tuple(args))
+        conn.commit()
+    out = q1(conn, "SELECT * FROM findings WHERE id=?", (finding_id,))
+    conn.close()
+    return out
+
+
+def add_manual_finding(batch_id: int, sku: str | None, field: str | None, ftype: str, severity: str, description: str, evidence: str | None, suggested_fix: str | None, product_id: int | None = None) -> int:
+    conn = get_conn()
+    add_finding(conn, batch_id, product_id, sku, field, validate_type(ftype), severity, description,
+                evidence=evidence, confidence=1.0, source="manual", suggested_fix=suggested_fix)
+    row = q1(conn, "SELECT id FROM findings WHERE batch_id=? AND ifnull(product_id,0)=ifnull(?,0) AND ifnull(field,'')=ifnull(?,'') AND type=? ORDER BY id DESC LIMIT 1",
+             (batch_id, product_id, field or "", validate_type(ftype)))
+    conn.commit()
+    conn.close()
+    return int(row["id"]) if row else 0
+
+
+# ---------------------------------------------------------------------------
+# Exports
+# ---------------------------------------------------------------------------
+
+def export_findings_csv(batch_id: int, out_path: Path | None = None) -> Path:
+    data = get_batch_summary(batch_id)
+    if not data:
+        raise ValueError("batch not found")
+    EXPORTS.mkdir(parents=True, exist_ok=True)
+    if out_path is None:
+        base = Path(data["batch"].get("excel_name") or f"batch_{batch_id}.xlsx").stem
+        safe = re.sub(r"[^A-Za-z0-9._\-\u0600-\u06FF ]+", "_", base).strip() or f"batch_{batch_id}"
+        out_path = EXPORTS / f"{safe}_findings.csv"
+    with out_path.open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["sku", "field", "type", "severity", "description", "evidence", "confidence", "source", "status"])
+        for f in data["findings"]:
+            if f.get("status") == "rejected":
+                continue
+            w.writerow([
+                f.get("sku") or "ALL",
+                f.get("field") or "",
+                f.get("type") or "OTHER",
+                f.get("severity") or "",
+                f.get("description") or "",
+                f.get("evidence") or "",
+                "" if f.get("confidence") is None else f.get("confidence"),
+                f.get("source") or "",
+                f.get("status") or "open",
+            ])
+    return out_path
+
+
+def _sev_fill(sev: str | None) -> PatternFill:
     s = (sev or "").lower()
     if s == "high":
-        return PatternFill("solid", fgColor="FFFDECEC")  # light red
+        return PatternFill("solid", fgColor="FFFDE7E7")
     if s == "medium":
-        return PatternFill("solid", fgColor="FFFFF8E1")  # light amber
+        return PatternFill("solid", fgColor="FFFFF6E0")
     if s == "low":
-        return PatternFill("solid", fgColor="FFF1F8E9")  # light green
+        return PatternFill("solid", fgColor="FFF0F7E9")
     return PatternFill("solid", fgColor="FFF5F5F5")
 
 
 def _status_fill(status: str) -> PatternFill:
     if status == "Fix":
         return PatternFill("solid", fgColor="FFF8D7DA")
-    if status == "Review":
+    if status == "Needs review":
         return PatternFill("solid", fgColor="FFFFF3CD")
+    if status == "Not checked":
+        return PatternFill("solid", fgColor="FFE8E8E8")
     return PatternFill("solid", fgColor="FFDDEFD8")
 
 
-def _max_severity(items: list[dict[str, Any]]) -> str | None:
-    sevs = {str(i.get("severity")).lower() for i in items if i.get("status") != "resolved"}
-    if "high" in sevs: return "high"
-    if "medium" in sevs: return "medium"
-    if "low" in sevs: return "low"
-    return None
-
-
-def _safe_comment(text: str) -> str:
-    t = (text or "").strip()
-    if len(t) > 3000:
-        t = t[:2990] + "..."
-    return t
-
-
-def _style_sheet(ws, freeze: str = "A2", max_width: int = 52) -> None:
+def _style_report_sheet(ws, widths: dict[str, int] | None = None, freeze: str = "A2") -> None:
     ws.freeze_panes = freeze
-    ws.sheet_view.rightToLeft = False
     thin = Side(style="thin", color="FFDDDDDD")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
     max_col = ws.max_column or 1
     max_row = ws.max_row or 1
-    # header
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FF1F2937")
         cell.fill = PatternFill("solid", fgColor="FFE9EEF5")
         cell.alignment = Alignment(vertical="top", wrap_text=True)
         cell.border = border
-    # body
     for row in ws.iter_rows(min_row=2, max_row=max_row, min_col=1, max_col=max_col):
         for cell in row:
             cell.border = border
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-            # keep existing fills (status/severity) if any
-    # widths
-    for col_idx in range(1, max_col + 1):
-        letter = get_column_letter(col_idx)
-        max_len = 0
-        for row in ws.iter_rows(min_row=1, max_row=min(max_row, 200), min_col=col_idx, max_col=col_idx):
-            v = row[0].value
-            if v is None:
-                continue
-            ln = len(str(v))
-            if ln > max_len:
-                max_len = ln
-        # heuristic minimums for known headers
-        header = str(ws.cell(row=1, column=col_idx).value or "")
-        min_w = 10
-        if "Comment" in header or "Fix" in header or "Description" in header or "Name" in header:
-            min_w = 28
-        if header in ("Row", "SKU", "Price"):
-            min_w = 10
-        width = min(max_width, max(min_w, min(max_len + 2, max_width)))
-        ws.column_dimensions[letter].width = width
-    ws.auto_filter.ref = f"A1:{get_column_letter(max_col)}{max_row}" if max_row >= 1 else None
-
-
-def _annotate_original_sheet(ws, products: list[dict[str, Any]], issues_by_pid: dict[int, list[dict[str, Any]]], mapping: dict[str, Any]) -> int:
-    # map detected columns (0-based) to 1-based excel cols
-    colmap = {}
-    for k in ("name_en","name_ar","desc_en","desc_ar","price","sku"):
-        v = mapping.get(k)
-        if isinstance(v, int) and v >= 0:
-            colmap[k] = v + 1
-    # find anchor row to place headers (a row near data start)
-    header_row = 1
-    if products:
-        header_row = max(1, min(p.get("row_index") or 1 for p in products) - 1)
-    # avoid overwriting existing header if it has content; find next empty header row in our block
-    # append columns after last used column
-    start_col = (ws.max_column or 1) + 1
-    headers = ["حالة الفحص", "خطأ الاسم", "خطأ الوصف", "خطأ الصورة", "خطأ السعر", "الحل المقترح"]
-    for i, h in enumerate(headers):
-        cell = ws.cell(row=header_row, column=start_col + i, value=h)
-        cell.font = Font(bold=True)
-        cell.fill = PatternFill("solid", fgColor="FFD9D9D9")
-        cell.alignment = Alignment(vertical="top", wrap_text=True)
-
-    annotated = 0
-    for p in products:
-        row_idx = p.get("row_index")
-        if not isinstance(row_idx, int) or row_idx < 1:
-            continue
-        pissues = [i for i in issues_by_pid.get(p["id"], []) if i.get("status") != "resolved"]
-        name_issues = _issues_for(pissues, {"name_en","name_ar","name"})
-        desc_issues = _issues_for(pissues, {"desc_en","desc_ar"})
-        price_issues = _issues_for(pissues, {"price"})
-        image_issues = _issues_for(pissues, {"image"})
-        overall = _overall_status(pissues)
-        vals = [overall, _fmt_issues(name_issues, True), _fmt_issues(desc_issues, True), _fmt_issues(image_issues, True), _fmt_issues(price_issues, True), _fmt_fixes(pissues)]
-        for i, val in enumerate(vals):
-            cell = ws.cell(row=row_idx, column=start_col + i, value=val)
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-            if i == 0:
-                cell.fill = _status_fill(overall)
-            else:
-                # color by severity of the corresponding field group
-                grp = [None, name_issues, desc_issues, image_issues, price_issues, pissues][i]
-                sev = _max_severity(grp) if isinstance(grp, list) else None
-                if sev:
-                    cell.fill = _sev_fill(sev)
-
-        # Excel cell comments on original cells (non-destructive)
-        comment_targets = [
-            (("name_en","name_ar","name"), name_issues),
-            (("desc_en","desc_ar"), desc_issues),
-            (("price",), price_issues),
-        ]
-        for fields, items in comment_targets:
-            if not items:
-                continue
-            txt = _safe_comment(_fmt_issues(items, True) + ("\nFix: " + _fmt_fixes(items) if _fmt_fixes(items) else ""))
-            for f in fields:
-                cidx = colmap.get(f)
-                if not cidx:
-                    continue
-                try:
-                    cell = ws.cell(row=row_idx, column=cidx)
-                    existing = cell.comment.text if cell.comment else ""
-                    newtxt = (existing + "\n---\n" + txt).strip() if existing else txt
-                    cell.comment = Comment(newtxt, "Muraqib")
-                except Exception:
-                    pass
-        # image comment goes on SKU cell if present
-        if image_issues and colmap.get("sku"):
-            try:
-                cell = ws.cell(row=row_idx, column=colmap["sku"])
-                txt = _safe_comment(_fmt_issues(image_issues, True) + ("\nFix: " + _fmt_fixes(image_issues) if _fmt_fixes(image_issues) else ""))
-                existing = cell.comment.text if cell.comment else ""
-                newtxt = (existing + "\n---\n" + txt).strip() if existing else txt
-                cell.comment = Comment(newtxt, "Muraqib")
-            except Exception:
-                pass
-        annotated += 1
-    return annotated
+            cell.alignment = Alignment(vertical="top", wrap_text=False)
+    if widths:
+        for col, w in widths.items():
+            ws.column_dimensions[col].width = w
+    else:
+        for idx in range(1, max_col + 1):
+            letter = get_column_letter(idx)
+            length = max((len(str(ws.cell(row=r, column=idx).value or "")) for r in range(1, min(max_row, 200) + 1)), default=8)
+            ws.column_dimensions[letter].width = min(60, max(10, length + 2))
+    ws.auto_filter.ref = f"A1:{get_column_letter(max_col)}{max_row}"
 
 
 def export_batch_excel(batch_id: int) -> Path:
@@ -880,190 +927,112 @@ def export_batch_excel(batch_id: int) -> Path:
     if not data:
         raise ValueError("batch not found")
     batch = data["batch"]
-    issues_by_pid: dict[int, list[dict[str, Any]]] = {}
-    for it in data["issues"]:
-        pid = it.get("product_id")
-        if pid:
-            issues_by_pid.setdefault(pid, []).append(it)
+    findings = [f for f in data["findings"] if f.get("status") != "rejected"]
+    products = data["products"]
+    summary = data.get("summary") or {}
 
-    counts: dict[str, int] = {}
-    for it in data["issues"]:
-        if it.get("status") == "resolved":
-            continue
-        counts[it["issue_type"]] = counts.get(it["issue_type"], 0) + 1
-
-    summary = {}
-    try:
-        summary = json.loads(batch.get("summary_json") or "{}")
-    except Exception:
-        summary = {}
-    mapping = summary.get("mapping") or {}
-    source_excel = Path(batch.get("excel_path") or "") if batch.get("excel_path") else None
-    used_original = False
-    if source_excel and source_excel.exists():
-        wb = load_workbook(source_excel)
-        # pick target sheet
-        target_name = None
-        for p in data["products"]:
-            if p.get("sheet_name"):
-                target_name = p.get("sheet_name")
-                break
-        ws_target = wb[target_name] if target_name and target_name in wb.sheetnames else wb[wb.sheetnames[0]]
-        _annotate_original_sheet(ws_target, data["products"], issues_by_pid, mapping)
+    source = Path(batch.get("excel_path") or "")
+    if source and source.exists():
+        wb = load_workbook(source)
         used_original = True
     else:
         wb = Workbook()
-        # remove default empty sheet; we'll create structured sheets below
         wb.remove(wb.active)
+        used_original = False
 
-    # Summary sheet (always added)
-    ws_sum_name = "ملخص الفحص" if "ملخص الفحص" not in wb.sheetnames else "ملخص الفحص 2"
-    ws = wb.create_sheet(ws_sum_name)
+    # --- Summary ---
+    ws = wb.create_sheet("Summary")
     ws.append(["Metric", "Value"])
     ws.append(["Batch", batch_id])
     ws.append(["Excel", batch.get("excel_name")])
     ws.append(["Created", batch.get("created_at")])
-    ws.append(["Source preserved", "Yes" if used_original else "No"])
-    ws.append(["Total products", len(data["products"])])
-    ws.append(["Open issues", sum(counts.values())])
-    if not used_original:
-        ws.append(["Note", "Original uploaded Excel file not found; exported report only."])
+    ws.append(["Analyzed", summary.get("generated_at")])
+    ws.append(["Original preserved", "Yes" if used_original else "No (source missing)"])
+    ws.append(["Products", len(products)])
+    ws.append(["Findings", len(findings)])
+    for st_name in ("OK", "Fix", "Needs review", "Not checked"):
+        ws.append([f"Status: {st_name}", (data.get("counts", {}).get("statuses") or Counter()).get(st_name, 0)])
     ws.append([])
-    ws.append(["Issue Type", "Count"])
-    for k, v in sorted(counts.items(), key=lambda x: -x[1]):
-        ws.append([k, v])
+    ws.append(["Severity", "Count"])
+    for sev, c in (data.get("counts", {}).get("by_severity") or Counter()).most_common():
+        ws.append([sev, c])
+    ws.append([])
+    ws.append(["Type", "Count"])
+    for t, c in (data.get("counts", {}).get("by_type") or Counter()).most_common():
+        ws.append([t, c])
+    if data.get("batch_not_checked"):
+        ws.append([])
+        ws.append(["Not checked", ", ".join(data["batch_not_checked"])])
 
-    # Product Cards (main review sheet)
-    ws_cards = wb.create_sheet("Product Cards")
-    ws_cards.append([
-        "Row","SKU","Overall Status","Product Comment (All Errors)",
-        "Name EN","Name EN Comment","Name EN Suggested Fix",
-        "Name AR","Name AR Comment","Name AR Suggested Fix",
-        "Desc EN","Desc EN Comment","Desc EN Suggested Fix",
-        "Desc AR","Desc AR Comment","Desc AR Suggested Fix",
-        "Price","Price Comment","Price Suggested Fix",
-        "Image File","Image Match (by)","Image Check (dims/size/blur/match)","Image Comment","Image Suggested Fix",
-    ])
+    # --- Products ---
+    ws_p = wb.create_sheet("Products")
+    ws_p.append(["Row", "SKU", "Status", "Name EN", "Name AR", "Desc EN", "Desc AR", "Price", "Sale price", "Has sale", "Image file(s)", "Findings", "Suggested fixes"])
+    by_pid: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for f in findings:
+        if f.get("product_id"):
+            by_pid[f["product_id"]].append(f)
+    for p in products:
+        pfind = by_pid.get(p["id"], [])
+        fixes = []
+        for f in pfind:
+            if f.get("suggested_fix") and f["suggested_fix"] not in fixes:
+                fixes.append(f["suggested_fix"])
+        desc = " | ".join(f"[{f.get('type')}] {f.get('description') or ''}" for f in pfind)[:1000]
+        ws_p.append([
+            p.get("row_index"), p.get("sku"), p.get("status"),
+            p.get("name_en"), p.get("name_ar"), p.get("desc_en"), p.get("desc_ar"),
+            p.get("price"), p.get("sale_price"), p.get("has_sale"),
+            ", ".join(p.get("image_files") or []), desc, " | ".join(fixes)[:1000],
+        ])
+        ws_p.cell(row=ws_p.max_row, column=3).fill = _status_fill(str(p.get("status")))
 
-    for p in data["products"]:
-        pid = p["id"]
-        pissues = [i for i in issues_by_pid.get(pid, []) if i.get("status") != "resolved"]
-        name_en_issues = _issues_for(pissues, {"name_en","name"})
-        name_ar_issues = _issues_for(pissues, {"name_ar","name"})
-        desc_en_issues = _issues_for(pissues, {"desc_en"})
-        desc_ar_issues = _issues_for(pissues, {"desc_ar"})
-        price_issues = _issues_for(pissues, {"price"})
-        image_issues = _issues_for(pissues, {"image"})
-        price_comment = _fmt_issues(price_issues)
-        price_fix = _fmt_fixes(price_issues)
-        image_name = Path(p["image_path"]).name if p.get("image_path") else "MISSING"
-        img_meta = ""
-        for it in image_issues:
-            meta = it.get("meta_json")
-            if isinstance(meta, str):
-                try:
-                    meta = json.loads(meta)
-                except Exception:
-                    meta = None
-            if isinstance(meta, dict) and meta.get("width") and meta.get("height"):
-                img_meta = f" ({meta.get('width')}x{meta.get('height')}, {meta.get('size_kb','?')}KB)"
-                break
-        meta_match = None
-        try:
-            meta_match = (json.loads(p.get('meta_json') or '{}') or {}).get('image_match')
-        except Exception:
-            meta_match = None
-        img_check = ""
-        for it in image_issues:
-            meta = it.get('meta_json')
-            if isinstance(meta, str):
-                try: meta = json.loads(meta)
-                except Exception: meta = None
-            if isinstance(meta, dict) and meta.get('width'):
-                img_check = f"{meta.get('width')}x{meta.get('height')}px, {meta.get('size_kb','?')}KB, blur={meta.get('blur','?')}"
-                break
-        if not img_check and img_meta:
-            img_check = img_meta.strip(' ()')
-        all_comment = _fmt_issues(pissues, with_category=True)
-        row_vals = [
-            p.get("row_index"), p.get("sku"), _overall_status(pissues), all_comment,
-            p.get("name_en"), _fmt_issues(name_en_issues), _fmt_fixes(name_en_issues),
-            p.get("name_ar"), _fmt_issues(name_ar_issues), _fmt_fixes(name_ar_issues),
-            p.get("desc_en"), _fmt_issues(desc_en_issues), _fmt_fixes(desc_en_issues),
-            p.get("desc_ar"), _fmt_issues(desc_ar_issues), _fmt_fixes(desc_ar_issues),
-            p.get("price"), price_comment, price_fix,
-            image_name, meta_match or ("" if image_name=="MISSING" else "unknown"), img_check, _fmt_issues(image_issues), _fmt_fixes(image_issues),
-        ]
-        ws_cards.append(row_vals)
-        r = ws_cards.max_row
-        status = row_vals[2]
-        ws_cards.cell(row=r, column=3).fill = _status_fill(str(status))
-        # color comment/fix cells when there are issues
-        # columns: 6-7 name_en, 9-10 name_ar, 12-13 desc_en, 15-16 desc_ar, 18-19 price, 23-24 image
-        groups = [(6,7,name_en_issues),(9,10,name_ar_issues),(12,13,desc_en_issues),(15,16,desc_ar_issues),(18,19,price_issues),(23,24,image_issues)]
-        for cmt_col, fix_col, grp in groups:
-            sev = _max_severity(grp)
-            if sev:
-                ws_cards.cell(row=r, column=cmt_col).fill = _sev_fill(sev)
-                ws_cards.cell(row=r, column=fix_col).fill = _sev_fill(sev)
+    # --- Issues ---
+    ws_i = wb.create_sheet("Issues")
+    ws_i.append(["SKU", "Field", "Type", "Severity", "Description", "Evidence", "Confidence", "Source", "Status"])
+    for f in findings:
+        ws_i.append([
+            f.get("sku") or "ALL", FIELD_LABELS.get(f.get("field") or "", f.get("field") or ""),
+            f.get("type"), f.get("severity"), f.get("description"), f.get("evidence"),
+            f.get("confidence"), f.get("source"), f.get("status"),
+        ])
+        ws_i.cell(row=ws_i.max_row, column=4).fill = _sev_fill(str(f.get("severity")))
 
-    # Raw issues sheet
-    ws2 = wb.create_sheet("Issues")
-    ws2.append(["Row","SKU", "Severity", "Type", "Field", "Comment", "Suggested Fix", "Source", "Status"])
-    row_by_pid = {p["id"]: p.get("row_index") for p in data["products"]}
-    for it in data["issues"]:
-        ws2.append([row_by_pid.get(it.get("product_id")), it.get("sku"), it.get("severity"), it.get("issue_type"), it.get("field"), it.get("comment"), it.get("suggested_fix"), it.get("source"), it.get("status")])
-        rr = ws2.max_row
-        sev = str(it.get("severity") or "")
-        if sev:
-            ws2.cell(row=rr, column=3).fill = _sev_fill(sev)
-
-    # Raw products sheet (no local absolute paths)
-    products_sheet_name = "Products List" if "Products" in wb.sheetnames else "Products"
-    ws3 = wb.create_sheet(products_sheet_name)
-    ws3.append(["Row", "SKU", "Name EN", "Name AR", "Desc EN", "Desc AR", "Price", "Image File", "Issue Count"])
-    issue_count: dict[int, int] = {}
-    for it in data["issues"]:
-        pid = it.get("product_id")
-        if pid and it.get("status") != "resolved":
-            issue_count[pid] = issue_count.get(pid, 0) + 1
-    for p in data["products"]:
-        ws3.append([p.get("row_index"), p.get("sku"), p.get("name_en"), p.get("name_ar"), p.get("desc_en"), p.get("desc_ar"), p.get("price"), (Path(p["image_path"]).name if p.get("image_path") else None), issue_count.get(p["id"], 0)])
-
-    # formatting (only report sheets; don't restyle original source sheet)
-    report_sheet_names = {"Product Cards", "Issues", products_sheet_name, ws_sum_name}
-    for name in wb.sheetnames:
-        wsx = wb[name]
-        if name not in report_sheet_names:
-            # original/source sheet: keep original formatting, just ensure top freeze
-            try:
-                wsx.freeze_panes = "A2"
-            except Exception:
-                pass
+    # --- Prices ---
+    ws_pr = wb.create_sheet("Prices")
+    ws_pr.append(["SKU", "Store price", "Sale price", "Has sale", "Discount %", "Market median", "Diff %", "Provider", "Checked", "Source URL"])
+    market = summary.get("market") or {}
+    for p in products:
+        meta = market.get(str(p["id"]))
+        if not meta:
             continue
-        _style_sheet(wsx)
-        if name == "Product Cards":
-            widths = {"A":8,"B":14,"C":14,"D":45,"E":28,"F":35,"G":35,"H":28,"I":35,"J":35,"K":34,"L":35,"M":35,"N":34,"O":35,"P":35,"Q":10,"R":30,"S":30,"T":20,"U":16,"V":28,"W":35,"X":35}
-            for col,w in widths.items(): wsx.column_dimensions[col].width = w
-        elif name == "Issues":
-            widths = {"A":8,"B":14,"C":10,"D":20,"E":12,"F":50,"G":45,"H":12,"I":10}
-            for col,w in widths.items(): wsx.column_dimensions[col].width = w
-        elif name == products_sheet_name:
-            widths = {"A":8,"B":14,"C":30,"D":30,"E":45,"F":45,"G":10,"H":22,"I":10}
-            for col,w in widths.items(): wsx.column_dimensions[col].width = w
-        elif name.startswith("ملخص"):
-            wsx.column_dimensions["A"].width = 24
-            wsx.column_dimensions["B"].width = 60
+        price = p.get("price") or 0
+        sale = p.get("sale_price") or 0
+        disc = round((price - sale) / price * 100, 1) if price and sale and sale < price else ""
+        ws_pr.append([p.get("sku"), p.get("price"), p.get("sale_price"), p.get("has_sale"), disc,
+                      meta.get("market"), meta.get("diff_pct"), meta.get("provider"), meta.get("checked_at"), meta.get("url")])
 
-    # move report sheets to front for convenience (keep original sheet too)
-    names = wb.sheetnames
-    front = [n for n in ["Product Cards", "Issues", products_sheet_name, ws_sum_name] if n in names]
-    rest = [n for n in names if n not in front]
-    wb._sheets = [wb[n] for n in front + rest]
+    # --- Orphans / Missing ---
+    ws_o = wb.create_sheet("Orphans-Missing")
+    ws_o.append(["SKU", "Type", "Severity", "Description", "Evidence", "Suggested fix"])
+    for f in findings:
+        if f.get("type") in ("IMG_MISSING", "IMG_ORPHAN"):
+            ws_o.append([f.get("sku") or "ALL", f.get("type"), f.get("severity"), f.get("description"),
+                         f.get("evidence"), f.get("suggested_fix")])
 
+    _style_report_sheet(ws, {"A": 26, "B": 60})
+    _style_report_sheet(ws_p, {"A": 7, "B": 14, "C": 14, "D": 32, "E": 32, "F": 44, "G": 44, "H": 10, "I": 10, "J": 9, "K": 26, "L": 60, "M": 60})
+    _style_report_sheet(ws_i, {"A": 14, "B": 14, "C": 22, "D": 10, "E": 50, "F": 50, "G": 10, "H": 12, "I": 10})
+    _style_report_sheet(ws_pr, {"A": 14, "B": 12, "C": 12, "D": 9, "E": 10, "F": 14, "G": 9, "H": 12, "I": 12, "J": 50})
+    _style_report_sheet(ws_o, {"A": 14, "B": 14, "C": 10, "D": 44, "E": 44, "F": 44})
+
+    # Report sheets first; original sheet sheets are left untouched.
+    report_names = ["Summary", "Products", "Issues", "Prices", "Orphans-Missing"]
+    rest = [n for n in wb.sheetnames if n not in report_names]
+    wb._sheets = [wb[n] for n in report_names if n in wb.sheetnames] + [wb[n] for n in rest]
+
+    EXPORTS.mkdir(parents=True, exist_ok=True)
     base = Path(batch.get("excel_name") or f"batch_{batch_id}.xlsx").stem
-    safe_base = re.sub(r"[^A-Za-z0-9._\-\u0600-\u06FF ]+", "_", base).strip() or f"batch_{batch_id}"
-    out = UPLOADS / f"{safe_base}_audited.xlsx"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._\-\u0600-\u06FF ]+", "_", base).strip() or f"batch_{batch_id}"
+    out = EXPORTS / f"{safe}_audited.xlsx"
     wb.save(out)
     return out

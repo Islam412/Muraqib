@@ -1,20 +1,22 @@
+import asyncio
+import json
 import shutil
 import threading
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.formparsers import MultiPartParser
 from starlette.requests import Request as StarletteRequest
 
 # Allow large Excel files and many product images/folders.
-# Starlette Request.form() defaults to max_files=1000,max_fields=1000,max_part_size=1MB
-# and passes them explicitly, so we must override Request.form (not only parser defaults).
 _orig_form = StarletteRequest.form
+
 
 def _patched_form(self, *args, **kwargs):
     kwargs["max_files"] = max(kwargs.get("max_files", 100000), 100000)
@@ -22,9 +24,11 @@ def _patched_form(self, *args, **kwargs):
     kwargs["max_part_size"] = max(kwargs.get("max_part_size", 10 * 1024 * 1024 * 1024), 10 * 1024 * 1024 * 1024)
     return _orig_form(self, *args, **kwargs)
 
+
 StarletteRequest.form = _patched_form
 
 _orig_multipart_init = MultiPartParser.__init__
+
 
 def _patched_multipart_init(self, *args, **kwargs):
     kwargs["max_files"] = max(kwargs.get("max_files", 100000), 100000)
@@ -32,15 +36,31 @@ def _patched_multipart_init(self, *args, **kwargs):
     kwargs["max_part_size"] = max(kwargs.get("max_part_size", 10 * 1024 * 1024 * 1024), 10 * 1024 * 1024 * 1024)
     return _orig_multipart_init(self, *args, **kwargs)
 
+
 MultiPartParser.__init__ = _patched_multipart_init
 
-from .db import get_conn, init_db, q1, utc_now
-from .service import UPLOADS, analyze_batch, create_batch, export_batch_excel, get_batch_summary
+from .db import get_conn, init_db, q, q1
+from .evaluate import evaluate_batch, list_golden, save_golden
+from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
+from .service import (
+    UPLOADS,
+    add_manual_finding,
+    analyze_batch,
+    create_batch,
+    export_batch_excel,
+    export_findings_csv,
+    get_batch_summary,
+    get_mapping,
+    get_product_images,
+    reingest_batch,
+    update_finding,
+)
 
 load_dotenv()
 
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 app = FastAPI(title="Muraqib")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -57,34 +77,112 @@ def health() -> dict:
     return {"status": "ok", "name": "Muraqib"}
 
 
+def _store_image(src, images_dir: Path, name: str, idx: int) -> Path | None:
+    safe = Path(name).name
+    if Path(safe).suffix.lower() not in IMG_EXTS:
+        return None
+    dest = images_dir / safe
+    if dest.exists():
+        dest = images_dir / f"{Path(safe).stem}_{idx}{Path(safe).suffix}"
+    with dest.open("wb") as f:
+        shutil.copyfileobj(src, f)
+    return dest
+
+
+def _extract_zip(zip_path: Path, images_dir: Path) -> list[Path]:
+    out: list[Path] = []
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            for i, info in enumerate(zf.infolist()):
+                if info.is_dir():
+                    continue
+                name = info.filename
+                if ".." in Path(name).parts:
+                    continue
+                suffix = Path(name).suffix.lower()
+                if suffix not in IMG_EXTS:
+                    continue
+                safe = Path(name).name
+                dest = images_dir / safe
+                if dest.exists():
+                    dest = images_dir / f"{Path(safe).stem}_{i}{Path(safe).suffix}"
+                with zf.open(info) as src, dest.open("wb") as f:
+                    shutil.copyfileobj(src, f)
+                out.append(dest)
+    except zipfile.BadZipFile:
+        return []
+    return out
+
+
 @app.post("/api/batches")
 async def upload_batch(excel: UploadFile = File(...), images: list[UploadFile] = File(default=[])) -> dict[str, Any]:
     if not excel.filename:
         raise HTTPException(400, "Excel file is required")
     batch_dir = UPLOADS / "incoming" / uuid.uuid4().hex
+    images_dir = batch_dir / "images"
     batch_dir.mkdir(parents=True, exist_ok=True)
+    images_dir.mkdir(parents=True, exist_ok=True)
     excel_path = batch_dir / Path(excel.filename).name
     with excel_path.open("wb") as f:
         shutil.copyfileobj(excel.file, f)
 
     image_paths: list[Path] = []
-    images_dir = batch_dir / "images"
-    images_dir.mkdir(parents=True, exist_ok=True)
     for idx, img in enumerate(images):
         if not img.filename:
             continue
-        safe_name = Path(img.filename).name
-        dest = images_dir / safe_name
-        # avoid collisions when two folders contain same filename
-        if dest.exists():
-            stem, suf = dest.stem, dest.suffix
-            dest = images_dir / f"{stem}_{idx}{suf}"
-        with dest.open("wb") as f:
-            shutil.copyfileobj(img.file, f)
-        image_paths.append(dest)
+        if Path(img.filename).suffix.lower() == ".zip":
+            tmp = batch_dir / f"_upload_{idx}.zip"
+            with tmp.open("wb") as f:
+                shutil.copyfileobj(img.file, f)
+            image_paths.extend(_extract_zip(tmp, images_dir))
+            tmp.unlink(missing_ok=True)
+            continue
+        saved = _store_image(img.file, images_dir, img.filename, idx)
+        if saved:
+            image_paths.append(saved)
 
     batch_id = create_batch(excel_path, image_paths)
-    return {"batch_id": batch_id}
+    mapping = get_mapping(batch_id) or {}
+    conn = get_conn()
+    orphan_count = q1(conn, "SELECT COUNT(*) c FROM findings WHERE batch_id=? AND type='IMG_ORPHAN'", (batch_id,))
+    conn.close()
+    mapping["orphans"] = (orphan_count or {}).get("c", 0)
+    mapping["images_received"] = len(image_paths)
+    return mapping
+
+
+@app.get("/api/batches")
+def list_batches(limit: int = 25) -> list[dict[str, Any]]:
+    conn = get_conn()
+    rows = q(
+        conn,
+        """SELECT b.id, b.created_at, b.excel_name, b.status,
+                  (SELECT COUNT(*) FROM products p WHERE p.batch_id=b.id) products,
+                  (SELECT COUNT(*) FROM findings f WHERE f.batch_id=b.id AND f.status!='rejected') findings
+           FROM batches b ORDER BY b.id DESC LIMIT ?""",
+        (max(1, min(limit, 100)),),
+    )
+    conn.close()
+    return rows
+
+
+@app.get("/api/batches/{batch_id}/mapping")
+def batch_mapping(batch_id: int) -> dict[str, Any]:
+    data = get_mapping(batch_id)
+    if not data:
+        raise HTTPException(404, "Batch not found")
+    return data
+
+
+@app.post("/api/batches/{batch_id}/mapping")
+def set_batch_mapping(batch_id: int, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    mapping = body.get("mapping")
+    if not isinstance(mapping, dict):
+        raise HTTPException(400, "mapping object is required")
+    try:
+        return reingest_batch(batch_id, mapping)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 JOBS: dict[str, dict[str, Any]] = {}
@@ -102,10 +200,23 @@ def _run_job(job_id: str, batch_id: int, use_ai: bool, do_price: bool) -> None:
     try:
         result = analyze_batch(batch_id, use_ai=use_ai, do_price=do_price, progress_cb=_progress)
         with JOBS_LOCK:
-            JOBS[job_id].update({"status": "done", "progress": 100, "message": "done", "result": {"open_issues": sum(c['c'] for c in result.get('issue_counts', []))}})
+            JOBS[job_id].update(
+                {
+                    "status": "done",
+                    "progress": 100,
+                    "message": "done",
+                    "result": {
+                        "findings_count": result.get("findings_count", 0),
+                        "by_type": result.get("by_type", {}),
+                        "status_counts": result.get("status_counts", {}),
+                    },
+                }
+            )
     except Exception as e:
+        # Never surface raw exception text (may contain provider internals).
+        kind = type(e).__name__
         with JOBS_LOCK:
-            JOBS[job_id].update({"status": "error", "progress": 100, "message": str(e)})
+            JOBS[job_id].update({"status": "error", "progress": 100, "message": f"Analysis failed ({kind})"})
 
 
 @app.post("/api/batches/{batch_id}/analyze")
@@ -129,29 +240,154 @@ def job_status(job_id: str) -> dict[str, Any]:
     return job
 
 
+@app.get("/api/jobs/{job_id}/events")
+async def job_events(job_id: str) -> StreamingResponse:
+    async def gen():
+        while True:
+            with JOBS_LOCK:
+                job = dict(JOBS.get(job_id) or {})
+            if not job:
+                yield "event: error\ndata: {\"error\":\"job not found\"}\n\n"
+                return
+            yield f"data: {json.dumps(job, ensure_ascii=False)}\n\n"
+            if job.get("status") in ("done", "error"):
+                return
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get("/api/batches/{batch_id}")
 def batch_detail(batch_id: int) -> dict[str, Any]:
     data = get_batch_summary(batch_id)
     if not data:
         raise HTTPException(404, "Batch not found")
-    # lighten payload / hide local paths
-    for p in data["products"]:
-        p.pop("meta_json", None)
-        if p.get("image_path"):
-            p["image_file"] = Path(p["image_path"]).name
-            p["image_path"] = None
-    for i in data["issues"]:
-        i.pop("meta_json", None)
     return data
+
+
+@app.get("/api/batches/{batch_id}/products/{product_id}/images")
+def product_images(batch_id: int, product_id: int) -> list[dict[str, Any]]:
+    paths = get_product_images(batch_id, product_id)
+    return [{"index": i, "name": p.name} for i, p in enumerate(paths)]
+
+
+@app.get("/api/batches/{batch_id}/products/{product_id}/image/{index}")
+def product_image(batch_id: int, product_id: int, index: int):
+    paths = get_product_images(batch_id, product_id)
+    if index < 0 or index >= len(paths):
+        raise HTTPException(404, "Image not found")
+    path = paths[index]
+    media = "image/png" if path.suffix.lower() == ".png" else "image/webp" if path.suffix.lower() == ".webp" else "image/jpeg"
+    return FileResponse(path, media_type=media)
 
 
 @app.get("/api/batches/{batch_id}/export")
 def export_batch(batch_id: int):
-    data = get_batch_summary(batch_id)
-    if not data:
+    if not get_batch_summary(batch_id):
         raise HTTPException(404, "Batch not found")
     path = export_batch_excel(batch_id)
     return FileResponse(path, filename=path.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@app.get("/api/batches/{batch_id}/findings.csv")
+def export_csv(batch_id: int):
+    if not get_batch_summary(batch_id):
+        raise HTTPException(404, "Batch not found")
+    path = export_findings_csv(batch_id)
+    return FileResponse(path, filename=path.name, media_type="text/csv; charset=utf-8")
+
+
+@app.patch("/api/findings/{finding_id}")
+def patch_finding(finding_id: int, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    row = update_finding(
+        finding_id,
+        status=body.get("status"),
+        ftype=body.get("type"),
+        description=body.get("description"),
+        suggested_fix=body.get("suggested_fix"),
+    )
+    if not row:
+        raise HTTPException(404, "Finding not found")
+    return row
+
+
+@app.post("/api/batches/{batch_id}/findings")
+def create_finding(batch_id: int, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    if not get_batch_summary(batch_id):
+        raise HTTPException(404, "Batch not found")
+    description = (body.get("description") or "").strip()
+    if not description:
+        raise HTTPException(400, "description is required")
+    fid = add_manual_finding(
+        batch_id,
+        sku=body.get("sku"),
+        field=body.get("field"),
+        ftype=body.get("type") or "OTHER",
+        severity=body.get("severity") or "medium",
+        description=description,
+        evidence=body.get("evidence"),
+        suggested_fix=body.get("suggested_fix"),
+        product_id=body.get("product_id"),
+    )
+    return {"id": fid}
+
+
+@app.post("/api/batches/{batch_id}/golden")
+def golden_save(batch_id: int, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    if not get_batch_summary(batch_id):
+        raise HTTPException(404, "Batch not found")
+    path = save_golden(batch_id, name=body.get("name"))
+    return {"name": path.name, "path": str(path)}
+
+
+@app.get("/api/golden")
+def golden_list() -> list[dict[str, Any]]:
+    return list_golden()
+
+
+@app.post("/api/batches/{batch_id}/evaluate")
+def evaluate(batch_id: int, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    golden = body.get("golden")
+    if not golden:
+        raise HTTPException(400, "golden is required")
+    try:
+        return evaluate_batch(batch_id, golden)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/settings")
+def settings() -> dict[str, Any]:
+    health = {}
+    try:
+        health = llm_health()
+    except Exception:
+        health = {}
+    return {
+        "providers": {
+            "text": has_llm(),
+            "vision": has_vision_llm(),
+            "search": has_search(),
+        },
+        "health": {
+            k: {"configured": v.get("configured"), "ok": v.get("ok"),
+                "error_kind": v.get("error_kind"), "error_code": v.get("error_code")}
+            for k, v in (health or {}).items()
+        },
+        "circuits": circuits_snapshot(),
+        "thresholds": {
+            "circuit_failures": 3,
+            "circuit_cooldown_s": 300,
+            "min_confidence": 0.5,
+            "low_resolution_px": 800,
+            "price_market_diff_pct": 20,
+            "high_discount_pct": 80,
+        },
+    }
 
 
 @app.get("/")
