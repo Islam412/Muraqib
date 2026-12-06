@@ -1,11 +1,12 @@
 # RUN REPORT
 
-Latest run: 2026-12-07 (phases B→H).
+Latest run: 2026-12-07 (phases B→H + follow-up).
 
 ## Summary
-All phases A→H implemented and verified locally. `pytest` 16/16, `python -m app.selftest`
-21/21, live upload (Excel + images ZIP) → mapping → analyze → review → evaluate →
-export smoke-tested over HTTP. No valid provider keys were available, so AI/vision/search
+All phases A→H implemented and verified locally, plus follow-up polish (progress page,
+review feedback loop, duplicate-image detection, Apple design tokens). `pytest` 20/20,
+`python -m app.selftest` 22/22, live upload (Excel + images ZIP) → mapping → analyze →
+review → evaluate → export smoke-tested over HTTP. No valid provider keys were available, so AI/vision/search
 paths were verified only through the `Not checked` (missing-key) behaviour; live-provider
 calls remain unverified (keys leaked earlier must be rotated).
 
@@ -97,3 +98,28 @@ calls remain unverified (keys leaked earlier must be rotated).
 - Live AI latency/cost on 655-product Cosmo with real images was not measured.
 - `data/` now holds generated uploads/exports (ignored); DB smoke batch 36 exists
   locally only.
+
+
+## Follow-up (same day)
+- `app/detectors.py` — `duplicate_images(products)` groups image hashes and flags
+  hashes shared by 2+ SKUs (`field=image`, `type=OTHER`, low severity, evidence
+  lists the sharing SKUs); generic, no hard-coded SKUs.
+- `app/service.py` — reviewer feedback loop: reads accepted/rejected findings before
+  regenerating, aggregates by `(type, field)`, lowers confidence (`0.75` after one
+  reject, `0.6` after two+, never below accepted count), tags `meta.feedback_penalty`,
+  keys auditor cache by feedback token, and adds `review_feedback` to the auditor
+  payload; batch summary includes `feedback` counts/examples.
+- `app/static/index.html` + `app.js` + `i18n.js` — dedicated **Progress** page with
+  live SSE/polling status, percent, finding count, per-type counts, message and
+  "view results"; upload auto-switches to it during analysis.
+- `app/static/styles.css` — replaced visual layer with Apple design system tokens
+  (`#0066cc`/`#2997ff`, parchment, hairlines, pill buttons, flat surfaces, no
+  shadows), Amiri typography, logical properties for RTL, reduced-motion support,
+  responsive breakpoints. `DESIGN.md` documents the reference and tokens.
+- `opencode.json` — remote `getdesign` MCP (`https://getdesign.md/api/mcp`);
+  restart opencode for it to load.
+- Tests — `tests/test_feedback.py` (reject lowers confidence, decision preserved,
+  feedback summary counts) and duplicate-image cases in `tests/test_images.py`.
+- Verification — `pytest -q` → **20 passed**; `python -m app.selftest` → **22/22 PASS**,
+  `ACCEPTANCE CHECKLIST: PASS`; `node --check app/static/app.js` OK;
+  `py_compile app/*.py` OK.

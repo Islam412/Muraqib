@@ -12,3 +12,7 @@
 - 2026-12-07: Analysis runs as a background job with SSE progress and polling fallback; AI calls are parallel per product with two-pass vision (blind describe → compare) plus an auditor pass.
 - 2026-12-07: Golden files live under `tests/golden/` and are read only by `app/evaluate.py`; a test enforces detectors never reference golden data. Evaluation matches by (sku, type) then (sku, field).
 - 2026-12-07: UI is a dependency-free SPA with AR/EN strings in `static/i18n.js`, RTL/LTR and light/dark persisted in localStorage, Amiri for Arabic; keys/thresholds shown masked/read-only in Settings.
+- 2026-12-07: Reviewer feedback is aggregate-only by `(type, field)` — never SKU-specific — and only lowers confidence/guides the auditor; it does not auto-approve or hide findings, and rejected rows keep their `rejected` status across re-analysis.
+- 2026-12-07: Duplicate images are detected by content hash shared across different SKUs, reported as low-severity `OTHER` findings with the sharing SKUs as evidence (same SKU with `_N` variants is not a duplicate).
+- 2026-12-07: Apple design tokens live in `app/static/styles.css` and are documented in `DESIGN.md`; Amiri remains the only UI font (system fallback), surfaces stay flat with hairline borders and pill actions.
+- 2026-12-07: `opencode.json` registers the remote `getdesign` MCP at `https://getdesign.md/api/mcp` for design reference; config changes require an opencode restart.

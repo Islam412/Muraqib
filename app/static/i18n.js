@@ -1,7 +1,7 @@
 window.I18N = {
   ar: {
     appName: "مُراقِب", appSub: "مراجعة جودة المنتجات بالذكاء الاصطناعي",
-    navUpload: "الرفع", navResults: "النتائج", navReview: "المراجعة", navEvaluate: "التقييم", navSettings: "الإعدادات",
+    navUpload: "الرفع", navProgress: "التقدم", navResults: "النتائج", navReview: "المراجعة", navEvaluate: "التقييم", navSettings: "الإعدادات",
     dark: "الوضع الداكن", light: "الوضع الفاتح",
     eyebrow: "جاهز للفحص",
     heroTitle: "ارفع ملف الإكسيل والصور، ودَع مُراقِب يكتشف الأخطاء.",
@@ -37,11 +37,14 @@ window.I18N = {
     configured: "مُهيّأ", healthy: "سليم", thresholds: "الحدود", circuit: "قاطع الدائرة",
     images: "صور", zipHint: "ZIP", recent: "الدفعات الأخيرة", loadBatch: "فتح",
     close: "إغلاق", lowConfidence: "ثقة منخفضة",
-    selected: "تم اختيار", sevHigh: "عالية", sevMed: "متوسطة", sevLow: "منخفضة"
+    selected: "تم اختيار", sevHigh: "عالية", sevMed: "متوسطة", sevLow: "منخفضة",
+    progressTitle: "تقدم الفحص", progressHint: "تحديثات مباشرة أثناء تحليل الصور والنصوص والأسعار.",
+    jobStatus: "الحالة", jobProgress: "التقدم", jobMessage: "الرسالة", viewResults: "عرض النتائج",
+    jobQueued: "في الانتظار", jobRunning: "جارٍ التنفيذ", jobDone: "اكتمل", jobFailed: "فشل", noJob: "لا يوجد فحص قيد التشغيل."
   },
   en: {
     appName: "Muraqib", appSub: "AI-powered product quality review",
-    navUpload: "Upload", navResults: "Results", navReview: "Review", navEvaluate: "Evaluate", navSettings: "Settings",
+    navUpload: "Upload", navProgress: "Progress", navResults: "Results", navReview: "Review", navEvaluate: "Evaluate", navSettings: "Settings",
     dark: "Dark mode", light: "Light mode",
     eyebrow: "Ready to review",
     heroTitle: "Upload your Excel and images. Let Muraqib find the issues.",
@@ -77,6 +80,9 @@ window.I18N = {
     configured: "Configured", healthy: "Healthy", thresholds: "Thresholds", circuit: "Circuit breaker",
     images: "images", zipHint: "ZIP", recent: "Recent batches", loadBatch: "Open",
     close: "Close", lowConfidence: "Low confidence",
-    selected: "Selected", sevHigh: "High", sevMed: "Medium", sevLow: "Low"
+    selected: "Selected", sevHigh: "High", sevMed: "Medium", sevLow: "Low",
+    progressTitle: "Review progress", progressHint: "Live updates while images, text and prices are analyzed.",
+    jobStatus: "Status", jobProgress: "Progress", jobMessage: "Message", viewResults: "View results",
+    jobQueued: "Queued", jobRunning: "Running", jobDone: "Done", jobFailed: "Failed", noJob: "No review is running."
   }
 };

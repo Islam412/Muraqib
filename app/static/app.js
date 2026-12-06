@@ -17,7 +17,8 @@ const state = {
   batchId: null,
   batchData: null,
   mappingData: null,
-  jobSource: null
+  jobSource: null,
+  job: null
 };
 
 const $ = (id) => document.getElementById(id);
@@ -95,8 +96,51 @@ function setStatus(message, busy) {
 }
 
 function setProgress(pct, message) {
-  $("progressBar").style.width = Math.max(4, Math.min(100, pct || 0)) + "%";
+  const width = Math.max(4, Math.min(100, pct || 0)) + "%";
+  $("progressBar").style.width = width;
+  const bar = $("jobBar");
+  if (bar) bar.style.width = width;
   if (message) setStatus(message, true);
+}
+
+function jobStatusLabel(status) {
+  if (status === "queued") return t("jobQueued");
+  if (status === "running") return t("jobRunning");
+  if (status === "done") return t("jobDone");
+  if (status === "error") return t("jobFailed");
+  return t("noJob");
+}
+
+function renderProgress() {
+  const job = state.job;
+  const statusEl = $("jobStatus");
+  if (!statusEl) return;
+  if (!job) {
+    statusEl.textContent = t("noJob");
+    $("jobPercent").textContent = "0%";
+    $("jobFindings").textContent = "—";
+    $("jobMessage").textContent = "—";
+    $("jobTypes").textContent = "";
+    $("jobResultsBtn").disabled = true;
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, job.progress || 0));
+  statusEl.textContent = jobStatusLabel(job.status);
+  $("jobPercent").textContent = pct + "%";
+  $("jobMessage").textContent = job.message || "—";
+  const result = job.result || {};
+  $("jobFindings").textContent = result.findings_count != null ? result.findings_count : "—";
+  const types = result.by_type || {};
+  $("jobTypes").textContent = Object.keys(types).length
+    ? Object.entries(types).map(([k, v]) => `${k}: ${v}`).join(" · ")
+    : "";
+  $("jobResultsBtn").disabled = !(state.batchId && job.status === "done");
+}
+
+function applyJob(job) {
+  state.job = job || null;
+  if (job) setProgress(job.progress || 0, `${t("statusAnalyzing")} (${job.progress || 0}%)`);
+  renderProgress();
 }
 
 function updateFileLabels() {
@@ -251,15 +295,21 @@ async function runAnalyze() {
   setStatus(t("statusAnalyzing"), true);
   setProgress(8, t("statusAnalyzing"));
   $("analyzeBtn").disabled = true;
+  state.job = { job_id: null, status: "queued", progress: 2, message: t("jobQueued") };
+  renderProgress();
+  showPage("progress");
   try {
     const res = await fetch(`/api/batches/${state.batchId}/analyze?use_ai=true&do_price=true`, { method: "POST" });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || t("statusError"));
+    state.job.job_id = data.job_id;
     await watchJob(data.job_id);
     setStatus(t("statusDone"));
     await loadBatch();
     showPage("results");
   } catch (e) {
+    state.job = { ...(state.job || {}), status: "error", progress: 100, message: t("statusError") };
+    renderProgress();
     setStatus(t("statusError"));
     toast(e.message || t("statusError"), "error");
   } finally {
@@ -283,6 +333,7 @@ function watchJob(jobId) {
     source.onmessage = (event) => {
       let job;
       try { job = JSON.parse(event.data); } catch { return; }
+      applyJob(job);
       setProgress(job.progress || 5, `${t("statusAnalyzing")} (${job.progress || 0}%)`);
       if (job.status === "done") finish(resolve, job);
       else if (job.status === "error") finish(reject, new Error(t("statusError")));
@@ -299,6 +350,7 @@ async function pollJob(jobId) {
     const r = await fetch(`/api/jobs/${jobId}`);
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(t("statusError"));
+    applyJob(j);
     setProgress(j.progress || 5, `${t("statusAnalyzing")} (${j.progress || 0}%)`);
     if (j.status === "done") return j;
     if (j.status === "error") throw new Error(t("statusError"));
@@ -674,6 +726,7 @@ function showPage(page) {
   if (page === "results" || page === "review") {
     if (state.batchId && !state.batchData) loadBatch().catch(() => toast(t("statusError"), "error"));
   }
+  if (page === "progress") renderProgress();
   if (page === "evaluate") loadGoldenList();
   if (page === "settings") loadSettings();
   if (page === "upload") loadRecent();
@@ -738,6 +791,10 @@ function wire() {
   });
 
   $("missedForm").addEventListener("submit", submitMissed);
+  $("jobResultsBtn").addEventListener("click", async () => {
+    try { await loadBatch(); showPage("results"); }
+    catch (err) { toast(err.message, "error"); }
+  });
 
   $("recentList").addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-open]");

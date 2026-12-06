@@ -29,10 +29,15 @@
 - Evaluate: golden save/list, two-pass scoring (precision/recall/per-type/missed/extra/trend).
 - API: Excel/images/ZIP upload, mapping confirm, background analyze job + SSE, exports,
   PATCH/manual findings, golden, evaluate, settings.
-- UI: Upload/mapping, Results+preview, Review, Evaluate, Settings; AR/EN RTL/LTR,
-  light/dark, Amiri, SSE progress with polling fallback, skeleton loading, toasts.
-- Tests: 16 pytest (mapping/images/statuses/pipeline/golden/no-golden-in-detectors)
-  and `app/selftest.py` (21 checks).
+- UI: Upload/mapping, Progress (live job status), Results+preview, Review, Evaluate,
+  Settings; AR/EN RTL/LTR, light/dark, Amiri, SSE progress with polling fallback,
+  skeleton loading, toasts; Apple design tokens in `DESIGN.md`.
+- Review feedback loop: rejected (type, field) patterns lower confidence on
+  re-analysis and are passed to the auditor; summary exposes feedback counts.
+- Duplicate-image detection: identical image hashes reused across SKUs are flagged
+  as low-severity `OTHER` findings with shared-SKU evidence.
+- Tests: 20 pytest (mapping/images/statuses/pipeline/golden/feedback/no-golden-in-detectors)
+  and `app/selftest.py` (22 checks).
 
 ## Verified acceptance
 - Scabali: 28 products, 28 Arabic names, 23 images, 5 missing, 0 orphans; prices numeric.
@@ -42,7 +47,7 @@
 - Golden Scabali: recall 1.0, precision 0.3538, tp/fp/fn 23/42/0.
 - Cosmo: header row 500, 655 products, SKUs, full no-key analysis completes.
 - API smoke: upload ZIP → mapping → analyze (SSE) → export → PATCH/manual → evaluate.
-- `pytest` 16/16; `python -m app.selftest` 21/21; `py_compile` OK.
+- `pytest` 20/20; `python -m app.selftest` 22/22; `py_compile` OK.
 
 ## Known limits
 - Previously pasted provider keys are leaked and must be rotated; no live provider test.

@@ -577,3 +577,33 @@ def orphans(image_index: dict[str, Any], products: list[dict[str, Any]]) -> list
                 "meta": {"files": [it["name"] for it in entry["images"]]},
             })
     return out
+
+
+def duplicate_images(products: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flag the same image file reused by more than one SKU (generic, no hard-coding)."""
+    by_hash: dict[str, list[dict[str, Any]]] = {}
+    for p in products:
+        seen: set[str] = set()
+        for it in p.get("image_paths") or []:
+            h = (it or {}).get("hash")
+            if h and h not in seen:
+                seen.add(h)
+                by_hash.setdefault(h, []).append(p)
+    out: list[dict[str, Any]] = []
+    for h, owners in by_hash.items():
+        skus = [str(p.get("sku")) for p in owners if p.get("sku")]
+        if len(set(skus)) < 2:
+            continue
+        for p in owners:
+            others = [s for s in dict.fromkeys(skus) if s != str(p.get("sku"))]
+            if not others:
+                continue
+            out.append(_finding(
+                p, "image", "OTHER", "low",
+                "Image file is reused by multiple products",
+                evidence="same image as " + ", ".join(others[:5]),
+                confidence=0.65,
+                suggested_fix="Use a unique image for each SKU",
+                meta={"image_hash": h[:12], "shared_with": others[:10]},
+            ))
+    return out

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from .db import (
 )
 from .detectors import (
     detect_colors,
+    duplicate_images,
     image_reference,
     layer1_within_row,
     layer2_cross_row,
@@ -314,6 +316,57 @@ def _normalize_ai_issue(raw: dict[str, Any], field_hint: str | None = None) -> d
     return norm
 
 
+def _build_feedback(reviewed: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate reviewer accept/reject decisions by (type, field). Never SKU-specific."""
+    counts: dict[str, dict[str, int]] = {}
+    rejected: list[dict[str, Any]] = []
+    accepted: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for row in reviewed:
+        ftype = str(row.get("type") or "OTHER")
+        field = str(row.get("field") or "")
+        key = f"{ftype}|{field}"
+        bucket = counts.setdefault(key, {"accepted": 0, "rejected": 0})
+        if row.get("status") == "rejected":
+            bucket["rejected"] += 1
+            target = rejected
+        else:
+            bucket["accepted"] += 1
+            target = accepted
+        desc = str(row.get("description") or "").strip()
+        sig = (ftype, field, desc)
+        if desc and sig not in seen and len(target) < 12:
+            seen.add(sig)
+            target.append({"type": ftype, "field": field, "description": desc})
+    return {"counts": counts, "rejected": rejected, "accepted": accepted}
+
+
+def _feedback_token(feedback: dict[str, Any]) -> str:
+    blob = json.dumps({"c": feedback.get("counts") or {}, "r": feedback.get("rejected") or []},
+                      ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:10]
+
+
+def _apply_feedback(f: dict[str, Any], feedback: dict[str, Any]) -> dict[str, Any]:
+    """Lower confidence for finding patterns the reviewer repeatedly rejected."""
+    counts = feedback.get("counts") or {}
+    ftype = validate_type(str(f.get("type") or "OTHER"))
+    key = f"{ftype}|{f.get('field') or ''}"
+    row = counts.get(key)
+    if not row or not row.get("rejected"):
+        return f
+    rej = int(row.get("rejected") or 0)
+    acc = int(row.get("accepted") or 0)
+    if rej < max(1, acc):
+        return f
+    factor = 0.6 if rej >= 2 else 0.75
+    conf = f.get("confidence")
+    if conf is not None:
+        f["confidence"] = round(float(conf) * factor, 3)
+    f.setdefault("meta", {})["feedback_penalty"] = factor
+    return f
+
+
 # ---------------------------------------------------------------------------
 # AI: vision (two passes), auditor, description improvements
 # ---------------------------------------------------------------------------
@@ -406,8 +459,9 @@ def _vision_product(p: dict[str, Any], conn) -> tuple[list[dict[str, Any]], str 
     return out, None
 
 
-def _auditor_product(p: dict[str, Any], conn, batch_stats: dict[str, Any], existing: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str | None]:
-    key = f"audit:{p.get('row_hash')}"
+def _auditor_product(p: dict[str, Any], conn, batch_stats: dict[str, Any], existing: list[dict[str, Any]], feedback: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], str | None]:
+    feedback = feedback or {}
+    key = f"audit:{p.get('row_hash')}:{_feedback_token(feedback)}"
     cached = cache_get(conn, key)
     if cached is None:
         payload = {
@@ -423,6 +477,11 @@ def _auditor_product(p: dict[str, Any], conn, batch_stats: dict[str, Any], exist
                 for f in existing[:25]
             ],
             "batch_stats": batch_stats,
+            "review_feedback": {
+                "rejected_examples": feedback.get("rejected") or [],
+                "accepted_examples": feedback.get("accepted") or [],
+                "instruction": "Do not repeat rejected patterns unless new evidence is present; accepted examples were valid.",
+            },
         }
         cached = llm_json(_AUDITOR_SYSTEM, payload)
         if cached.get("ai") == "ok":
@@ -519,6 +578,13 @@ def analyze_batch(batch_id: int, use_ai: bool = True, do_price: bool = True, pro
         conn.close()
         raise ValueError("batch not found")
     conn.execute("UPDATE batches SET status='analyzing' WHERE id=?", (batch_id,))
+    reviewed = q(
+        conn,
+        "SELECT type, field, status, description, sku FROM findings "
+        "WHERE batch_id=? AND status IN ('accepted','rejected') ORDER BY id DESC",
+        (batch_id,),
+    )
+    feedback = _build_feedback(reviewed)
     # Keep manual review edits; recompute everything else.
     conn.execute("DELETE FROM findings WHERE batch_id=? AND source!='manual'", (batch_id,))
     conn.commit()
@@ -551,12 +617,12 @@ def analyze_batch(batch_id: int, use_ai: bool = True, do_price: bool = True, pro
 
     conn = get_conn()
     _p(15, "text and price rules")
-    rule_findings = layer1_within_row(rows) + layer2_cross_row(rows)
+    rule_findings = layer1_within_row(rows) + layer2_cross_row(rows) + duplicate_images(rows)
     _p(30, "image checks")
     ref = image_reference(rows)
     image_findings, _ = layer3_images_local(rows, reference=ref)
     for f in rule_findings + image_findings:
-        _persist(conn, batch_id, f)
+        _persist(conn, batch_id, _apply_feedback(f, feedback))
     conn.commit()
     conn.close()
 
@@ -605,7 +671,7 @@ def analyze_batch(batch_id: int, use_ai: bool = True, do_price: bool = True, pro
                 p, existing = item
                 c = get_conn()
                 try:
-                    return p["id"], _auditor_product(p, c, batch_stats, existing)
+                    return p["id"], _auditor_product(p, c, batch_stats, existing, feedback)
                 except Exception:
                     return p["id"], ([], "text_ai_unavailable")
                 finally:
@@ -631,6 +697,7 @@ def analyze_batch(batch_id: int, use_ai: bool = True, do_price: bool = True, pro
     # Persist AI findings (drop low confidence into a separate list).
     conn = get_conn()
     for f in ai_findings_all:
+        f = _apply_feedback(f, feedback)
         conf = f.get("confidence")
         if conf is not None and float(conf) < 0.5:
             low_confidence.append({k: f.get(k) for k in ("sku", "field", "type", "description", "evidence", "confidence", "source")})
@@ -662,6 +729,11 @@ def analyze_batch(batch_id: int, use_ai: bool = True, do_price: bool = True, pro
                         if meta:
                             market_meta[pid] = meta
                         for f in fs:
+                            f = _apply_feedback(f, feedback)
+                            conf = f.get("confidence")
+                            if conf is not None and float(conf) < 0.5:
+                                low_confidence.append({k: f.get(k) for k in ("sku", "field", "type", "description", "evidence", "confidence", "source")})
+                                continue
                             _persist(conn, batch_id, f)
         else:
             for p in priced:
@@ -695,6 +767,11 @@ def analyze_batch(batch_id: int, use_ai: bool = True, do_price: bool = True, pro
             "by_severity": dict(by_sev),
             "status_counts": dict(status_counts),
             "batch_stats": batch_stats,
+            "feedback": {
+                "patterns": len(feedback.get("counts") or {}),
+                "rejected_examples": len(feedback.get("rejected") or []),
+                "accepted_examples": len(feedback.get("accepted") or []),
+            },
             "tasks": {"vision": vision_tasks, "auditor": audit_tasks, "price": price_tasks},
         }
     )

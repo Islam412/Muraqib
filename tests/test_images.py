@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from app.detectors import orphans
+from app.detectors import duplicate_images, orphans
 from app.ingest import images_for_product, index_images
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,3 +34,24 @@ def test_orphans_are_reported(tmp_path):
     assert len(found) == 1
     assert found[0]["type"] == "IMG_ORPHAN"
     assert found[0]["sku"] == "ZZZ9999"
+
+
+def test_duplicate_images_reports_shared_hash():
+    products = [
+        {"sku": "AAA1", "name_en": "One", "image_paths": [{"hash": "h1"}]},
+        {"sku": "BBB2", "name_en": "Two", "image_paths": [{"hash": "h1"}]},
+        {"sku": "CCC3", "name_en": "Three", "image_paths": [{"hash": "h2"}]},
+    ]
+    found = duplicate_images(products)
+    assert {f["sku"] for f in found} == {"AAA1", "BBB2"}
+    assert all(f["type"] == "OTHER" and f["field"] == "image" for f in found)
+    assert all("AAA1" in f["evidence"] or "BBB2" in f["evidence"] for f in found)
+
+
+def test_duplicate_images_ignores_unique_and_missing_hash():
+    products = [
+        {"sku": "AAA1", "image_paths": [{"hash": "h1"}]},
+        {"sku": "BBB2", "image_paths": [{"hash": "h2"}]},
+        {"sku": "CCC3", "image_paths": []},
+    ]
+    assert duplicate_images(products) == []

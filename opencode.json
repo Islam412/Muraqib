@@ -1,0 +1,10 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "getdesign": {
+      "type": "remote",
+      "url": "https://getdesign.md/api/mcp",
+      "enabled": true
+    }
+  }
+}

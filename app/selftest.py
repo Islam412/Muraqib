@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import shutil
 import sys
@@ -148,14 +149,26 @@ def main() -> int:
         css = (static / "styles.css").read_text(encoding="utf-8")
         ui_ok = all([
             "Amiri" in html, 'data-theme="light"' in html, 'dir="rtl"' in html,
-            "page-upload" in html and "page-results" in html and "page-review" in html,
-            "page-evaluate" in html and "page-settings" in html,
-            "EventSource" in js, "/events" in js, "mappingGrid" in js,
+            "page-upload" in html and "page-progress" in html and "page-results" in html,
+            "page-review" in html and "page-evaluate" in html and "page-settings" in html,
+            "EventSource" in js, "/events" in js, "mappingGrid" in js, "renderProgress" in js,
             "jar" not in i18n and "ar:" in i18n and "en:" in i18n,
             "--primary" in css and "[data-theme=\"dark\"]" in css,
-            "toString" not in js or True,
+            "#0066cc" in css and "--parchment" in css and "Amiri" in css,
         ])
-        check("UI has mapping/review/evaluate/settings + i18n + dark + RTL + Amiri", ui_ok)
+        check("UI has upload/progress/results/review/evaluate/settings + i18n + dark + RTL + Amiri", ui_ok)
+
+        design = ROOT / "DESIGN.md"
+        config = ROOT / "opencode.json"
+        config_ok = False
+        if config.exists():
+            try:
+                cfg = json.loads(config.read_text(encoding="utf-8"))
+                config_ok = cfg.get("mcp", {}).get("getdesign", {}).get("type") == "remote"
+            except Exception:
+                config_ok = False
+        check("Design doc + getdesign MCP configured",
+              design.exists() and "getdesign" in design.read_text(encoding="utf-8") and config_ok)
 
         leaked = []
         env_path = ROOT / ".env"

@@ -23,6 +23,7 @@
       </div>
       <nav class="nav" aria-label="Primary">
         <button class="tab active" data-page="upload" data-i18n="navUpload" type="button">الرفع</button>
+        <button class="tab" data-page="progress" data-i18n="navProgress" type="button">التقدم</button>
         <button class="tab" data-page="results" data-i18n="navResults" type="button">النتائج</button>
         <button class="tab" data-page="review" data-i18n="navReview" type="button">المراجعة</button>
         <button class="tab" data-page="evaluate" data-i18n="navEvaluate" type="button">التقييم</button>
@@ -92,6 +93,26 @@
         <div class="card">
           <h2 data-i18n="recent">الدفعات الأخيرة</h2>
           <div id="recentList" class="recent-list skeleton-block" aria-busy="true"></div>
+        </div>
+      </section>
+
+      <section id="page-progress" class="page-section">
+        <div class="card">
+          <div class="table-head">
+            <div>
+              <h2 data-i18n="progressTitle">تقدم الفحص</h2>
+              <span class="muted" data-i18n="progressHint">تحديثات مباشرة أثناء تحليل الصور والنصوص والأسعار.</span>
+            </div>
+            <button id="jobResultsBtn" class="primary" type="button" data-i18n="viewResults" disabled>عرض النتائج</button>
+          </div>
+          <div class="progress-wrap" aria-hidden="true"><div class="progress-bar" id="jobBar"></div></div>
+          <div class="job-grid">
+            <div class="metric"><span data-i18n="jobStatus">الحالة</span><b id="jobStatus">—</b></div>
+            <div class="metric"><span data-i18n="jobProgress">التقدم</span><b id="jobPercent">0%</b></div>
+            <div class="metric"><span data-i18n="findings">الملاحظات</span><b id="jobFindings">—</b></div>
+            <div class="metric"><span data-i18n="jobMessage">الرسالة</span><b id="jobMessage" class="small">—</b></div>
+          </div>
+          <p class="muted small" id="jobTypes"></p>
         </div>
       </section>
 
