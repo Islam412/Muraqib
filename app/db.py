@@ -46,10 +46,14 @@ def init_db() -> None:
             desc_en TEXT,
             desc_ar TEXT,
             price REAL,
+            sale_price REAL,
+            has_sale INTEGER,
             currency TEXT,
             row_hash TEXT,
             image_path TEXT,
             image_hash TEXT,
+            extra_json TEXT DEFAULT '{}',
+            image_paths_json TEXT DEFAULT '[]',
             meta_json TEXT DEFAULT '{}',
             FOREIGN KEY(batch_id) REFERENCES batches(id) ON DELETE CASCADE
         );
@@ -57,6 +61,30 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_products_sku ON products(sku);
         CREATE INDEX IF NOT EXISTS idx_products_row_hash ON products(row_hash);
 
+        CREATE TABLE IF NOT EXISTS findings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id INTEGER NOT NULL,
+            product_id INTEGER,
+            sku TEXT,
+            field TEXT,
+            type TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            description TEXT,
+            evidence TEXT,
+            confidence REAL,
+            source TEXT,
+            status TEXT NOT NULL DEFAULT 'open',
+            suggested_fix TEXT,
+            meta_json TEXT DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(batch_id) REFERENCES batches(id) ON DELETE CASCADE,
+            FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_findings_batch ON findings(batch_id);
+        CREATE INDEX IF NOT EXISTS idx_findings_product ON findings(product_id);
+        CREATE INDEX IF NOT EXISTS idx_findings_type ON findings(batch_id, type);
+
+        -- legacy table (kept so old batches still load; new code writes findings)
         CREATE TABLE IF NOT EXISTS issues (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             batch_id INTEGER NOT NULL,
@@ -90,18 +118,38 @@ def init_db() -> None:
             payload_json TEXT NOT NULL,
             fetched_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS evaluations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id INTEGER,
+            golden_name TEXT,
+            precision REAL,
+            recall REAL,
+            report_json TEXT,
+            created_at TEXT NOT NULL
+        );
         """
     )
 
-    # lightweight migrations for existing DBs
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(batches)").fetchall()}
-    if "excel_path" not in cols:
-        conn.execute("ALTER TABLE batches ADD COLUMN excel_path TEXT")
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(products)").fetchall()}
-    if "sheet_name" not in cols:
-        conn.execute("ALTER TABLE products ADD COLUMN sheet_name TEXT")
+    _ensure_columns(conn, "batches", {
+        "excel_path": "TEXT",
+    })
+    _ensure_columns(conn, "products", {
+        "sheet_name": "TEXT",
+        "sale_price": "REAL",
+        "has_sale": "INTEGER",
+        "extra_json": "TEXT DEFAULT '{}'",
+        "image_paths_json": "TEXT DEFAULT '[]'",
+    })
     conn.commit()
     conn.close()
+
+
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for name, ddl in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
 
 def q(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> list[dict[str, Any]]:
@@ -112,6 +160,53 @@ def q(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> list[dict[str, An
 def q1(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> dict[str, Any] | None:
     row = conn.execute(sql, args).fetchone()
     return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Findings helpers
+# ---------------------------------------------------------------------------
+
+def add_finding(
+    conn: sqlite3.Connection,
+    batch_id: int,
+    product_id: int | None,
+    sku: str | None,
+    field: str | None,
+    ftype: str,
+    severity: str,
+    description: str,
+    evidence: str | None = None,
+    confidence: float | None = None,
+    source: str = "rule",
+    suggested_fix: str | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Insert a finding, de-duplicating on (batch, product, field, type)."""
+    row = q1(
+        conn,
+        "SELECT id FROM findings WHERE batch_id=? AND ifnull(product_id,0)=ifnull(?,0) AND ifnull(field,'')=ifnull(?,'') AND type=?",
+        (batch_id, product_id, field or "", ftype),
+    )
+    payload = json.dumps(meta or {}, ensure_ascii=False)
+    if row:
+        conn.execute(
+            "UPDATE findings SET severity=?, description=?, evidence=?, confidence=?, source=?, suggested_fix=?, meta_json=?, sku=? WHERE id=?",
+            (severity, description, evidence, confidence, source, suggested_fix, payload, sku, row["id"]),
+        )
+        return
+    conn.execute(
+        """INSERT INTO findings(batch_id,product_id,sku,field,type,severity,description,evidence,confidence,source,status,suggested_fix,meta_json,created_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,'open',?,?,?)""",
+        (batch_id, product_id, sku, field, ftype, severity, description, evidence, confidence, source, suggested_fix, payload, utc_now()),
+    )
+
+
+def get_findings(conn: sqlite3.Connection, batch_id: int, include_rejected: bool = False) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM findings WHERE batch_id=?"
+    if not include_rejected:
+        sql += " AND status!='rejected'"
+    sql += " ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, id"
+    return q(conn, sql, (batch_id,))
 
 
 def cache_get(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None:

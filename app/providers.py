@@ -1,198 +1,506 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
+
+# ---------------------------------------------------------------------------
+# Provider registry / resilience
+# ---------------------------------------------------------------------------
+
+TEXT_CHAIN = ("gemini", "groq", "openrouter")
+VISION_CHAIN = ("gemini", "anthropic", "openai")
+SEARCH_CHAIN = ("serper", "tavily", "serpapi")
+
+CIRCUIT_THRESHOLD = 3
+CIRCUIT_COOLDOWN_S = 300
+HTTP_TIMEOUT = 60.0
+HEALTH_TTL_S = 600
+
+_model_overrides: dict[str, str] = {}
+_circuits: dict[str, dict[str, float]] = {}
+_health_cache: dict[str, dict[str, Any]] = {}
+_lock = threading.Lock()
+
+
+class ProviderError(Exception):
+    def __init__(self, provider: str, kind: str, code: str, message: str = "") -> None:
+        self.provider = provider
+        self.kind = kind  # auth | quota | model | timeout | network | http | parse | disabled
+        self.code = code
+        self.message = message
+        super().__init__(f"{provider}:{kind}:{code}")
 
 
 def _env(name: str) -> str:
     return (os.environ.get(name) or "").strip()
 
 
+def _mask(key: str) -> str:
+    if not key:
+        return "(unset)"
+    if len(key) <= 8:
+        return "***"
+    return key[:3] + "***" + key[-2:]
+
+
 def has_llm() -> bool:
-    return bool(_env("GEMINI_API_KEY") or _env("GROQ_API_KEY") or _env("OPENROUTER_API_KEY") or _env("OPENAI_API_KEY") or _env("ANTHROPIC_API_KEY"))
+    return bool(_env("GEMINI_API_KEY") or _env("GROQ_API_KEY") or _env("OPENROUTER_API_KEY"))
 
 
 def has_vision_llm() -> bool:
-    # Gemini/OpenAI/Anthropic/OpenRouter models may support vision depending on model; we attempt when key exists.
-    return has_llm()
+    return bool(_env("GEMINI_API_KEY") or _env("ANTHROPIC_API_KEY") or _env("OPENAI_API_KEY"))
 
 
-def llm_json(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
-    errors = []
-    for fn in ( _gemini, _groq, _openrouter, _openai, _anthropic):
+def has_search() -> bool:
+    return bool(_env("SERPER_API_KEY") or _env("TAVILY_API_KEY") or _env("SERPAPI_API_KEY"))
+
+
+def _key_for(provider: str) -> str:
+    return {
+        "gemini": _env("GEMINI_API_KEY"),
+        "groq": _env("GROQ_API_KEY"),
+        "openrouter": _env("OPENROUTER_API_KEY"),
+        "anthropic": _env("ANTHROPIC_API_KEY"),
+        "openai": _env("OPENAI_API_KEY"),
+        "serper": _env("SERPER_API_KEY"),
+        "tavily": _env("TAVILY_API_KEY"),
+        "serpapi": _env("SERPAPI_API_KEY"),
+    }.get(provider, "")
+
+
+def _default_model(provider: str) -> str:
+    return {
+        "gemini": _env("GEMINI_MODEL") or "gemini-2.0-flash",
+        "groq": _env("GROQ_MODEL") or "llama-3.3-70b-versatile",
+        "openrouter": _env("OPENROUTER_MODEL") or "meta-llama/llama-3.3-70b-instruct:free",
+        "anthropic": _env("ANTHROPIC_MODEL") or "claude-3-5-haiku-latest",
+        "openai": _env("OPENAI_VISION_MODEL") or _env("OPENAI_MODEL") or "gpt-4o-mini",
+    }.get(provider, "")
+
+
+def _circuit(provider: str) -> dict[str, float]:
+    return _circuits.setdefault(provider, {"failures": 0, "open_until": 0.0})
+
+
+def _can_use(provider: str) -> bool:
+    c = _circuit(provider)
+    if c["open_until"] and time.time() < c["open_until"]:
+        return False
+    if c["open_until"] and time.time() >= c["open_until"]:
+        c["open_until"] = 0.0
+        c["failures"] = 0
+    return True
+
+
+def _record_success(provider: str) -> None:
+    c = _circuit(provider)
+    c["failures"] = 0
+    c["open_until"] = 0.0
+
+
+def _record_failure(provider: str) -> None:
+    c = _circuit(provider)
+    c["failures"] += 1
+    if c["failures"] >= CIRCUIT_THRESHOLD:
+        c["open_until"] = time.time() + CIRCUIT_COOLDOWN_S
+
+
+def circuits_snapshot() -> dict[str, dict[str, Any]]:
+    now = time.time()
+    out = {}
+    for name, c in _circuits.items():
+        out[name] = {
+            "failures": int(c["failures"]),
+            "open": bool(c["open_until"] and now < c["open_until"]),
+            "retry_in_s": int(max(0, c["open_until"] - now)),
+        }
+    return out
+
+
+def _classify(provider: str, status: int, body: str) -> ProviderError:
+    low = (body or "").lower()
+    if status in (401, 403):
+        return ProviderError(provider, "auth", str(status), "Invalid or missing API key")
+    if status == 429:
+        return ProviderError(provider, "quota", "429", "Rate limit or quota exceeded")
+    if status == 404 or "not found" in low or "does not exist" in low:
+        return ProviderError(provider, "model", str(status), "Model not found")
+    if status >= 500:
+        return ProviderError(provider, "http", str(status), "Provider server error")
+    return ProviderError(provider, "http", str(status), "Provider rejected the request")
+
+
+def _request(method: str, url: str, *, provider: str, retries: int = 3, **kwargs: Any) -> dict[str, Any]:
+    if not _can_use(provider):
+        raise ProviderError(provider, "disabled", "circuit_open", "Provider temporarily disabled after repeated failures")
+    last: Exception | None = None
+    for attempt in range(retries):
         try:
-            res = fn(system, payload, image_path=image_path)
-            if res.get("ai") == "skipped":
-                continue
-            return res
-        except Exception as e:
-            errors.append(str(e))
-    if errors:
-        return {"ai": "error", "issues": [], "error": " | ".join(errors[:3])}
-    return {"ai": "skipped", "issues": []}
+            resp = httpx.request(method, url, timeout=HTTP_TIMEOUT, **kwargs)
+        except httpx.TimeoutException:
+            last = ProviderError(provider, "timeout", "timeout", "Request timed out")
+        except httpx.HTTPError:
+            last = ProviderError(provider, "network", "network", "Network/DNS error")
+        else:
+            if resp.status_code < 400:
+                _record_success(provider)
+                try:
+                    return resp.json()
+                except Exception:
+                    _record_failure(provider)
+                    raise ProviderError(provider, "parse", "bad_json", "Provider returned invalid JSON")
+            err = _classify(provider, resp.status_code, resp.text[:400])
+            # Auth/model errors are not worth retrying.
+            if err.kind in ("auth", "model"):
+                _record_failure(provider)
+                raise err
+            last = err
+        _record_failure(provider)
+        if attempt < retries - 1:
+            time.sleep(min(4.0, 0.5 * (2 ** attempt)))
+    raise last if isinstance(last, ProviderError) else ProviderError(provider, "network", "unknown", "Request failed")
 
+
+# ---------------------------------------------------------------------------
+# JSON parsing / validation
+# ---------------------------------------------------------------------------
 
 def _parse_json(text: str) -> dict[str, Any]:
+    if not isinstance(text, str):
+        return {"issues": []}
     m = re.search(r"\{.*\}", text, re.S)
-    data = json.loads(m.group(0) if m else text)
+    raw = m.group(0) if m else text
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {"issues": []}
     if isinstance(data, list):
         data = {"issues": data}
     if not isinstance(data, dict):
         data = {"issues": []}
-    data.setdefault("issues", [])
+    issues = data.get("issues")
+    if not isinstance(issues, list):
+        issues = []
+    data["issues"] = [i for i in issues if isinstance(i, dict)]
     return data
 
 
 def _image_part(image_path: str | None) -> tuple[str, str] | None:
     if not image_path:
         return None
-    p = __import__("pathlib").Path(image_path)
+    p = Path(image_path)
     if not p.exists():
         return None
-    import base64
-    mime = "image/png" if p.suffix.lower() == ".png" else "image/webp" if p.suffix.lower() == ".webp" else "image/jpeg"
-    return mime, base64.b64encode(p.read_bytes()).decode("ascii")
+    mime = {
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }.get(p.suffix.lower(), "image/jpeg")
+    # Shrink large images to keep payloads small.
+    try:
+        from PIL import Image
+        with Image.open(p) as im:
+            im = im.convert("RGB")
+            im.thumbnail((1024, 1024))
+            import io
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return mime, base64.b64encode(p.read_bytes()).decode("ascii")
 
+
+def _models_url(provider: str, api_key: str) -> str:
+    return {
+        "gemini": "https://generativelanguage.googleapis.com/v1beta/models",
+        "groq": "https://api.groq.com/openai/v1/models",
+        "openrouter": "https://openrouter.ai/api/v1/models",
+        "anthropic": "https://api.anthropic.com/v1/models",
+        "openai": "https://api.openai.com/v1/models",
+    }[provider]
+
+
+def _list_models(provider: str, api_key: str) -> list[str]:
+    url = _models_url(provider, api_key)
+    headers: dict[str, str] = {}
+    if provider == "gemini":
+        headers["x-goog-api-key"] = api_key
+    elif provider == "anthropic":
+        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    else:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        data = _request("GET", url, provider=provider, headers=headers, retries=1)
+    except ProviderError:
+        return []
+    if provider == "gemini":
+        return [m.get("name", "").split("/")[-1] for m in data.get("models", []) if m.get("name")]
+    if provider == "anthropic":
+        return [m.get("id") for m in data.get("data", []) if m.get("id")]
+    return [m.get("id") for m in data.get("data", []) if m.get("id")]
+
+
+def _choose_closest(model: str, candidates: list[str]) -> str | None:
+    if not candidates:
+        return None
+    base = model.split("/")[-1].lower()
+    family = re.split(r"[-.:]", base)[0]
+    scored = []
+    for c in candidates:
+        cl = c.lower()
+        score = 0
+        if family and family in cl:
+            score += 5
+        for token in base.split("-"):
+            if token and token in cl:
+                score += 1
+        scored.append((score, c))
+    scored.sort(reverse=True)
+    return scored[0][1] if scored and scored[0][0] > 0 else candidates[0]
+
+
+def _fix_model(provider: str, api_key: str, current: str) -> str | None:
+    with _lock:
+        if provider in _model_overrides:
+            return _model_overrides[provider]
+    models = _list_models(provider, api_key)
+    chosen = _choose_closest(current, models)
+    if chosen:
+        with _lock:
+            _model_overrides[provider] = chosen
+        _log_decision(
+            f"Provider `{provider}` model `{current}` was unavailable; using `{chosen}` "
+            f"(discovered via models API)."
+        )
+    return chosen
+
+
+def _log_decision(message: str) -> None:
+    try:
+        path = Path(__file__).resolve().parent.parent / "DECISIONS.md"
+        if not path.exists():
+            return
+        existing = path.read_text(encoding="utf-8")
+        if message in existing:
+            return
+        stamp = time.strftime("%Y-%m-%d")
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"- {stamp}: {message}\n")
+    except Exception:
+        pass
+
+
+def _model(provider: str) -> str:
+    with _lock:
+        if provider in _model_overrides:
+            return _model_overrides[provider]
+    return _default_model(provider)
+
+
+# ---------------------------------------------------------------------------
+# Text / vision providers
+# ---------------------------------------------------------------------------
 
 def _gemini(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
-    key = _env("GEMINI_API_KEY")
+    key = _key_for("gemini")
     if not key:
         return {"ai": "skipped", "issues": []}
-    model = _env("GEMINI_MODEL") or "gemini-2.0-flash"
+    model = _model("gemini")
     parts: list[dict[str, Any]] = [{"text": system + "\n\nINPUT:\n" + json.dumps(payload, ensure_ascii=False)}]
     img = _image_part(image_path)
     if img:
         parts.append({"inline_data": {"mime_type": img[0], "data": img[1]}})
-    body = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}}
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-    r = httpx.post(url, json=body, timeout=90)
-    r.raise_for_status()
-    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    data = _parse_json(text)
-    data["ai"] = "ok"; data["provider"] = "gemini"
-    return data
+    body = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+    headers = {"x-goog-api-key": key}
+    try:
+        data = _request(
+            "POST",
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            provider="gemini",
+            headers=headers,
+            json=body,
+        )
+    except ProviderError as e:
+        if e.kind == "model":
+            fixed = _fix_model("gemini", key, model)
+            if fixed and fixed != model:
+                return _gemini(system, payload, image_path)
+        raise
+    text = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text", "")
+    out = _parse_json(text)
+    out.update({"ai": "ok", "provider": "gemini"})
+    return out
+
+
+def _openai_compatible(system: str, payload: dict[str, Any], image_path: str | None, provider: str, base_url: str, extra_headers: dict[str, str] | None = None) -> dict[str, Any]:
+    key = _key_for(provider)
+    if not key:
+        return {"ai": "skipped", "issues": []}
+    model = _model(provider)
+    content: Any = json.dumps(payload, ensure_ascii=False)
+    if image_path:
+        img = _image_part(image_path)
+        if img:
+            content = [
+                {"type": "text", "text": json.dumps(payload, ensure_ascii=False)},
+                {"type": "image_url", "image_url": {"url": f"data:{img[0]};base64,{img[1]}"}},
+            ]
+    body = {
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+    }
+    headers = {"Authorization": f"Bearer {key}"}
+    if extra_headers:
+        headers.update(extra_headers)
+    try:
+        data = _request("POST", base_url, provider=provider, headers=headers, json=body)
+    except ProviderError as e:
+        if e.kind == "model":
+            fixed = _fix_model(provider, key, model)
+            if fixed and fixed != model:
+                return _openai_compatible(system, payload, image_path, provider, base_url, extra_headers)
+        raise
+    text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+    out = _parse_json(text)
+    out.update({"ai": "ok", "provider": provider})
+    return out
 
 
 def _groq(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
-    key = _env("GROQ_API_KEY")
-    if not key:
-        return {"ai": "skipped", "issues": []}
-    model = _env("GROQ_MODEL") or "llama-3.3-70b-versatile"
-    content: Any = json.dumps(payload, ensure_ascii=False)
-    if image_path:
-        img = _image_part(image_path)
-        if img:
-            content = [{"type":"text","text":json.dumps(payload, ensure_ascii=False)}, {"type":"image_url","image_url":{"url":f"data:{img[0]};base64,{img[1]}"}}]
-    body = {"model": model, "messages": [{"role":"system","content":system},{"role":"user","content":content}], "temperature":0.1, "response_format":{"type":"json_object"}}
-    r = httpx.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body, timeout=90)
-    r.raise_for_status()
-    data = _parse_json(r.json()["choices"][0]["message"]["content"])
-    data["ai"] = "ok"; data["provider"] = "groq"
-    return data
+    return _openai_compatible(system, payload, image_path, "groq", "https://api.groq.com/openai/v1/chat/completions")
 
 
 def _openrouter(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
-    key = _env("OPENROUTER_API_KEY")
-    if not key:
-        return {"ai": "skipped", "issues": []}
-    model = _env("OPENROUTER_MODEL") or "meta-llama/llama-3.3-70b-instruct:free"
-    content: Any = json.dumps(payload, ensure_ascii=False)
-    if image_path:
-        img = _image_part(image_path)
-        if img:
-            content = [{"type":"text","text":json.dumps(payload, ensure_ascii=False)}, {"type":"image_url","image_url":{"url":f"data:{img[0]};base64,{img[1]}"}}]
-    body = {"model": model, "messages": [{"role":"system","content":system},{"role":"user","content":content}], "temperature":0.1}
-    headers = {"Authorization": f"Bearer {key}", "HTTP-Referer": "http://localhost", "X-Title": "Muraqib"}
-    r = httpx.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=body, timeout=90)
-    r.raise_for_status()
-    data = _parse_json(r.json()["choices"][0]["message"]["content"])
-    data["ai"] = "ok"; data["provider"] = "openrouter"
-    return data
+    return _openai_compatible(
+        system,
+        payload,
+        image_path,
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        {"HTTP-Referer": "http://localhost", "X-Title": "Muraqib"},
+    )
 
 
 def _openai(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
-    key = _env("OPENAI_API_KEY")
-    if not key:
-        return {"ai": "skipped", "issues": []}
-    model = _env("OPENAI_MODEL") or "gpt-4o-mini"
-    content: Any = json.dumps(payload, ensure_ascii=False)
-    if image_path:
-        img = _image_part(image_path)
-        if img:
-            content = [{"type":"text","text":json.dumps(payload, ensure_ascii=False)}, {"type":"image_url","image_url":{"url":f"data:{img[0]};base64,{img[1]}"}}]
-    body = {"model": model, "messages": [{"role":"system","content":system},{"role":"user","content":content}], "temperature":0.1, "response_format":{"type":"json_object"}}
-    r = httpx.post("https://api.openai.com/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body, timeout=90)
-    r.raise_for_status()
-    data = _parse_json(r.json()["choices"][0]["message"]["content"])
-    data["ai"] = "ok"; data["provider"] = "openai"
-    return data
+    return _openai_compatible(system, payload, image_path, "openai", "https://api.openai.com/v1/chat/completions")
 
 
 def _anthropic(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
-    key = _env("ANTHROPIC_API_KEY")
+    key = _key_for("anthropic")
     if not key:
         return {"ai": "skipped", "issues": []}
-    model = _env("ANTHROPIC_MODEL") or "claude-3-5-haiku-latest"
-    content: list[dict[str, Any]] = [{"type":"text","text":json.dumps(payload, ensure_ascii=False)}]
+    model = _model("anthropic")
+    content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
     if image_path:
         img = _image_part(image_path)
         if img:
-            content.append({"type":"image","source":{"type":"base64","media_type":img[0],"data":img[1]}})
-    body = {"model": model, "max_tokens": 1000, "system": system, "messages":[{"role":"user","content":content}]}
-    r = httpx.post("https://api.anthropic.com/v1/messages", headers={"x-api-key": key, "anthropic-version":"2023-06-01", "content-type":"application/json"}, json=body, timeout=90)
-    r.raise_for_status()
-    data = _parse_json(r.json()["content"][0]["text"])
-    data["ai"] = "ok"; data["provider"] = "anthropic"
-    return data
-
-
-# ---------- search / price ----------
-
-def search_market(query: str) -> dict[str, Any]:
-    errors = []
-    has_key = bool(_env("SERPER_API_KEY") or _env("TAVILY_API_KEY"))
-    for fn in (_serper_search, _tavily_search):
-        try:
-            res = fn(query)
-            if res.get("provider") == "none":
-                continue
-            if res.get("items"):
-                return res
-            if res.get("provider") not in ("none", "error"):
-                errors.append(f"{res.get('provider')}:0")
-                continue
-        except Exception as e:
-            errors.append(str(e))
-    # DDGS fallback only when no paid key configured? skip by default because it's slow/unreliable at scale.
-    if not has_key:
-        if errors:
-            return {"provider": "error", "items": [], "error": " | ".join(errors[:3])}
-        return {"provider": "none", "items": []}
+            content.append({"type": "image", "source": {"type": "base64", "media_type": img[0], "data": img[1]}})
+    body = {"model": model, "max_tokens": 1200, "system": system, "messages": [{"role": "user", "content": content}], "temperature": 0.1}
+    headers = {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
     try:
-        res = _ddgs_search(query)
-        if res.get("items") or res.get("provider") != "none":
+        data = _request("POST", "https://api.anthropic.com/v1/messages", provider="anthropic", headers=headers, json=body)
+    except ProviderError as e:
+        if e.kind == "model":
+            fixed = _fix_model("anthropic", key, model)
+            if fixed and fixed != model:
+                return _anthropic(system, payload, image_path)
+        raise
+    text = (((data.get("content") or [{}])[0]).get("text") or "")
+    out = _parse_json(text)
+    out.update({"ai": "ok", "provider": "anthropic"})
+    return out
+
+
+_TEXTS = {"gemini": _gemini, "groq": _groq, "openrouter": _openrouter}
+_VISIONS = {"gemini": _gemini, "anthropic": _anthropic, "openai": _openai}
+
+
+def llm_json(system: str, payload: dict[str, Any], image_path: str | None = None, purpose: str = "text") -> dict[str, Any]:
+    """Try providers in order. Technical failures never become product issues."""
+    chain = VISION_CHAIN if image_path else TEXT_CHAIN
+    funcs = _VISIONS if image_path else _TEXTS
+    errors: list[dict[str, str]] = []
+    skipped = True
+    for provider in chain:
+        if not _key_for(provider):
+            continue
+        skipped = False
+        if not _can_use(provider):
+            errors.append({"provider": provider, "kind": "disabled", "code": "circuit_open"})
+            continue
+        try:
+            res = funcs[provider](system, payload, image_path=image_path)
+            if res.get("ai") == "skipped":
+                continue
             return res
-    except Exception as e:
-        errors.append(str(e))
-    if errors:
-        return {"provider": "error", "items": [], "error": " | ".join(errors[:3])}
-    return {"provider": "none", "items": []}
+        except ProviderError as e:
+            errors.append({"provider": e.provider, "kind": e.kind, "code": e.code})
+        except Exception as e:  # never expose key/raw internals
+            errors.append({"provider": provider, "kind": "error", "code": type(e).__name__})
+    if skipped:
+        return {"ai": "skipped", "issues": []}
+    return {"ai": "error", "issues": [], "errors": errors}
 
 
-def _extract_price_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def llm_health() -> dict[str, Any]:
+    """Cheap per-provider health check (one call), cached for HEALTH_TTL_S."""
+    providers = sorted({*TEXT_CHAIN, *VISION_CHAIN})
+    now = time.time()
+    report: dict[str, Any] = {}
+    for p in providers:
+        key = _key_for(p)
+        if not key:
+            report[p] = {"configured": False, "ok": None}
+            continue
+        cached = _health_cache.get(p)
+        if cached and now - cached["checked_at"] < HEALTH_TTL_S:
+            report[p] = cached["value"]
+            continue
+        ok = False
+        code = ""
+        kind = ""
+        try:
+            models = _list_models(p, key)
+            ok = bool(models)
+        except ProviderError as e:
+            kind, code = e.kind, e.code
+        except Exception as e:
+            kind, code = "error", type(e).__name__
+        value = {"configured": True, "ok": ok, "error_kind": kind or None, "error_code": code or None}
+        _health_cache[p] = {"checked_at": now, "value": value}
+        report[p] = value
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Search / market prices — no HTML scraping
+# ---------------------------------------------------------------------------
+
+def _extract_prices(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     from .utils import parse_price
+
     out = []
     for it in items:
         title = it.get("title") or ""
         link = it.get("link") or it.get("url") or ""
         snippet = it.get("snippet") or it.get("content") or ""
         blob = " ".join([title, snippet])
-        prices = []
-        for m in re.finditer(r"(?:EGP|LE|ج\.م|جم)?\s*([0-9]{2,6}(?:\.[0-9]{1,2})?)", blob, re.I):
+        prices: list[float] = []
+        for m in re.finditer(r"(?:EGP|LE|ج\.م|جنيه)?\s*([0-9]{2,6}(?:\.[0-9]{1,2})?)", blob, re.I):
             v = parse_price(m.group(1))
             if v and 20 <= v <= 200000:
                 prices.append(v)
@@ -202,97 +510,94 @@ def _extract_price_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _serper_search(query: str) -> dict[str, Any]:
-    key = _env("SERPER_API_KEY")
+    key = _key_for("serper")
     if not key:
         return {"provider": "none", "items": []}
-    r = httpx.post("https://google.serper.dev/search", headers={"X-API-KEY": key, "Content-Type":"application/json"}, json={"q": query, "gl":"eg","hl":"en","num":10}, timeout=30)
-    r.raise_for_status()
-    return {"provider":"serper", "items": _extract_price_items(r.json().get("organic", []))}
+    data = _request(
+        "POST",
+        "https://google.serper.dev/search",
+        provider="serper",
+        headers={"X-API-KEY": key, "Content-Type": "application/json"},
+        json={"q": query, "gl": "eg", "hl": "ar", "num": 10},
+    )
+    return {"provider": "serper", "items": _extract_prices(data.get("organic", []))}
 
 
 def _tavily_search(query: str) -> dict[str, Any]:
-    key = _env("TAVILY_API_KEY")
+    key = _key_for("tavily")
     if not key:
         return {"provider": "none", "items": []}
-    r = httpx.post("https://api.tavily.com/search", json={"api_key": key, "query": query, "search_depth":"basic", "max_results":10, "include_answer":False}, timeout=30)
-    r.raise_for_status()
-    items = []
-    for it in r.json().get("results", []):
-        items.append({"title": it.get("title"), "link": it.get("url"), "snippet": it.get("content")})
-    return {"provider":"tavily", "items": _extract_price_items(items)}
+    data = _request(
+        "POST",
+        "https://api.tavily.com/search",
+        provider="tavily",
+        json={"api_key": key, "query": query, "search_depth": "basic", "max_results": 10, "include_answer": False},
+    )
+    items = [{"title": it.get("title"), "link": it.get("url"), "snippet": it.get("content")} for it in data.get("results", [])]
+    return {"provider": "tavily", "items": _extract_prices(items)}
 
 
-def _ddgs_search(query: str) -> dict[str, Any]:
-    try:
-        from ddgs import DDGS  # type: ignore
-    except Exception:
+def _serpapi_search(query: str) -> dict[str, Any]:
+    key = _key_for("serpapi")
+    if not key:
+        return {"provider": "none", "items": []}
+    data = _request(
+        "GET",
+        "https://serpapi.com/search.json",
+        provider="serpapi",
+        params={"q": query, "gl": "eg", "hl": "ar", "num": 10, "api_key": key},
+    )
+    items = [{"title": it.get("title"), "link": it.get("link"), "snippet": it.get("snippet")} for it in data.get("organic_results", [])]
+    return {"provider": "serpapi", "items": _extract_prices(items)}
+
+
+def search_market(query: str) -> dict[str, Any]:
+    errors: list[dict[str, str]] = []
+    for provider, fn in (("serper", _serper_search), ("tavily", _tavily_search), ("serpapi", _serpapi_search)):
+        if not _key_for(provider):
+            continue
+        if not _can_use(provider):
+            errors.append({"provider": provider, "kind": "disabled", "code": "circuit_open"})
+            continue
         try:
-            from duckduckgo_search import DDGS  # type: ignore
-        except Exception:
-            return {"provider":"none","items":[]}
-    items = []
-    with DDGS() as ddgs:
-        for it in ddgs.text(query, max_results=10):
-            items.append({"title": it.get("title"), "link": it.get("href") or it.get("link"), "snippet": it.get("body")})
-    return {"provider":"ddgs", "items": _extract_price_items(items)}
+            res = fn(query)
+        except ProviderError as e:
+            errors.append({"provider": e.provider, "kind": e.kind, "code": e.code})
+            continue
+        except Exception as e:
+            errors.append({"provider": provider, "kind": "error", "code": type(e).__name__})
+            continue
+        if res.get("items"):
+            return res
+    if not has_search():
+        return {"provider": "none", "items": [], "not_checked": "no_search_key"}
+    if errors:
+        return {"provider": "error", "items": [], "errors": errors}
+    return {"provider": "none", "items": [], "not_checked": "no_results"}
+
 
 def search_images(query: str, limit: int = 5) -> dict[str, Any]:
-    errors = []
-    # DDGS image search is slow/unreliable at scale; use paid provider when configured.
-    for fn in (_serper_images,):
-        try:
-            res = fn(query, limit=limit)
-            if res.get("provider") == "none":
-                continue
-            if res.get("items"):
-                return res
-            errors.append(f"{res.get('provider')}:0")
-        except Exception as e:
-            errors.append(str(e))
-    if errors:
-        return {"provider": "error", "items": [], "error": " | ".join(errors[:3])}
-    return {"provider": "none", "items": []}
-
-
-def _serper_images(query: str, limit: int = 5) -> dict[str, Any]:
-    key = _env("SERPER_API_KEY")
+    key = _key_for("serper")
     if not key:
-        return {"provider": "none", "items": []}
-    r = httpx.post(
-        "https://google.serper.dev/images",
-        headers={"X-API-KEY": key, "Content-Type": "application/json"},
-        json={"q": query, "gl": "eg", "hl": "en", "num": limit},
-        timeout=30,
-    )
-    r.raise_for_status()
-    items = []
-    for it in r.json().get("images", [])[:limit]:
-        items.append({
+        return {"provider": "none", "items": [], "not_checked": "no_search_key"}
+    try:
+        data = _request(
+            "POST",
+            "https://google.serper.dev/images",
+            provider="serper",
+            headers={"X-API-KEY": key, "Content-Type": "application/json"},
+            json={"q": query, "gl": "eg", "hl": "en", "num": limit},
+        )
+    except ProviderError as e:
+        return {"provider": "error", "items": [], "errors": [{"provider": e.provider, "kind": e.kind, "code": e.code}]}
+    items = [
+        {
             "title": it.get("title"),
             "link": it.get("link"),
             "source": it.get("source"),
             "imageUrl": it.get("imageUrl"),
             "thumbnailUrl": it.get("thumbnailUrl"),
-        })
+        }
+        for it in (data.get("images") or [])[:limit]
+    ]
     return {"provider": "serper-images", "items": items}
-
-
-def _ddgs_images(query: str, limit: int = 5) -> dict[str, Any]:
-    try:
-        from ddgs import DDGS  # type: ignore
-    except Exception:
-        try:
-            from duckduckgo_search import DDGS  # type: ignore
-        except Exception:
-            return {"provider": "none", "items": []}
-    items = []
-    with DDGS() as ddgs:
-        for it in ddgs.images(query, max_results=limit):
-            items.append({
-                "title": it.get("title"),
-                "link": it.get("source") or it.get("url"),
-                "source": it.get("source"),
-                "imageUrl": it.get("image"),
-                "thumbnailUrl": it.get("thumbnail"),
-            })
-    return {"provider": "ddgs-images", "items": items[:limit]}
