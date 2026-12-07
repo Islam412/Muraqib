@@ -43,6 +43,7 @@ from .findings import TAXONOMY
 from .db import get_conn, init_db, q, q1
 from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
+from .link_import import create_link_job, get_link_job, run_link_job
 from .service import (
     UPLOADS,
     add_manual_finding,
@@ -419,3 +420,78 @@ def settings() -> dict[str, Any]:
 @app.get("/")
 def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
+
+@app.post("/api/link-jobs")
+async def create_link_job_api(background_tasks: BackgroundTasks, excel: UploadFile = File(...), limit: int = 0, use_ai: bool = True) -> dict[str, Any]:
+    if not excel.filename:
+        raise HTTPException(400, "Excel file is required")
+    job_dir = UPLOADS / "link_jobs" / uuid.uuid4().hex
+    job_dir.mkdir(parents=True, exist_ok=True)
+    excel_path = job_dir / Path(excel.filename).name
+    with excel_path.open("wb") as f:
+        shutil.copyfileobj(excel.file, f)
+    job = create_link_job(excel_path)
+    lim = int(limit) if int(limit) > 0 else None
+    background_tasks.add_task(run_link_job, int(job["job_id"]), lim, bool(use_ai), None)
+    return {"job_id": job["job_id"], "status": "queued", "total_rows": job.get("total_rows", 0), "limit": lim, "use_ai": bool(use_ai)}
+
+
+@app.get("/api/link-jobs/{job_id}")
+def get_link_job_api(job_id: int) -> dict[str, Any]:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    summary = job.get("summary") or {}
+    return {"id": job.get("id"), "status": job.get("status"), "input_name": job.get("input_name"), "created_at": job.get("created_at"), "summary": summary, "row_count": len(job.get("rows") or [])}
+
+
+@app.get("/api/link-jobs/{job_id}/rows")
+def get_link_job_rows(job_id: int) -> dict[str, Any]:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    rows = []
+    for r in (job.get("rows") or []):
+        res = r.get("result") or {}
+        rows.append({
+            "row_index": r.get("row_index"),
+            "sku": r.get("sku"),
+            "source_url": r.get("source_url"),
+            "status": r.get("status"),
+            "error": r.get("error"),
+            "name_ar": res.get("name_ar"),
+            "name_en": res.get("name_en"),
+            "price": res.get("price"),
+            "downloaded_images": res.get("downloaded_images") or [],
+            "extraction_source": res.get("extraction_source"),
+            "confidence": res.get("confidence"),
+        })
+    return {"rows": rows}
+
+
+@app.get("/api/link-jobs/{job_id}/export")
+def export_link_job(job_id: int) -> FileResponse:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    summary = job.get("summary") or {}
+    path = Path(summary.get("output_xlsx") or "")
+    if not path.exists():
+        from .link_import import _write_outputs
+        out = _write_outputs(job_id)
+        path = Path(out["xlsx"])
+    return FileResponse(path, filename=path.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@app.get("/api/link-jobs/{job_id}/log")
+def export_link_job_log(job_id: int) -> FileResponse:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    summary = job.get("summary") or {}
+    path = Path(summary.get("output_log") or "")
+    if not path.exists():
+        from .link_import import _write_outputs
+        out = _write_outputs(job_id)
+        path = Path(out["log"])
+    return FileResponse(path, filename=path.name, media_type="text/csv")
