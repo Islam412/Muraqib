@@ -50,6 +50,8 @@
 - Cosmo: header row 500, 655 products, SKUs, full no-key analysis completes.
 - API smoke: upload ZIP → mapping → analyze (SSE) → export → PATCH/manual → evaluate.
 - `pytest` 22/22; `python -m app.selftest` 22/22; `py_compile` OK.
+- Headless Firefox smoke: 6 pages, Amiri, Progress, dark/EN toggles persist, recent
+  batch opens Results with insights; no browser console errors observed.
 
 ## Known limits
 - Previously pasted provider keys are leaked and must be rotated; no live provider test.

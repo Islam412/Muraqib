@@ -127,3 +127,7 @@ calls remain unverified (keys leaked earlier must be rotated).
 - Verification — `pytest -q` → **22 passed**; `python -m app.selftest` → **22/22 PASS**,
   `ACCEPTANCE CHECKLIST: PASS`; `node --check app/static/app.js` OK;
   `py_compile app/*.py` OK.
+- Browser smoke (headless Firefox + Marionette, no extra dependencies): 6 pages render,
+  Amiri computed on `body`, Progress tab activates, dark theme toggle applies, EN
+  toggle switches `dir=ltr`/`lang=en`, both persist after reload, opening a recent
+  batch shows Results (5 rows) with the insights panel populated.
