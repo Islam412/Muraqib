@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -954,6 +955,44 @@ def export_findings_csv(batch_id: int, out_path: Path | None = None) -> Path:
                 f.get("status") or "open",
             ])
     return out_path
+
+
+def export_findings_excel(batch_id: int) -> Path:
+    """Export errors only (one row per finding) as a separate Excel file."""
+    data = get_batch_summary(batch_id)
+    if not data:
+        raise ValueError("batch not found")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Errors"
+    ws.append(["SKU", "Field", "Type", "Severity", "Status", "Description", "Evidence", "Suggested fix", "Confidence", "Source"])
+    for f in data["findings"]:
+        if f.get("status") == "rejected":
+            continue
+        ws.append([
+            f.get("sku") or "ALL",
+            FIELD_LABELS.get(f.get("field") or "", f.get("field") or ""),
+            f.get("type") or "OTHER",
+            f.get("severity") or "",
+            STATUS_EN.get(f.get("status") or "open", f.get("status") or "open"),
+            f.get("description") or "",
+            f.get("evidence") or "",
+            f.get("suggested_fix") or "",
+            "" if f.get("confidence") is None else f.get("confidence"),
+            f.get("source") or "",
+        ])
+        ws.cell(row=ws.max_row, column=4).fill = _sev_fill(str(f.get("severity")))
+    _style_report_sheet(ws, {"A": 16, "B": 16, "C": 24, "D": 10, "E": 12, "F": 70, "G": 70, "H": 60, "I": 10, "J": 10})
+    for r in range(2, ws.max_row + 1):
+        for col in (6, 7, 8):
+            ws.cell(row=r, column=col).alignment = Alignment(vertical="top", wrap_text=True)
+
+    EXPORTS.mkdir(parents=True, exist_ok=True)
+    base = Path(data["batch"].get("excel_name") or f"batch_{batch_id}.xlsx").stem
+    safe = re.sub(r"[^A-Za-z0-9._\-\u0600-\u06FF ]+", "_", base).strip() or f"batch_{batch_id}"
+    out = EXPORTS / f"{safe}_errors_only.xlsx"
+    wb.save(out)
+    return out
 
 
 def _sev_fill(sev: str | None) -> PatternFill:

@@ -13,7 +13,14 @@ from .checks_images import check_image, image_stats
 # ---------------------------------------------------------------------------
 
 AR = "\u0600-\u06FF"
-AR_LATIN_JOIN = re.compile(r"(?:[" + AR + r"][A-Za-z]|[A-Za-z][" + AR + r"])")
+# Arabic letters only (no punctuation) so "BRAND، كلمة" is not flagged.
+_AR_LET = r"\u0621-\u064A\u0660-\u0669\u0671-\u06D3\u06D5-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
+_AR_PUNCT = r"\u060C\u061B\u061F"  # ، ؛ ؟
+AR_LATIN_JOIN = re.compile(
+    rf"(?<=[{_AR_LET}])(?=[A-Za-z0-9])"      # Arabic letter directly before Latin/digit
+    rf"|(?<=[A-Za-z0-9])(?=[{_AR_LET}])"      # Latin/digit directly before Arabic letter
+    rf"|(?<=[{_AR_PUNCT}])(?=[A-Za-z0-9])"    # Arabic punctuation directly before Latin/digit (missing space)
+)
 
 COLOR_ALIASES: dict[str, list[str]] = {
     "black": ["أسود", "اسود", "سوداء", "black", "blk"],
@@ -361,15 +368,16 @@ def layer2_cross_row(products: list[dict[str, Any]]) -> list[dict[str, Any]]:
                                 confidence=0.55,
                                 suggested_fix="Verify the price is intentional"))
 
-    # Formula structure inconsistency.
+    # Formula structure inconsistency: only flag when the formula could NOT be evaluated.
     formula_rows = [p for p in products if (p.get("formulas") or {}).get("price")]
     if 0 < len(formula_rows) < len(products):
         for p in formula_rows:
-            out.append(_finding(p, "price", "PRICE_FORMULA_OUTLIER", "low",
-                                "Price is stored as a formula while other rows store literal values",
-                                evidence=f"formula={p['formulas'].get('price')}",
-                                confidence=0.5, source="rule",
-                                suggested_fix="Store the final numeric price (or apply the formula consistently)"))
+            if p.get("price") is None:
+                out.append(_finding(p, "price", "PRICE_FORMULA_OUTLIER", "low",
+                                    "Price is stored as a formula and could not be evaluated",
+                                    evidence=f"formula={p['formulas'].get('price')}",
+                                    confidence=0.6, source="rule",
+                                    suggested_fix="Store the final numeric price (or apply the formula consistently)"))
 
     # Discount policy consistency.
     discounts = [(p, _discount(p)) for p in products]
