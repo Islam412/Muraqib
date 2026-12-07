@@ -70,6 +70,22 @@ def test_scabali_end_to_end(tmp_db, scabali, tmp_path, monkeypatch):
     finally:
         wb.close()
 
+    # One-file "all errors beside each product" export.
+    all_out = service.export_all_products_excel(batch_id)
+    assert all_out.exists()
+    wb = load_workbook(all_out, read_only=True)
+    try:
+        assert {"Products & Errors", "Issues"} <= set(wb.sheetnames)
+        ws = wb["Products & Errors"]
+        assert ws.max_row == len(products) + 1
+        headers = [c.value for c in next(ws.iter_rows(min_row=1, max_row=1))]
+        assert "All errors" in headers
+        error_col = headers.index("All errors") + 1
+        assert any(ws.cell(row=r, column=error_col).value for r in range(2, ws.max_row + 1))
+        assert wb["Issues"].max_row > 1
+    finally:
+        wb.close()
+
     # Original sheet is untouched (same dimensions and cell values).
     assert _sheet_values(xlsx, "Sheet1") == _sheet_values(xlsx_out, "Sheet1")
 

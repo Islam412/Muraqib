@@ -120,7 +120,10 @@ calls remain unverified (keys leaked earlier must be rotated).
   `GET /api/batches/{id}/products/{pid}/export` build a per-product workbook
   (`Product` row, `Issues` with fixes) named `<SKU>_batch<id>_audited.xlsx`.
 - `app/static/index.html` + `app.js` + `i18n.js` — Results rows include an **Excel**
-  action per product; workbook downloads directly. Results **insights** panel showing
+  action per product; workbook downloads directly. A global **Export all errors
+  (Excel)** button downloads one workbook: one row per product, all errors joined
+  in an "All errors" cell beside the product, suggested fixes, plus an `Issues` sheet.
+  Results **insights** panel showing
   the sub-0.5 low-confidence list (SKU/type/field/confidence/evidence) and repeated
   `OTHER` descriptions with counts, both localized. `get_batch_summary` now returns
   aggregated `other_patterns`, covered by `tests/test_feedback.py`.

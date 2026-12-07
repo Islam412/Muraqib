@@ -18,3 +18,4 @@
 - 2026-12-07: `opencode.json` registers the remote `getdesign` MCP at `https://getdesign.md/api/mcp` for design reference; config changes require an opencode restart.
 - 2026-12-07: Low-confidence findings stay out of the main findings list but are surfaced in a Results insights panel; repeated OTHER descriptions are aggregated by `get_batch_summary` into `other_patterns`. Both are read from the batch summary API, not duplicated in a new table.
 - 2026-12-07: Per-product Excel export is a separate two-sheet workbook (`Product` and `Issues`) generated from the batch summary; it never rewrites the original uploaded workbook, and the full-batch report endpoint remains unchanged.
+- 2026-12-07: The global "Export all errors" workbook is one sheet with one row per product and all active findings consolidated beside the product (plus suggested fixes and a filterable Issues sheet); per-product export remains available from each row.

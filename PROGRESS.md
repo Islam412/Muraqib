@@ -40,6 +40,9 @@
   are now surfaced in the UI (English/Arabic), satisfying the review visibility gate.
 - Per-product **Excel** button beside every Results row; downloads a two-sheet
   workbook (`Product` + `Issues`) named `<SKU>_batch<id>_audited.xlsx`.
+- Global **Export all errors (Excel)** button: one workbook with every product in a
+  row, all its errors consolidated in an "All errors" cell beside the name, plus
+  `Suggested fixes` and a filterable `Issues` sheet.
 - Tests: 22 pytest (mapping/images/statuses/pipeline/golden/feedback/no-golden-in-detectors)
   and `app/selftest.py` (22 checks).
 

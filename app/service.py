@@ -1119,18 +1119,7 @@ def export_batch_excel(batch_id: int) -> Path:
     return out
 
 
-def export_product_excel(batch_id: int, product_id: int) -> Path:
-    """Single-product workbook: product row + its findings/suggested fixes."""
-    data = get_batch_summary(batch_id, include_meta=True)
-    if not data:
-        raise ValueError("batch not found")
-    product = next((p for p in data["products"] if int(p["id"]) == int(product_id)), None)
-    if not product:
-        raise ValueError("product not found")
-    findings = [
-        f for f in data["findings"]
-        if int(f.get("product_id") or 0) == int(product_id) and f.get("status") != "rejected"
-    ]
+def _product_workbook(product: dict[str, Any], findings: list[dict[str, Any]]) -> Workbook:
     wb = Workbook()
     ws = wb.active
     ws.title = "Product"
@@ -1169,9 +1158,116 @@ def export_product_excel(batch_id: int, product_id: int) -> Path:
         ])
         ws_i.cell(row=ws_i.max_row, column=4).fill = _sev_fill(str(f.get("severity")))
     _style_report_sheet(ws_i, {"A": 16, "B": 16, "C": 22, "D": 10, "E": 56, "F": 56, "G": 11, "H": 12, "I": 12, "J": 56})
+    return wb
+
+
+def _safe_name(value: Any, fallback: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9._\-\u0600-\u06FF ]+", "_", str(value or fallback)).strip()
+    return name or fallback
+
+
+def export_product_excel(batch_id: int, product_id: int) -> Path:
+    """Single-product workbook: product row + its findings/suggested fixes."""
+    data = get_batch_summary(batch_id, include_meta=True)
+    if not data:
+        raise ValueError("batch not found")
+    product = next((p for p in data["products"] if int(p["id"]) == int(product_id)), None)
+    if not product:
+        raise ValueError("product not found")
+    findings = [
+        f for f in data["findings"]
+        if int(f.get("product_id") or 0) == int(product_id) and f.get("status") != "rejected"
+    ]
+    wb = _product_workbook(product, findings)
+    EXPORTS.mkdir(parents=True, exist_ok=True)
+    sku = _safe_name(product.get("sku"), "product")
+    out = EXPORTS / f"{sku}_batch{batch_id}_audited.xlsx"
+    wb.save(out)
+    return out
+
+
+def export_all_products_excel(batch_id: int) -> Path:
+    """One Excel with one row per product and every error consolidated beside it."""
+    data = get_batch_summary(batch_id, include_meta=True)
+    if not data:
+        raise ValueError("batch not found")
+    by_pid: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    batch_findings: list[dict[str, Any]] = []
+    for f in data["findings"]:
+        if f.get("status") == "rejected":
+            continue
+        if f.get("product_id"):
+            by_pid[int(f["product_id"])].append(f)
+        else:
+            batch_findings.append(f)
+
+    def error_text(findings: list[dict[str, Any]]) -> str:
+        lines: list[str] = []
+        for i, f in enumerate(findings, 1):
+            bits = [f"{i}. [{f.get('type') or 'OTHER'}] {f.get('field') or 'product'}: {f.get('description') or ''}"]
+            if f.get("evidence"):
+                bits.append(f"Evidence: {f['evidence']}")
+            if f.get("suggested_fix"):
+                bits.append(f"Fix: {f['suggested_fix']}")
+            lines.append(" | ".join(bits))
+        return "\n".join(lines)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Products & Errors"
+    ws.append([
+        "Row", "SKU", "Status", "Name EN", "Name AR", "All errors",
+        "Suggested fixes", "Findings", "Price", "Sale price", "Has sale", "Image file(s)",
+    ])
+    for p in data["products"]:
+        pfind = by_pid.get(int(p["id"]), [])
+        fixes = list(dict.fromkeys(f["suggested_fix"] for f in pfind if f.get("suggested_fix")))
+        ws.append([
+            p.get("row_index"), p.get("sku"), p.get("status"),
+            p.get("name_en"), p.get("name_ar"), error_text(pfind),
+            "\n".join(fixes), len(pfind),
+            p.get("price"), p.get("sale_price"), p.get("has_sale"),
+            ", ".join(p.get("image_files") or []),
+        ])
+        ws.cell(row=ws.max_row, column=3).fill = _status_fill(str(p.get("status")))
+    _style_report_sheet(ws, {
+        "A": 8, "B": 16, "C": 14, "D": 32, "E": 32, "F": 90,
+        "G": 70, "H": 9, "I": 11, "J": 11, "K": 9, "L": 34,
+    })
+    for r in range(2, ws.max_row + 1):
+        for col in (6, 7):
+            ws.cell(row=r, column=col).alignment = Alignment(vertical="top", wrap_text=True)
+        lines = max(1, str(ws.cell(row=r, column=6).value or "").count("\n") + 1)
+        ws.row_dimensions[r].height = min(120, 15 * lines)
+
+    ws_i = wb.create_sheet("Issues")
+    ws_i.append(["SKU", "Field", "Type", "Severity", "Description", "Evidence", "Confidence", "Status", "Suggested fix"])
+    for f in data["findings"]:
+        if f.get("status") == "rejected":
+            continue
+        ws_i.append([
+            f.get("sku") or "ALL",
+            FIELD_LABELS.get(f.get("field") or "", f.get("field") or ""),
+            f.get("type"), f.get("severity"), f.get("description"), f.get("evidence"),
+            f.get("confidence"), f.get("status"), f.get("suggested_fix"),
+        ])
+        ws_i.cell(row=ws_i.max_row, column=4).fill = _sev_fill(str(f.get("severity")))
+    _style_report_sheet(ws_i, {"A": 16, "B": 16, "C": 22, "D": 10, "E": 60, "F": 60, "G": 11, "H": 12, "I": 60})
+
+    if batch_findings:
+        ws_b = wb.create_sheet("Batch Issues")
+        ws_b.append(["SKU", "Field", "Type", "Severity", "Description", "Evidence", "Status", "Suggested fix"])
+        for f in batch_findings:
+            ws_b.append([
+                "ALL", FIELD_LABELS.get(f.get("field") or "", f.get("field") or ""),
+                f.get("type"), f.get("severity"), f.get("description"), f.get("evidence"),
+                f.get("status"), f.get("suggested_fix"),
+            ])
+        _style_report_sheet(ws_b, {"A": 10, "B": 16, "C": 22, "D": 10, "E": 60, "F": 60, "G": 12, "H": 60})
 
     EXPORTS.mkdir(parents=True, exist_ok=True)
-    sku = re.sub(r"[^A-Za-z0-9._\-\u0600-\u06FF ]+", "_", str(product.get("sku") or "product")).strip() or "product"
-    out = EXPORTS / f"{sku}_batch{batch_id}_audited.xlsx"
+    base = Path(data["batch"].get("excel_name") or f"batch_{batch_id}.xlsx").stem
+    safe = _safe_name(base, f"batch_{batch_id}")
+    out = EXPORTS / f"{safe}_all_errors_batch{batch_id}.xlsx"
     wb.save(out)
     return out
