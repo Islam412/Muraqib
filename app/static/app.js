@@ -785,6 +785,7 @@ function wire() {
   $("confirmMappingBtn").addEventListener("click", confirmMapping);
   $("exportBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/export`));
   $("exportAllProductsBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/products/export`));
+  $("exportErrorsBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/errors.xlsx`));
   $("csvBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/findings.csv`));
   $("goldenBtn").addEventListener("click", saveGolden);
   $("reviewGoldenBtn").addEventListener("click", saveGolden);

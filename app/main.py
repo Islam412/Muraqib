@@ -50,6 +50,7 @@ from .service import (
     create_batch,
     export_batch_excel,
     export_findings_csv,
+    export_findings_excel,
     export_all_products_excel,
     export_product_excel,
     get_batch_summary,
@@ -320,6 +321,16 @@ def export_csv(batch_id: int):
         raise HTTPException(404, "Batch not found")
     path = export_findings_csv(batch_id)
     return FileResponse(path, filename=path.name, media_type="text/csv; charset=utf-8")
+
+
+@app.get("/api/batches/{batch_id}/errors.xlsx")
+def export_errors_only(batch_id: int):
+    """Separate Excel containing only the errors."""
+    try:
+        path = export_findings_excel(batch_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    return FileResponse(path, filename=path.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 @app.patch("/api/findings/{finding_id}")

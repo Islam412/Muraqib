@@ -72,8 +72,11 @@ def check_image(path: Path, reference: dict[str, float] | None = None) -> dict[s
         res["issues"].append(("LOW_RESOLUTION", "medium", "image", f"Borderline resolution ({w}x{h}, shortest side {min_dim}px)", "Prefer the shortest side >= 1000px"))
 
     ar = (w / h) if h else 0
-    if ar and ((ar < 0.6 or ar > 1.67) or (ref_aspect and abs(ar - ref_aspect) > max(0.5, ref_aspect * 0.6))):
-        sev = "medium" if (ar < 0.45 or ar > 2.2) else "low"
+    extreme = ar < 0.45 or ar > 2.2
+    uncommon = ar < 0.55 or ar > 1.9
+    deviates = bool(ref_aspect and abs(ar - ref_aspect) > max(0.55, ref_aspect * 0.7))
+    if ar and (extreme or (uncommon and deviates)):
+        sev = "medium" if extreme else "low"
         res["issues"].append(("ASPECT_OUTLIER", sev, "image", f"Unusual aspect ratio ({w}x{h}, {ar:.2f})", "Use a 1:1 or 4:5 product image"))
 
     kb = res.get("size_kb") or 0
