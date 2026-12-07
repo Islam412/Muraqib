@@ -36,6 +36,8 @@
   re-analysis and are passed to the auditor; summary exposes feedback counts.
 - Duplicate-image detection: identical image hashes reused across SKUs are flagged
   as low-severity `OTHER` findings with shared-SKU evidence.
+- Results insights panel: low-confidence findings and repeated `OTHER` descriptions
+  are now surfaced in the UI (English/Arabic), satisfying the review visibility gate.
 - Tests: 21 pytest (mapping/images/statuses/pipeline/golden/feedback/no-golden-in-detectors)
   and `app/selftest.py` (22 checks).
 

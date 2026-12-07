@@ -116,6 +116,9 @@ calls remain unverified (keys leaked earlier must be rotated).
   (`#0066cc`/`#2997ff`, parchment, hairlines, pill buttons, flat surfaces, no
   shadows), Amiri typography, logical properties for RTL, reduced-motion support,
   responsive breakpoints. `DESIGN.md` documents the reference and tokens.
+- `app/static/index.html` + `app.js` + `i18n.js` — Results **insights** panel showing
+  the sub-0.5 low-confidence list (SKU/type/field/confidence/evidence) and repeated
+  `OTHER` descriptions with counts, both localized.
 - `opencode.json` — remote `getdesign` MCP (`https://getdesign.md/api/mcp`);
   restart opencode for it to load.
 - Tests — `tests/test_feedback.py` (reject lowers confidence, decision preserved,

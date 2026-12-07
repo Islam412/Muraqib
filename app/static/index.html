@@ -125,6 +125,27 @@
           <div class="card stat"><div class="stat-label" data-i18n="notChecked">لم يُفحص</div><div class="stat-value" id="statNotChecked">—</div></div>
         </div>
 
+        <div class="card" id="insightsCard">
+          <div class="table-head">
+            <div>
+              <h2 data-i18n="insights">أنماط تحتاج انتباهًا</h2>
+              <span class="muted" data-i18n="insightsHint">ملاحظات منخفضة الثقة وأوصاف OTHER المتكررة.</span>
+            </div>
+          </div>
+          <div class="insights-grid">
+            <div>
+              <h3 data-i18n="lowConfidence">ثقة منخفضة</h3>
+              <p class="muted small" data-i18n="lowConfidenceHint">لم تُضف كنزاعات لأن الثقة أقل من 50%.</p>
+              <div id="lowConfidenceList" class="pattern-list"></div>
+            </div>
+            <div>
+              <h3 data-i18n="otherPatterns">أوصاف OTHER المتكررة</h3>
+              <p class="muted small" data-i18n="otherPatternsHint">أنماط متكررة لم يُطابقها نوع محدد.</p>
+              <div id="otherPatternsList" class="pattern-list"></div>
+            </div>
+          </div>
+        </div>
+
         <div class="card table-card">
           <div class="table-head">
             <div>

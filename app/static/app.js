@@ -369,6 +369,7 @@ async function loadBatch() {
   if (!res.ok) throw new Error(data.detail || t("statusError"));
   state.batchData = data;
   renderStats();
+  renderInsights();
   populateFilters();
   renderResults();
   renderReview();
@@ -414,6 +415,34 @@ function renderStats() {
   $("statFindings").textContent = counts.findings || 0;
   $("statFix").textContent = statuses.Fix || 0;
   $("statNotChecked").textContent = statuses["Not checked"] || 0;
+}
+
+function renderInsights() {
+  const d = state.batchData;
+  const lowBox = $("lowConfidenceList");
+  const otherBox = $("otherPatternsList");
+  if (!d || !lowBox || !otherBox) return;
+  const low = (d.summary && d.summary.low_confidence) || [];
+  lowBox.innerHTML = low.length
+    ? low.map((f) => `<div class="pattern-item">
+        <div class="row"><span class="mono">${esc(f.sku || "ALL")}</span>
+          ${badge(f.type || "OTHER", "st-needs")}
+          <span class="muted small">${esc(f.field || "—")} · ${esc(t("confidence"))} ${Math.round((f.confidence || 0) * 100)}%</span></div>
+        <div class="small">${esc(f.description || "")}</div>
+        ${f.evidence ? `<div class="muted small">${esc(f.evidence)}</div>` : ""}
+      </div>`).join("")
+    : `<p class="muted small">${esc(t("noneLow"))}</p>`;
+
+  const counts = new Map();
+  activeFindings().filter((f) => f.type === "OTHER" && f.description).forEach((f) => {
+    counts.set(f.description, (counts.get(f.description) || 0) + 1);
+  });
+  const patterns = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 12);
+  otherBox.innerHTML = patterns.length
+    ? patterns.map(([desc, n]) => `<div class="pattern-item">
+        <div class="row"><span class="small grow">${esc(desc)}</span>${badge(`${n} ${t("occurrences")}`, "st-not")}</div>
+      </div>`).join("")
+    : `<p class="muted small">${esc(t("noneOther"))}</p>`;
 }
 
 function activeFindings() {
