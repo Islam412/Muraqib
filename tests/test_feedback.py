@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.db import get_conn, q1
+from app.db import add_finding, get_conn, q, q1
 
 
 def test_rejected_pattern_lowers_confidence(tmp_db, scabali):
@@ -51,3 +51,20 @@ def test_feedback_summary_reports_patterns(tmp_db, scabali):
     feedback = data["summary"].get("feedback") or {}
     assert feedback.get("patterns", 0) >= 1
     assert feedback.get("accepted_examples", 0) >= 1
+
+
+def test_other_patterns_are_aggregated(tmp_db, scabali):
+    import app.service as service
+
+    xlsx, images = scabali
+    batch_id = service.create_batch(xlsx, images)
+    conn = get_conn()
+    products = q(conn, "SELECT id, sku FROM products WHERE batch_id=? ORDER BY id LIMIT 2", (batch_id,))
+    for p in products:
+        add_finding(conn, batch_id, p["id"], p["sku"], "description", "OTHER", "low",
+                    "Generic template description", evidence="same wording", confidence=0.9)
+    conn.commit()
+    summary = service.get_batch_summary(batch_id)
+    conn.close()
+    patterns = {p["description"]: p["count"] for p in summary["other_patterns"]}
+    assert patterns.get("Generic template description") == 2

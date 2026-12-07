@@ -433,14 +433,10 @@ function renderInsights() {
       </div>`).join("")
     : `<p class="muted small">${esc(t("noneLow"))}</p>`;
 
-  const counts = new Map();
-  activeFindings().filter((f) => f.type === "OTHER" && f.description).forEach((f) => {
-    counts.set(f.description, (counts.get(f.description) || 0) + 1);
-  });
-  const patterns = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 12);
+  const patterns = (d.other_patterns || []).slice(0, 12);
   otherBox.innerHTML = patterns.length
-    ? patterns.map(([desc, n]) => `<div class="pattern-item">
-        <div class="row"><span class="small grow">${esc(desc)}</span>${badge(`${n} ${t("occurrences")}`, "st-not")}</div>
+    ? patterns.map((p) => `<div class="pattern-item">
+        <div class="row"><span class="small grow">${esc(p.description)}</span>${badge(`${p.count} ${t("occurrences")}`, "st-not")}</div>
       </div>`).join("")
     : `<p class="muted small">${esc(t("noneOther"))}</p>`;
 }

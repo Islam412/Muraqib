@@ -4,7 +4,7 @@ Latest run: 2026-12-07 (phases B→H + follow-up).
 
 ## Summary
 All phases A→H implemented and verified locally, plus follow-up polish (progress page,
-review feedback loop, duplicate-image detection, Apple design tokens). `pytest` 21/21,
+review feedback loop, duplicate-image detection, Apple design tokens). `pytest` 22/22,
 `python -m app.selftest` 22/22, live upload (Excel + images ZIP) → mapping → analyze →
 review → evaluate → export smoke-tested over HTTP. No valid provider keys were available, so AI/vision/search
 paths were verified only through the `Not checked` (missing-key) behaviour; live-provider
@@ -118,11 +118,12 @@ calls remain unverified (keys leaked earlier must be rotated).
   responsive breakpoints. `DESIGN.md` documents the reference and tokens.
 - `app/static/index.html` + `app.js` + `i18n.js` — Results **insights** panel showing
   the sub-0.5 low-confidence list (SKU/type/field/confidence/evidence) and repeated
-  `OTHER` descriptions with counts, both localized.
+  `OTHER` descriptions with counts, both localized. `get_batch_summary` now returns
+  aggregated `other_patterns`, covered by `tests/test_feedback.py`.
 - `opencode.json` — remote `getdesign` MCP (`https://getdesign.md/api/mcp`);
   restart opencode for it to load.
 - Tests — `tests/test_feedback.py` (reject lowers confidence, decision preserved,
   feedback summary counts) and duplicate-image cases in `tests/test_images.py`.
-- Verification — `pytest -q` → **21 passed**; `python -m app.selftest` → **22/22 PASS**,
+- Verification — `pytest -q` → **22 passed**; `python -m app.selftest` → **22/22 PASS**,
   `ACCEPTANCE CHECKLIST: PASS`; `node --check app/static/app.js` OK;
   `py_compile app/*.py` OK.

@@ -845,6 +845,16 @@ def get_batch_summary(batch_id: int, include_meta: bool = False) -> dict[str, An
         for f in findings:
             f.pop("meta_json", None)
 
+    other_counts = Counter(
+        str(f.get("description") or "").strip()
+        for f in findings
+        if f.get("status") != "rejected" and f.get("type") == "OTHER" and str(f.get("description") or "").strip()
+    )
+    other_patterns = [
+        {"description": desc, "count": count}
+        for desc, count in other_counts.most_common(20)
+    ]
+
     return {
         "batch": b,
         "summary": summary,
@@ -852,6 +862,7 @@ def get_batch_summary(batch_id: int, include_meta: bool = False) -> dict[str, An
         "findings": findings,
         "not_checked": not_checked,
         "batch_not_checked": summary.get("batch_not_checked") or [],
+        "other_patterns": other_patterns,
         "counts": {
             "findings": len([f for f in findings if f.get("status") != "rejected"]),
             "by_type": Counter(f["type"] for f in findings if f.get("status") != "rejected"),

@@ -16,4 +16,4 @@
 - 2026-12-07: Duplicate images are detected by content hash shared across different SKUs, reported as low-severity `OTHER` findings with the sharing SKUs as evidence (same SKU with `_N` variants is not a duplicate).
 - 2026-12-07: Apple design tokens live in `app/static/styles.css` and are documented in `DESIGN.md`; Amiri remains the only UI font (system fallback), surfaces stay flat with hairline borders and pill actions.
 - 2026-12-07: `opencode.json` registers the remote `getdesign` MCP at `https://getdesign.md/api/mcp` for design reference; config changes require an opencode restart.
-- 2026-12-07: Low-confidence findings stay out of the main findings list but are surfaced in a Results insights panel together with repeated OTHER descriptions; both are read from the batch summary/findings, not duplicated in a new table.
+- 2026-12-07: Low-confidence findings stay out of the main findings list but are surfaced in a Results insights panel; repeated OTHER descriptions are aggregated by `get_batch_summary` into `other_patterns`. Both are read from the batch summary API, not duplicated in a new table.

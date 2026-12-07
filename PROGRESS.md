@@ -38,7 +38,7 @@
   as low-severity `OTHER` findings with shared-SKU evidence.
 - Results insights panel: low-confidence findings and repeated `OTHER` descriptions
   are now surfaced in the UI (English/Arabic), satisfying the review visibility gate.
-- Tests: 21 pytest (mapping/images/statuses/pipeline/golden/feedback/no-golden-in-detectors)
+- Tests: 22 pytest (mapping/images/statuses/pipeline/golden/feedback/no-golden-in-detectors)
   and `app/selftest.py` (22 checks).
 
 ## Verified acceptance
@@ -49,7 +49,7 @@
 - Golden Scabali: recall 1.0, precision 0.3538, tp/fp/fn 23/42/0.
 - Cosmo: header row 500, 655 products, SKUs, full no-key analysis completes.
 - API smoke: upload ZIP → mapping → analyze (SSE) → export → PATCH/manual → evaluate.
-- `pytest` 21/21; `python -m app.selftest` 22/22; `py_compile` OK.
+- `pytest` 22/22; `python -m app.selftest` 22/22; `py_compile` OK.
 
 ## Known limits
 - Previously pasted provider keys are leaked and must be rotated; no live provider test.
