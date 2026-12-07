@@ -14,7 +14,8 @@ const state = {
   jobSource: null,
   job: null,
   linkJobId: null,
-  linkJobPoll: null
+  linkJobPoll: null,
+  linkRunning: false
 };
 
 const $ = (id) => document.getElementById(id);
@@ -867,12 +868,34 @@ function uploadLinkJobFile(file, limit, useAi) {
   });
 }
 
+function setLinkRunning(on) {
+  state.linkRunning = !!on;
+  const start = $("linkStartBtn");
+  const cancel = $("linkCancelBtn");
+  if (start) start.disabled = !!on;
+  if (cancel) {
+    cancel.classList.toggle("hidden", !on);
+    cancel.disabled = false;
+  }
+}
+
+async function aiProviderReady() {
+  try {
+    const res = await fetch("/api/settings");
+    if (!res.ok) return true;
+    const data = await res.json();
+    return !!(data && data.providers && data.providers.text);
+  } catch {
+    return true; // don't block the import if settings can't be read
+  }
+}
+
 async function startLinkJob() {
+  if (state.linkRunning) return;
   const input = $("linkExcelInput");
   const file = input && input.files ? input.files[0] : null;
   if (!file) { toast(t("noExcel"), "error"); return; }
-  const btn = $("linkStartBtn");
-  if (btn) btn.disabled = true;
+  setLinkRunning(true);
   setStatus("Link import: uploading...");
   setLinkUploadProgress(0, 'Upload: 0%');
   setLinkProcessProgress(0, 'Processing: 0%');
@@ -882,20 +905,28 @@ async function startLinkJob() {
   try {
     const limit = Number(($("linkLimit") && $("linkLimit").value) || 0);
     const useAi = $("linkUseAi") && $("linkUseAi").checked;
+    if (useAi && !(await aiProviderReady())) toast(t("aiNotConfigured"), "error");
     const data = await uploadLinkJobFile(file, limit, useAi);
     setLinkUploadProgress(100, 'Upload: 100%');
     state.linkJobId = data.job_id;
     $("linkJobStatus").textContent = `Job #${data.job_id} queued`;
-    $("linkJobMeta").textContent = `Rows: ${data.total_rows || 0} (limit=${data.limit ?? 0}, ai=${data.use_ai ? 'on' : 'off'})`;
+    $("linkJobMeta").textContent = `Rows: ${data.total_rows || 0} (limit=${data.limit ?? 'all'}, ai=${data.use_ai ? 'on' : 'off'})`;
     if (state.linkJobPoll) clearInterval(state.linkJobPoll);
     await pollLinkJob();
     state.linkJobPoll = setInterval(pollLinkJob, 1500);
   } catch (err) {
     toast(err.message || "Link import failed", "error");
     setStatus(t("statusError"));
-  } finally {
-    if (btn) btn.disabled = false;
+    setLinkRunning(false);
   }
+}
+
+function fmtDuration(sec) {
+  if (!isFinite(sec) || sec < 0) return "";
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m ${s}s`;
 }
 
 async function pollLinkJob() {
@@ -910,24 +941,64 @@ async function pollLinkJob() {
     const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (data.status === "done" ? 100 : 0);
     setLinkProcessProgress(pct, `Processing: ${pct}% (${processed}/${total || '?'})`);
     $("linkJobStatus").textContent = `Job #${data.id} - ${data.status} (${processed}/${total})`;
+
     const parts = [`ok: ${summary.ok ?? 0}`, `errors: ${summary.errors ?? 0}`];
+    if (summary.avg_ms) parts.push(`avg ${Math.round(summary.avg_ms)}ms/row`);
+    if (summary.concurrency) parts.push(`${summary.concurrency} workers`);
     if (summary.output_xlsx) parts.push("Excel ready");
-    $("linkJobMeta").textContent = parts.join(" | ");
-    if (data.status === "done") {
+
+    // ETA from the observed throughput of this job.
+    let eta = "";
+    const started = summary.started_at ? Date.parse(summary.started_at) : NaN;
+    if (isFinite(started) && processed > 0 && processed < total) {
+      const elapsed = Math.max(0, (Date.now() - started) / 1000);
+      const perRow = elapsed / processed;
+      eta = ` | ~${fmtDuration(perRow * (total - processed))} left`;
+      parts.push(`${perRow.toFixed(1)}s/row`);
+    }
+    $("linkJobMeta").textContent = parts.join(" | ") + eta;
+
+    if (data.status === "done" || data.status === "cancelled") {
       if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+      setLinkRunning(false);
       setLinkProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
       $("linkExportBtn").classList.remove("hidden");
       $("linkLogBtn").classList.remove("hidden");
       $("linkExportBtn").onclick = () => downloadLinkJobFile('excel');
       $("linkLogBtn").onclick = () => downloadLinkJobFile('log');
-      setStatus("Link import done.");
-      toast("Link import done", "success");
+      if (data.status === "cancelled") {
+        setStatus(t("linkCancelled"));
+        toast(t("linkCancelled"), "info");
+      } else {
+        setStatus("Link import done.");
+        toast("Link import done", "success");
+      }
     } else if (data.status === "error") {
       if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+      setLinkRunning(false);
+      $("linkJobMeta").textContent = `error: ${summary.error || 'unknown'}`;
       setStatus(t("statusError"));
     }
   } catch (err) {
     console.warn(err);
+  }
+}
+
+async function cancelLinkJob() {
+  if (!state.linkJobId) return;
+  const btn = $("linkCancelBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/link-jobs/${state.linkJobId}/cancel`, { method: "POST" });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || "Cancel failed");
+    }
+    $("linkJobStatus").textContent = t("linkCancelling");
+    setStatus(t("linkCancelling"));
+  } catch (err) {
+    toast(err.message || "Cancel failed", "error");
+    if (btn) btn.disabled = false;
   }
 }
 function wire() {
@@ -959,6 +1030,8 @@ function wire() {
   });
   const linkBtn = $("linkStartBtn");
   if (linkBtn) linkBtn.addEventListener("click", startLinkJob);
+  const linkCancelBtn = $("linkCancelBtn");
+  if (linkCancelBtn) linkCancelBtn.addEventListener("click", cancelLinkJob);
   $("confirmMappingBtn").addEventListener("click", confirmMapping);
   $("exportBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/export`));
   $("exportAllProductsBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/products/export`));

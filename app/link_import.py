@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from html import unescape
 from pathlib import Path
 from typing import Any
@@ -12,6 +17,7 @@ import httpx
 from openpyxl import Workbook, load_workbook
 
 from .db import cache_get, cache_set, get_conn, init_db, link_job_create, link_job_update, link_row_upsert, q, q1, utc_now
+from .free_translate import clean_name as _clean_free_name, translate_name as _translate_name
 from .providers import has_llm, has_vision_llm, llm_generate
 from .utils import normalize_sku, parse_price, sha256_bytes
 
@@ -24,6 +30,91 @@ HEADERS = {
     "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
 }
+
+
+# ---------------------------------------------------------------------------
+# Runtime tuning (read lazily so .env loaded by main.py is honoured)
+# ---------------------------------------------------------------------------
+def _cfg_num(name: str, default: float, lo: float) -> float:
+    try:
+        return max(lo, float(os.environ.get(name, default)))
+    except Exception:
+        return default
+
+
+def _http_timeout() -> float:
+    return _cfg_num("LINK_HTTP_TIMEOUT", 10.0, 1.0)
+
+
+def _image_timeout() -> float:
+    return _cfg_num("LINK_IMAGE_TIMEOUT", 10.0, 1.0)
+
+
+def _max_images() -> int:
+    return int(_cfg_num("LINK_MAX_IMAGES", 5, 1))
+
+
+def _row_concurrency() -> int:
+    return int(_cfg_num("LINK_CONCURRENCY", 6, 1))
+
+
+def _host_failure_limit() -> int:
+    return int(_cfg_num("LINK_HOST_FAILURES", 2, 1))
+
+
+# ---------------------------------------------------------------------------
+# Shared pooled HTTP client (one TLS handshake reused, huge speedup)
+# ---------------------------------------------------------------------------
+_client: httpx.Client | None = None
+_client_lock = threading.Lock()
+
+
+def _get_client() -> httpx.Client:
+    global _client
+    with _client_lock:
+        if _client is None or _client.is_closed:
+            _client = httpx.Client(
+                follow_redirects=True,
+                headers=HEADERS,
+                timeout=_http_timeout(),
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=30.0),
+            )
+        return _client
+
+
+# Hosts that keep timing out are skipped for the rest of the process so we do
+# not pay the timeout on every row (e.g. www.noon.com is unreachable from some
+# networks while f.nooncdn.com works fine).
+_host_state: dict[str, dict[str, Any]] = {}
+_host_lock = threading.Lock()
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlparse(url).netloc or "").lower()
+    except Exception:
+        return ""
+
+
+def _host_is_blocked(host: str) -> bool:
+    if not host:
+        return False
+    with _host_lock:
+        st = _host_state.get(host)
+        return bool(st and st.get("blocked"))
+
+
+def _note_host_result(host: str, ok: bool) -> None:
+    if not host:
+        return
+    with _host_lock:
+        st = _host_state.setdefault(host, {"fails": 0, "blocked": False})
+        if ok:
+            st["fails"] = 0
+            return
+        st["fails"] = int(st.get("fails", 0)) + 1
+        if st["fails"] >= _host_failure_limit():
+            st["blocked"] = True
 
 
 def _safe_name(value: str) -> str:
@@ -159,12 +250,11 @@ def read_link_rows(excel_path: Path) -> dict[str, Any]:
     }
 
 
-def _fetch(url: str, timeout: float = 20.0) -> httpx.Response:
-    t = httpx.Timeout(timeout, connect=min(10.0, timeout))
-    with httpx.Client(follow_redirects=True, timeout=t, headers=HEADERS) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        return resp
+def _fetch(url: str, timeout: float | None = None) -> httpx.Response:
+    t = httpx.Timeout(timeout or _http_timeout(), connect=min(10.0, timeout or _http_timeout()))
+    resp = _get_client().get(url, timeout=t)
+    resp.raise_for_status()
+    return resp
 
 
 def _extract_jsonld(html: str) -> list[dict[str, Any]]:
@@ -335,9 +425,15 @@ def scrape_product_page(url: str) -> dict[str, Any]:
     if cached:
         cached["cache"] = "hit"
         return cached
+    host = result.get("domain") or _host_of(url)
+    if _host_is_blocked(host):
+        result["error"] = "host_blocked"
+        return result
     try:
         resp = _fetch(url)
+        _note_host_result(host, True)
     except Exception as e:
+        _note_host_result(host, False)
         result["error"] = f"fetch_failed:{type(e).__name__}"
         return result
     html = resp.text or ""
@@ -398,43 +494,56 @@ def _guess_ext(content_type: str | None, url: str) -> str:
     return ".jpg"
 
 
-def download_images(urls: list[str], dest_dir: Path, sku: str, max_images: int = 5) -> list[dict[str, Any]]:
+def download_images(urls: list[str], dest_dir: Path, sku: str, max_images: int | None = None) -> list[dict[str, Any]]:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    out: list[dict[str, Any]] = []
+    limit = max_images or _max_images()
     seen: set[str] = set()
+    queue: list[str] = []
     for url in urls:
         if not isinstance(url, str) or not url.startswith("http"):
             continue
         if url in seen:
             continue
         seen.add(url)
-        if len(out) >= max_images:
+        queue.append(url)
+        if len(queue) >= limit:
             break
-        ok = False
-        for attempt in range(2):
+    if not queue:
+        return []
+
+    def _one(url: str) -> tuple[str, bytes, str] | None:
+        for _attempt in range(2):
             try:
-                resp = _fetch(url, timeout=12.0)
+                resp = _fetch(url, timeout=_image_timeout())
                 content = resp.content or b""
                 if len(content) < 200:
-                    break
-                ext = _guess_ext(resp.headers.get("content-type"), url)
-                idx = len(out)
-                name = f"{_safe_name(sku)}{'' if idx == 0 else '_' + str(idx)}{ext}"
-                path = dest_dir / name
-                n = 1
-                while path.exists():
-                    path = dest_dir / f"{_safe_name(sku)}{'' if idx == 0 else '_' + str(idx)}_{n}{ext}"
-                    n += 1
-                path.write_bytes(content)
-                out.append({"url": url, "path": str(path), "name": path.name})
-                ok = True
-                break
+                    return None
+                return url, content, _guess_ext(resp.headers.get("content-type"), url)
             except Exception:
-                if attempt == 0:
-                    continue
-                break
-        if not ok:
+                continue
+        return None
+
+    # Images are independent requests -> fetch them in parallel.
+    with ThreadPoolExecutor(max_workers=min(len(queue), 5)) as ex:
+        fetched = list(ex.map(_one, queue))
+
+    out: list[dict[str, Any]] = []
+    for item in fetched:
+        if not item:
             continue
+        url, content, ext = item
+        idx = len(out)
+        base = f"{_safe_name(sku)}{'' if idx == 0 else '_' + str(idx)}"
+        path = dest_dir / f"{base}{ext}"
+        n = 1
+        while path.exists():
+            path = dest_dir / f"{base}_{n}{ext}"
+            n += 1
+        try:
+            path.write_bytes(content)
+        except Exception:
+            continue
+        out.append({"url": url, "path": str(path), "name": path.name})
     return out
 
 
@@ -498,8 +607,33 @@ def _ai_extract_or_translate(row: dict[str, Any], scraped: dict[str, Any], image
     return out
 
 
+def _job_dir_name(job_id: int) -> str:
+    """Each job gets its own folder; the name is stored in the job summary so a
+    fresh database never reuses a folder that still holds a previous run."""
+    conn = get_conn()
+    try:
+        row = q1(conn, "SELECT summary_json FROM link_jobs WHERE id=?", (job_id,))
+    finally:
+        conn.close()
+    name = None
+    if row:
+        try:
+            name = json.loads(row["summary_json"] or "{}").get("dir")
+        except Exception:
+            name = None
+    return _safe_name(str(name or job_id))
+
+
+def _allocate_job_dir(job_id: int) -> str:
+    base = LINK_JOBS_DIR / str(job_id)
+    d = base if not base.exists() else LINK_JOBS_DIR / f"{job_id}-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "images").mkdir(parents=True, exist_ok=True)
+    return d.name
+
+
 def _job_dir(job_id: int) -> Path:
-    d = LINK_JOBS_DIR / str(job_id)
+    d = LINK_JOBS_DIR / _job_dir_name(job_id)
     d.mkdir(parents=True, exist_ok=True)
     (d / "images").mkdir(parents=True, exist_ok=True)
     return d
@@ -522,8 +656,11 @@ def create_link_job(excel_path: Path) -> dict[str, Any]:
         },
     )
     conn.commit()
+    dir_name = _allocate_job_dir(int(job_id))
+    link_job_update(conn, int(job_id), summary={"dir": dir_name})
+    conn.commit()
     conn.close()
-    return {"job_id": job_id, "total_rows": len(items), "columns": parsed.get("columns"), "headers": parsed.get("headers"), "sheet_name": parsed.get("sheet_name")}
+    return {"job_id": job_id, "total_rows": len(items), "columns": parsed.get("columns"), "headers": parsed.get("headers"), "sheet_name": parsed.get("sheet_name"), "dir": dir_name}
 
 
 def get_link_job(job_id: int) -> dict[str, Any] | None:
@@ -566,7 +703,7 @@ def _write_outputs(job_id: int) -> dict[str, str]:
     headers = [
         "row_index", "sku", "source_url", "url_type", "domain", "product_id", "source_name", "source_price",
         "scraped_name", "scraped_description", "name_ar", "name_en", "desc_ar", "desc_en", "price", "currency", "brand",
-        "image_urls", "downloaded_images", "extraction_source", "ai_provider", "confidence", "status", "error_reason",
+        "image_urls", "downloaded_images", "extraction_source", "ai_provider", "confidence", "status", "error_reason", "duration_ms", "notes",
     ]
     ws.append(headers)
     for r in job.get("rows", []):
@@ -581,7 +718,7 @@ def _write_outputs(job_id: int) -> dict[str, str]:
             res.get("name_ar"), res.get("name_en"), res.get("desc_ar"), res.get("desc_en"),
             res.get("price"), res.get("currency"), res.get("brand"),
             img_urls, img_paths, res.get("extraction_source"), res.get("ai_provider"), res.get("confidence"),
-            r.get("status"), r.get("error"),
+            r.get("status"), r.get("error"), res.get("duration_ms"), res.get("notes"),
         ])
     for col in ws.columns:
         letter = col[0].column_letter
@@ -593,175 +730,313 @@ def _write_outputs(job_id: int) -> dict[str, str]:
     wb.save(xlsx_path)
 
     with log_path.open("w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=["row_index", "sku", "source_url", "status", "error", "extraction_source", "confidence"])
+        w = csv.DictWriter(f, fieldnames=["row_index", "sku", "source_url", "status", "error", "extraction_source", "confidence", "notes"])
         w.writeheader()
         for r in job.get("rows", []):
             res = r.get("result") or {}
             w.writerow({
                 "row_index": r.get("row_index"), "sku": r.get("sku"), "source_url": r.get("source_url"),
                 "status": r.get("status"), "error": r.get("error"), "extraction_source": res.get("extraction_source"),
-                "confidence": res.get("confidence"),
+                "confidence": res.get("confidence"), "notes": res.get("notes"),
             })
     return {"xlsx": str(xlsx_path), "log": str(log_path)}
 
 
 
-def run_link_job(job_id: int, limit: int | None = None, use_ai: bool = True, progress_cb=None) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Cancellation
+# ---------------------------------------------------------------------------
+_CANCELS: set[int] = set()
+_cancel_lock = threading.Lock()
+
+
+def cancel_link_job(job_id: int) -> bool:
+    with _cancel_lock:
+        _CANCELS.add(int(job_id))
+    return True
+
+
+def _is_cancelled(job_id: int) -> bool:
+    with _cancel_lock:
+        return int(job_id) in _CANCELS
+
+
+def _needs_ai(source_name: str | None, source_desc: str | None, is_image_case: bool) -> bool:
+    """Only call the LLM when it can actually add something."""
+    if not source_name or not source_desc or is_image_case:
+        return True
+    has_ar = _looks_arabic(source_desc)
+    has_en = bool(re.search(r"[A-Za-z]{3,}", source_desc or ""))
+    return not (has_ar and has_en)
+
+
+def _process_link_row(
+    job_id: int,
+    job_dir: Path,
+    row: dict[str, Any],
+    use_ai: bool,
+    total: int,
+    state: dict[str, Any],
+    state_lock: threading.Lock,
+    progress_cb=None,
+) -> None:
+    if _is_cancelled(job_id):
+        return
+    started = time.perf_counter()
+    row_index = int(row.get("row_index") or 0)
+    sku = str(row.get("sku") or f"ROW_{row_index}")
+    source_url = row.get("source_url")
+    image_url = row.get("image_url")
+    status = "error"
+    error: str | None = None
+    result: dict[str, Any] = {}
+    try:
+        # Fast path: source row already carries name/price/image -> no page fetch.
+        if (not use_ai) and image_url and (row.get("source_name") or row.get("source_price") is not None):
+            scraped = {
+                "url_type": _url_kind(source_url or image_url or ""),
+                "domain": _domain(source_url or image_url or ""),
+                "product_id": _product_id_from_url(source_url or ""),
+                "scraped_images": [image_url],
+                "extraction_source": "source_row",
+            }
+        else:
+            scrape_target = source_url or image_url
+            scraped = scrape_product_page(scrape_target) if scrape_target else {"url_type": "empty", "error": "missing_url"}
+
+        scraped_images = list(scraped.get("scraped_images") or [])
+        if image_url and image_url.startswith("http") and image_url not in scraped_images:
+            scraped_images.insert(0, image_url)
+        scraped_images = scraped_images[: _max_images()]
+
+        img_dir = job_dir / "images" / _safe_name(sku)
+        downloaded = download_images(scraped_images, img_dir, sku)
+        local_image = downloaded[0]["path"] if downloaded else None
+
+        ai_out: dict[str, Any] = {}
+        source_name = row.get("source_name") or scraped.get("scraped_name")
+        source_desc = scraped.get("scraped_description")
+        is_image_case = _url_kind(source_url or "") == "image_url" or _url_kind(image_url or "") == "image_url"
+        ai_needed = bool(use_ai and _needs_ai(source_name, source_desc, is_image_case))
+        if ai_needed:
+            if has_llm() or (local_image and has_vision_llm()):
+                ai_out = _ai_extract_or_translate(row, scraped, local_image)
+            else:
+                ai_out = {"ai": "skipped"}
+
+        name_ar = ai_out.get("name_ar") or _clean_text(source_name)
+        name_en = ai_out.get("name_en")
+        desc_ar = ai_out.get("desc_ar") or (_clean_text(source_desc) if _looks_arabic(source_desc) else None)
+        desc_en = ai_out.get("desc_en") or (_clean_text(source_desc) if source_desc and not _looks_arabic(source_desc) else None)
+        if not desc_ar and not desc_en:
+            desc_ar = _clean_text(source_desc) if _looks_arabic(source_desc) else None
+            desc_en = _clean_text(source_desc) if (source_desc and not _looks_arabic(source_desc)) else None
+
+        notes = ai_out.get("notes")
+        warnings: list[str] = []
+        if ai_needed and ai_out.get("ai") == "skipped":
+            warnings.append("ai_skipped:no_provider_key")
+        elif ai_needed and ai_out.get("ai") == "error":
+            codes = sorted(
+                {f"{e.get('provider')}:{e.get('kind')}" for e in (ai_out.get("errors") or []) if isinstance(e, dict)}
+            )
+            warnings.append("ai_error" + (":" + ",".join(codes) if codes else ""))
+        if scraped.get("error") and (downloaded or name_ar or name_en):
+            warnings.append(f"scrape_warning:{scraped.get('error')}")
+        if scraped_images and not downloaded:
+            warnings.append("image_download_failed")
+        if warnings:
+            notes = (str(notes) + " | " if notes else "") + " | ".join(warnings)
+
+        price = row.get("source_price") if row.get("source_price") is not None else scraped.get("scraped_price")
+        currency = scraped.get("currency") or ("EGP" if price is not None else None)
+        brand = scraped.get("brand") or ai_out.get("brand_guess")
+
+        status = "ok"
+        error = None
+        if scraped.get("error") and not downloaded and not name_ar and not name_en:
+            status = "error"
+            error = scraped.get("error")
+        elif scraped.get("error") and not (name_ar or name_en):
+            status = "partial_error"
+            error = scraped.get("error")
+
+        result = {
+            "row_index": row.get("row_index"),
+            "sku": sku,
+            "source_url": source_url,
+            "image_url": image_url,
+            "url_type": scraped.get("url_type") or _url_kind(source_url or image_url or ""),
+            "domain": scraped.get("domain") or _domain(source_url or image_url or ""),
+            "product_id": scraped.get("product_id") or _product_id_from_url(source_url or ""),
+            "source_name": row.get("source_name"),
+            "source_price": row.get("source_price"),
+            "scraped_name": scraped.get("scraped_name"),
+            "scraped_description": scraped.get("scraped_description"),
+            "scraped_images": scraped_images,
+            "name_ar": name_ar,
+            "name_en": name_en,
+            "desc_ar": desc_ar,
+            "desc_en": desc_en,
+            "price": price,
+            "currency": currency,
+            "brand": brand,
+            "downloaded_images": downloaded,
+            "images_failed": max(0, len(scraped_images) - len(downloaded)),
+            "extraction_source": ("ai+" if ai_out.get("ai") == "ok" else "") + (scraped.get("extraction_source") or ("image" if image_url else "source")),
+            "ai_provider": ai_out.get("provider"),
+            "ai": ai_out.get("ai"),
+            "confidence": ai_out.get("confidence"),
+            "notes": notes,
+        }
+    except Exception as e:  # never let one row kill the job
+        status = "error"
+        error = str(e)
+        result = {"error": str(e)}
+
+    result["duration_ms"] = int((time.perf_counter() - started) * 1000)
+
+    with state_lock:
+        conn = get_conn()
+        try:
+            link_row_upsert(conn, job_id, row_index, sku or None, source_url, image_url, result, status, error)
+            state["processed"] += 1
+            if status == "ok":
+                state["ok"] += 1
+            else:
+                state["errors"] += 1
+            state["durations"].append(result["duration_ms"])
+            link_job_update(
+                conn,
+                job_id,
+                status="running",
+                summary={
+                    "total_rows": total,
+                    "processed": state["processed"],
+                    "ok": state["ok"],
+                    "errors": state["errors"],
+                    "last_ms": result["duration_ms"],
+                },
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        if progress_cb:
+            try:
+                progress_cb(int(state["processed"] * 100 / max(1, total)), f"Processing {state['processed']}/{total}")
+            except Exception:
+                pass
+
+
+def run_link_job(
+    job_id: int,
+    limit: int | None = None,
+    use_ai: bool = True,
+    progress_cb=None,
+    concurrency: int | None = None,
+) -> dict[str, Any]:
     init_db()
     job = get_link_job(job_id)
     if not job:
         raise ValueError("job not found")
-    source_path = Path(job.get("input_path") or "")
-    if not source_path.exists():
-        raise ValueError("source excel not found")
-    parsed = read_link_rows(source_path)
-    items = parsed.get("items", [])
-    if limit is not None:
-        items = items[: max(0, int(limit))]
-    total = len(items)
-    conn = get_conn()
-    link_job_update(conn, job_id, status="running", summary={"total_rows": total, "started_at": utc_now(), "processed": 0})
-    conn.commit()
-    conn.close()
 
-    processed = ok_count = err_count = 0
-    for idx, row in enumerate(items, start=1):
+    state: dict[str, Any] = {"processed": 0, "ok": 0, "errors": 0, "durations": []}
+    try:
+        source_path = Path(job.get("input_path") or "")
+        if not source_path.exists():
+            raise ValueError("source excel not found")
+        parsed = read_link_rows(source_path)
+        items = parsed.get("items", [])
+        if limit is not None:
+            items = items[: max(0, int(limit))]
+        total = len(items)
+        workers = max(1, min(int(concurrency or _row_concurrency()), max(1, total)))
+        job_dir = _job_dir(job_id)
+
+        conn = get_conn()
+        link_job_update(
+            conn,
+            job_id,
+            status="running",
+            summary={
+                "total_rows": total,
+                "started_at": utc_now(),
+                "processed": 0,
+                "ok": 0,
+                "errors": 0,
+                "use_ai": use_ai,
+                "limit": limit,
+                "concurrency": workers,
+            },
+        )
+        conn.commit()
+        conn.close()
+
+        state_lock = threading.Lock()
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = [
+                ex.submit(_process_link_row, job_id, job_dir, row, use_ai, total, state, state_lock, progress_cb)
+                for row in items
+            ]
+            for f in futures:
+                f.result()
+
+        cancelled = _is_cancelled(job_id)
+        outputs = _write_outputs(job_id)
+        durations = state["durations"]
+        status = "cancelled" if cancelled else "done"
+        conn = get_conn()
+        link_job_update(
+            conn,
+            job_id,
+            status=status,
+            summary={
+                "total_rows": total,
+                "processed": state["processed"],
+                "ok": state["ok"],
+                "errors": state["errors"],
+                "finished_at": utc_now(),
+                "output_xlsx": outputs["xlsx"],
+                "output_log": outputs["log"],
+                "use_ai": use_ai,
+                "limit": limit,
+                "concurrency": workers,
+                "avg_ms": int(sum(durations) / len(durations)) if durations else None,
+                "total_ms": int(sum(durations)),
+            },
+        )
+        conn.commit()
+        conn.close()
         if progress_cb:
             try:
-                progress_cb(int((idx - 1) * 100 / max(1, total)), f"Processing {idx}/{total}")
+                progress_cb(100, "Done")
             except Exception:
                 pass
+        return {
+            "job_id": job_id,
+            "status": status,
+            "processed": state["processed"],
+            "ok": state["ok"],
+            "errors": state["errors"],
+            **outputs,
+        }
+    except Exception as e:
+        # Never leave a job stuck in "running" forever.
+        conn = get_conn()
         try:
-            sku = str(row.get("sku") or f"ROW_{row.get('row_index')}")
-            source_url = row.get("source_url")
-            image_url = row.get("image_url")
-
-            # Fast path: when AI is off and we already have source row data + image URL, skip product-page scraping.
-            if (not use_ai) and image_url and (row.get("source_name") or row.get("source_price") is not None):
-                scraped = {
-                    "url_type": _url_kind(source_url or image_url or ""),
-                    "domain": _domain(source_url or image_url or ""),
-                    "product_id": _product_id_from_url(source_url or ""),
-                    "scraped_images": [image_url],
-                    "extraction_source": "source_row",
-                }
-            else:
-                scrape_target = source_url or image_url
-                scraped = scrape_product_page(scrape_target) if scrape_target else {"url_type": "empty", "error": "missing_url"}
-
-            scraped_images = list(scraped.get("scraped_images") or [])
-            if image_url and image_url.startswith("http") and image_url not in scraped_images:
-                scraped_images.insert(0, image_url)
-            scraped_images = scraped_images[:5]
-
-            img_dir = _job_dir(job_id) / "images" / _safe_name(sku)
-            downloaded = download_images(scraped_images, img_dir, sku, max_images=5)
-            local_image = downloaded[0]["path"] if downloaded else None
-
-            ai_out: dict[str, Any] = {}
-            source_name = row.get("source_name") or scraped.get("scraped_name")
-            source_desc = scraped.get("scraped_description")
-            needs_ai = (not source_name) or (not source_desc) or bool(use_ai)
-            is_image_case = _url_kind(source_url or "") == "image_url" or _url_kind(image_url or "") == "image_url"
-            if use_ai and (needs_ai or is_image_case):
-                if has_llm() or (local_image and has_vision_llm()):
-                    ai_out = _ai_extract_or_translate(row, scraped, local_image)
-                else:
-                    ai_out = {"ai": "skipped"}
-
-            name_ar = ai_out.get("name_ar") or _clean_text(source_name)
-            name_en = ai_out.get("name_en")
-            desc_ar = ai_out.get("desc_ar") or (_clean_text(source_desc) if _looks_arabic(source_desc) else None)
-            desc_en = ai_out.get("desc_en") or (_clean_text(source_desc) if source_desc and not _looks_arabic(source_desc) else None)
-            if not desc_ar and not desc_en:
-                desc_ar = _clean_text(source_desc) if _looks_arabic(source_desc) else None
-                desc_en = _clean_text(source_desc) if (source_desc and not _looks_arabic(source_desc)) else None
-
-            notes = ai_out.get("notes")
-            scrape_warning = None
-            if scraped.get("error") and (downloaded or name_ar or name_en):
-                scrape_warning = f"scrape_warning:{scraped.get('error')}"
-                notes = (str(notes) + " | " if notes else "") + scrape_warning
-
-            price = row.get("source_price") if row.get("source_price") is not None else scraped.get("scraped_price")
-            currency = scraped.get("currency") or ("EGP" if price is not None else None)
-            brand = scraped.get("brand") or ai_out.get("brand_guess")
-
-            status = "ok"
-            error = None
-            if scraped.get("error") and not downloaded and not name_ar and not name_en:
-                status = "error"
-                error = scraped.get("error")
-                err_count += 1
-            else:
-                if scraped.get("error") and not (name_ar or name_en):
-                    status = "partial_error"
-                    error = scraped.get("error")
-                    err_count += 1
-                else:
-                    ok_count += 1
-                    # keep scrape warning in notes only when row has usable data
-
-            result = {
-                "row_index": row.get("row_index"),
-                "sku": sku,
-                "source_url": source_url,
-                "image_url": image_url,
-                "url_type": scraped.get("url_type") or _url_kind(source_url or image_url or ""),
-                "domain": scraped.get("domain") or _domain(source_url or image_url or ""),
-                "product_id": scraped.get("product_id") or _product_id_from_url(source_url or ""),
-                "source_name": row.get("source_name"),
-                "source_price": row.get("source_price"),
-                "scraped_name": scraped.get("scraped_name"),
-                "scraped_description": scraped.get("scraped_description"),
-                "scraped_images": scraped_images,
-                "name_ar": name_ar,
-                "name_en": name_en,
-                "desc_ar": desc_ar,
-                "desc_en": desc_en,
-                "price": price,
-                "currency": currency,
-                "brand": brand,
-                "downloaded_images": downloaded,
-                "extraction_source": ("ai+" if ai_out.get("ai") == "ok" else "") + (scraped.get("extraction_source") or ("image" if image_url else "source")),
-                "ai_provider": ai_out.get("provider"),
-                "ai": ai_out.get("ai"),
-                "confidence": ai_out.get("confidence"),
-                "notes": notes,
-            }
-            conn = get_conn()
-            link_row_upsert(conn, job_id, int(row.get("row_index")), sku, source_url, image_url, result, status, error)
-            link_job_update(conn, job_id, status="running", summary={"total_rows": total, "processed": idx, "ok": ok_count, "errors": err_count})
+            link_job_update(
+                conn,
+                job_id,
+                status="error",
+                summary={
+                    "processed": state.get("processed", 0),
+                    "ok": state.get("ok", 0),
+                    "errors": state.get("errors", 0),
+                    "error": str(e),
+                    "finished_at": utc_now(),
+                },
+            )
             conn.commit()
+        finally:
             conn.close()
-            processed += 1
-        except Exception as e:
-            processed += 1
-            err_count += 1
-            conn = get_conn()
-            link_row_upsert(conn, job_id, int(row.get("row_index") or idx), str(row.get("sku") or ""), row.get("source_url"), row.get("image_url"), {"error": str(e)}, "error", str(e))
-            link_job_update(conn, job_id, status="running", summary={"total_rows": total, "processed": idx, "ok": ok_count, "errors": err_count})
-            conn.commit()
-            conn.close()
-
-    outputs = _write_outputs(job_id)
-    conn = get_conn()
-    link_job_update(conn, job_id, status="done", summary={
-        "total_rows": total,
-        "processed": processed,
-        "ok": ok_count,
-        "errors": err_count,
-        "finished_at": utc_now(),
-        "output_xlsx": outputs["xlsx"],
-        "output_log": outputs["log"],
-        "use_ai": use_ai,
-        "limit": limit,
-    })
-    conn.commit()
-    conn.close()
-    if progress_cb:
-        try:
-            progress_cb(100, "Done")
-        except Exception:
-            pass
-    return {"job_id": job_id, "status": "done", "processed": processed, "ok": ok_count, "errors": err_count, **outputs}
+        raise

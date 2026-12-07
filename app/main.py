@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.formparsers import MultiPartParser
@@ -43,7 +43,7 @@ from .findings import TAXONOMY
 from .db import get_conn, init_db, q, q1
 from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
-from .link_import import create_link_job, get_link_job, run_link_job
+from .link_import import cancel_link_job, create_link_job, get_link_job, run_link_job
 from .service import (
     UPLOADS,
     add_manual_finding,
@@ -433,7 +433,12 @@ def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 @app.post("/api/link-jobs")
-async def create_link_job_api(background_tasks: BackgroundTasks, excel: UploadFile = File(...), limit: int = 0, use_ai: bool = True) -> dict[str, Any]:
+async def create_link_job_api(
+    background_tasks: BackgroundTasks,
+    excel: UploadFile = File(...),
+    limit: int = Form(0),
+    use_ai: bool = Form(True),
+) -> dict[str, Any]:
     if not excel.filename:
         raise HTTPException(400, "Excel file is required")
     job_dir = UPLOADS / "link_jobs" / uuid.uuid4().hex
@@ -445,6 +450,15 @@ async def create_link_job_api(background_tasks: BackgroundTasks, excel: UploadFi
     lim = int(limit) if int(limit) > 0 else None
     background_tasks.add_task(run_link_job, int(job["job_id"]), lim, bool(use_ai), None)
     return {"job_id": job["job_id"], "status": "queued", "total_rows": job.get("total_rows", 0), "limit": lim, "use_ai": bool(use_ai)}
+
+
+@app.post("/api/link-jobs/{job_id}/cancel")
+def cancel_link_job_api(job_id: int) -> dict[str, Any]:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    cancel_link_job(job_id)
+    return {"id": job_id, "status": "cancelling"}
 
 
 @app.get("/api/link-jobs/{job_id}")
@@ -476,6 +490,8 @@ def get_link_job_rows(job_id: int) -> dict[str, Any]:
             "downloaded_images": res.get("downloaded_images") or [],
             "extraction_source": res.get("extraction_source"),
             "confidence": res.get("confidence"),
+            "notes": res.get("notes"),
+            "duration_ms": res.get("duration_ms"),
         })
     return {"rows": rows}
 

@@ -13,6 +13,8 @@ def _no_live_keys(monkeypatch):
     for key in (
         "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY", "SERPER_API_KEY", "TAVILY_API_KEY", "SERPAPI_API_KEY",
+        "CUSTOM_LLM_BASE_URL", "CUSTOM_LLM_API_KEY", "CUSTOM_LLM_MODEL",
+        "CUSTOM_LLM_JSON_MODE", "CUSTOM_LLM_VISION",
     ):
         monkeypatch.delenv(key, raising=False)
     yield

@@ -140,3 +140,40 @@ calls remain unverified (keys leaked earlier must be rotated).
   batch shows Results with the insights panel populated; every result row exposes
   an Excel link (65/65 in the smoke batch), and the endpoint returns a valid 2-sheet
   workbook for products with and without findings.
+
+## Link Import speed/reliability + custom OpenAI-compatible provider (2026-12-07)
+
+### Link Import
+- `app/link_import.py` - rows processed in parallel (`ThreadPoolExecutor`,
+  `LINK_CONCURRENCY`, default 6); one shared pooled `httpx.Client`; per-product
+  images downloaded in parallel; host breaker (`LINK_HOST_FAILURES`) so an
+  unreachable domain is not retried on every row; cooperative cancel
+  (`cancel_link_job`, checked per row); unique job folder `<job_id>-<uuid8>`;
+  `duration_ms`/`notes` stored per row and written to the result Excel/CSV.
+- `app/main.py` - `limit`/`use_ai` bound with `Form(...)` (previously ignored),
+  `POST /api/link-jobs/{id}/cancel`, `notes`/`duration_ms` exposed by `/rows`.
+- `app/db.py` - `PRAGMA busy_timeout=5000` for parallel writers.
+- `app/static/*` - Cancel button, ETA / `s-row` / `avg ms` status line, i18n keys.
+- `requirements.txt` - `uvloop` marked non-Windows.
+- Measured on `alaa_sample_20.xlsx` (20 rows): 425s -> 3.5s with `use_ai=false`
+  (0.18s/row) and 12.3s with `use_ai=true` (0.62s/row). Cancel verified
+  (processed 6/20, status `cancelled`). Root cause of the old slowness:
+  `www.noon.com` product pages time out from this network (curl also returns 000
+  after 45s) while `f.nooncdn.com` images work, and the old loop paid that timeout
+  serially on every row with a new HTTP client per request.
+
+### Custom OpenAI-compatible provider
+- `app/providers.py` - new `custom` provider in `TEXT_CHAIN`/`VISION_CHAIN`
+  (`CUSTOM_LLM_BASE_URL/API_KEY/MODEL`); optional `CUSTOM_LLM_JSON_MODE=0` for
+  servers that reject `response_format`, optional `CUSTOM_LLM_VISION=1` for
+  vision models; `_configured`/`_vision_configured` so local endpoints need no key
+  and text-only models never receive images; models API + circuit breaker reuse.
+- `tests/test_provider_custom.py` - 6 tests against an in-process fake
+  OpenAI-compatible server (model list, chat completion, JSON parsing, optional
+  bearer header, JSON-mode toggle, vision opt-in, unconfigured skip).
+- `tests/conftest.py` - clears `CUSTOM_LLM_*` between tests.
+- `.env.example` - documented Ollama / LM Studio / Mistral / Cerebras examples.
+- Verified end-to-end with the fake endpoint: a 3-row Link Import job ran with
+  `provider=custom` and wrote `name_en`/`desc_ar`/`desc_en` for 3/3 rows, i.e. the
+  empty-description symptom is fixed once any AI key or local endpoint is set.
+- Tests: `pytest` 27 passed, 1 skipped; `py_compile app/providers.py` OK.

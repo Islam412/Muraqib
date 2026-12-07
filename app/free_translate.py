@@ -1,0 +1,223 @@
+"""Keyless machine translation over HTTP (no model download, no API key).
+
+Two public endpoints are used, in order:
+
+1. ``clients5.google.com/translate_a/t?client=dict-chrome-ex`` -- the endpoint
+   the Chrome translation extension uses. Fast and unauthenticated.
+2. ``api.mymemory.translated.net`` -- a fallback with a small anonymous quota.
+
+Both are best-effort: a failure returns ``None`` and the caller decides what to
+do (fall back to the LLM chain, or leave the field empty). Results are cached in
+memory so repeated product names across rows cost a single request.
+
+Disable everything with ``FREE_TRANSLATE=0``.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+from typing import Any
+
+import httpx
+
+DEFAULT_TIMEOUT = 20.0
+CACHE_LIMIT = 50_000
+
+_GOOGLE_URL = "https://clients5.google.com/translate_a/t"
+_MYMEMORY_URL = "https://api.mymemory.translated.net/get"
+
+_cache: dict[tuple[str, str, str], str] = {}
+_cache_lock = threading.Lock()
+
+# Consecutive failures trip a short cooldown so a dead endpoint does not slow
+# down every row of a large job.
+_failures = 0
+_cooldown_until = 0.0
+_state_lock = threading.Lock()
+_FAILURE_THRESHOLD = 3
+_COOLDOWN_S = 120.0
+
+_LANG_CODE = {
+    "ar": "ar",
+    "en": "en",
+    "arabic": "ar",
+    "english": "en",
+    "ar-en": "en",
+}
+
+
+def _enabled() -> bool:
+    raw = (os.environ.get("FREE_TRANSLATE") or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _cooldown() -> float:
+    raw = (os.environ.get("FREE_TRANSLATE_COOLDOWN_S") or "").strip()
+    try:
+        return max(10.0, float(raw)) if raw else _COOLDOWN_S
+    except ValueError:
+        return _COOLDOWN_S
+
+
+def _norm_lang(code: str) -> str:
+    code = (code or "").strip().lower()
+    return _LANG_CODE.get(code, code.split("-")[0] if code else "")
+
+
+def _configured_http() -> Any:
+    proxy = (os.environ.get("FREE_TRANSLATE_PROXY") or "").strip()
+    if proxy:
+        return httpx.Client(proxy=proxy, follow_redirects=True)
+    return httpx.Client(follow_redirects=True)
+
+
+def _cache_get(key: tuple[str, str, str]) -> str | None:
+    with _cache_lock:
+        return _cache.get(key)
+
+
+def _cache_put(key: tuple[str, str, str], value: str) -> None:
+    with _cache_lock:
+        if len(_cache) >= CACHE_LIMIT:
+            # Cheap eviction: drop the oldest quarter.
+            for k in list(_cache.keys())[: CACHE_LIMIT // 4]:
+                _cache.pop(k, None)
+        _cache[key] = value
+
+
+def _allowed() -> bool:
+    global _cooldown_until
+    with _state_lock:
+        if _cooldown_until and time.time() < _cooldown_until:
+            return False
+        if _cooldown_until and time.time() >= _cooldown_until:
+            _cooldown_until = 0.0
+            _failures_reset()
+        return True
+
+
+def _failures_reset() -> None:
+    global _failures
+    _failures = 0
+
+
+def _record(ok: bool) -> None:
+    global _failures, _cooldown_until
+    with _state_lock:
+        if ok:
+            _failures = 0
+            return
+        _failures += 1
+        if _failures >= _FAILURE_THRESHOLD:
+            _cooldown_until = time.time() + _cooldown()
+
+
+def _google(text: str, source: str, target: str, timeout: float) -> str | None:
+    params = {"client": "dict-chrome-ex", "sl": source, "tl": target, "q": text}
+    with _configured_http() as client:
+        resp = client.get(_GOOGLE_URL, params=params, timeout=timeout)
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    if isinstance(data, str):
+        return data.strip() or None
+    if isinstance(data, list):
+        first = data[0] if data else None
+        if isinstance(first, str):
+            return first.strip() or None
+        if isinstance(first, list):
+            joined = "".join(str(p) for p in first if p)
+            return joined.strip() or None
+    return None
+
+
+def _mymemory(text: str, source: str, target: str, timeout: float) -> str | None:
+    params = {"q": text, "langpair": f"{source}|{target}"}
+    with _configured_http() as client:
+        resp = client.get(_MYMEMORY_URL, params=params, timeout=timeout)
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    translated = ((data or {}).get("responseData") or {}).get("translatedText")
+    if not isinstance(translated, str):
+        return None
+    translated = translated.strip()
+    if not translated or translated.upper().startswith(("QUERY LENGTH LIMIT", "MYMEMORY WARNING")):
+        return None
+    return translated
+
+
+def translate_text(text: str, source: str, target: str, timeout: float | None = None) -> str | None:
+    """Translate ``text`` from ``source`` to ``target``; ``None`` on failure."""
+    if not _enabled():
+        return None
+    text = (text or "").strip()
+    source, target = _norm_lang(source), _norm_lang(target)
+    if not text or not source or not target or source == target:
+        return None
+    if not _allowed():
+        return None
+
+    key = (source, target, text)
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    timeout = timeout or float((os.environ.get("FREE_TRANSLATE_TIMEOUT") or "").strip() or DEFAULT_TIMEOUT)
+    for fn in (_google, _mymemory):
+        try:
+            out = fn(text, source, target, timeout)
+        except Exception:
+            out = None
+        if out:
+            _record(True)
+            _cache_put(key, out)
+            return out
+    _record(False)
+    return None
+
+
+_CLEAN = re.compile(r"\s*-\s*Image\s*\d+\s*$", re.I)
+
+
+def clean_name(text: str | None) -> str:
+    """Strip marketplace suffixes such as ``- Image 1`` before translating."""
+    value = re.sub(r"\s+", " ", (text or "").strip())
+    return _CLEAN.sub("", value).strip()
+
+
+def translate_name(name: str | None) -> dict[str, str]:
+    """Return the missing side of a bilingual product name.
+
+    Arabic input -> ``{"name_en": ...}``; anything else -> ``{"name_ar": ...}``.
+    ``source`` is guessed from the characters in the name.
+    """
+    value = clean_name(name)
+    if not value:
+        return {}
+    arabic = bool(re.search(r"[\u0600-\u06FF]", value))
+    if arabic:
+        out = translate_text(value, "ar", "en")
+        return {"name_en": out} if out else {}
+    out = translate_text(value, "en", "ar")
+    return {"name_ar": out} if out else {}
+
+
+def health() -> dict[str, Any]:
+    with _state_lock:
+        cooling = max(0.0, _cooldown_until - time.time())
+    return {
+        "configured": _enabled(),
+        "ok": _enabled() and cooling <= 0,
+        "cooldown_s": int(cooling),
+        "cache_entries": len(_cache),
+    }

@@ -62,7 +62,9 @@
 - Previously pasted provider keys are leaked and must be rotated; no live provider test.
 - Cosmo live AI run with 1,153 images not timed/costed.
 - `data/` holds local smoke artifacts (ignored).
+- The new `custom` provider is verified against an in-process fake endpoint only; no live call to Mistral/Cerebras/Ollama yet.
 
 ## Next
 - Rotate keys, set `.env`, run a small live AI/vision/market pass and re-run evaluate.
+- Set `GROQ_API_KEY`/`OPENROUTER_API_KEY` (free tiers) or `CUSTOM_LLM_BASE_URL` (Ollama/LM Studio/Mistral/Cerebras) in `.env` to fill `name_en`/`desc_ar`/`desc_en` in Link Import without Gemini.
 - Optionally tune precision (current extra findings come from broad spelling/price rules).

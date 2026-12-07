@@ -16,8 +16,8 @@ import httpx
 # Provider registry / resilience
 # ---------------------------------------------------------------------------
 
-TEXT_CHAIN = ("gemini", "groq", "openrouter")
-VISION_CHAIN = ("gemini", "anthropic", "openai")
+TEXT_CHAIN = ("gemini", "groq", "openrouter", "custom")
+VISION_CHAIN = ("gemini", "anthropic", "openai", "custom")
 SEARCH_CHAIN = ("serper", "tavily", "serpapi")
 
 CIRCUIT_THRESHOLD = 3
@@ -44,6 +44,14 @@ def _env(name: str) -> str:
     return (os.environ.get(name) or "").strip()
 
 
+def _http_timeout() -> float:
+    """Read lazily so .env (loaded after this module) is honoured."""
+    try:
+        return max(5.0, float(_env("AI_HTTP_TIMEOUT") or HTTP_TIMEOUT))
+    except Exception:
+        return HTTP_TIMEOUT
+
+
 def _mask(key: str) -> str:
     if not key:
         return "(unset)"
@@ -53,11 +61,11 @@ def _mask(key: str) -> str:
 
 
 def has_llm() -> bool:
-    return bool(_env("GEMINI_API_KEY") or _env("GROQ_API_KEY") or _env("OPENROUTER_API_KEY"))
+    return any(_configured(p) for p in TEXT_CHAIN)
 
 
 def has_vision_llm() -> bool:
-    return bool(_env("GEMINI_API_KEY") or _env("ANTHROPIC_API_KEY") or _env("OPENAI_API_KEY"))
+    return any(_vision_configured(p) for p in VISION_CHAIN)
 
 
 def has_search() -> bool:
@@ -71,10 +79,40 @@ def _key_for(provider: str) -> str:
         "openrouter": _env("OPENROUTER_API_KEY"),
         "anthropic": _env("ANTHROPIC_API_KEY"),
         "openai": _env("OPENAI_API_KEY"),
+        "custom": _env("CUSTOM_LLM_API_KEY"),
         "serper": _env("SERPER_API_KEY"),
         "tavily": _env("TAVILY_API_KEY"),
         "serpapi": _env("SERPAPI_API_KEY"),
     }.get(provider, "")
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env(name).lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+def _custom_base_url() -> str:
+    """OpenAI-compatible endpoint, e.g. http://localhost:11434/v1 (Ollama),
+    https://api.mistral.ai/v1, https://api.cerebras.ai/v1, or LM Studio."""
+    return _env("CUSTOM_LLM_BASE_URL").rstrip("/")
+
+
+def _configured(provider: str) -> bool:
+    """A provider is usable when it has a key; the custom endpoint only needs a
+    base URL (local Ollama/LM Studio accept any or no key)."""
+    if provider == "custom":
+        return bool(_custom_base_url())
+    return bool(_key_for(provider))
+
+
+def _vision_configured(provider: str) -> bool:
+    """Custom endpoints are text-only unless CUSTOM_LLM_VISION=1 is set, so a
+    local text model never receives an image part it cannot handle."""
+    if provider == "custom":
+        return bool(_custom_base_url()) and _env_bool("CUSTOM_LLM_VISION", False)
+    return _configured(provider)
 
 
 def _default_model(provider: str) -> str:
@@ -84,6 +122,7 @@ def _default_model(provider: str) -> str:
         "openrouter": _env("OPENROUTER_MODEL") or "meta-llama/llama-3.3-70b-instruct:free",
         "anthropic": _env("ANTHROPIC_MODEL") or "claude-3-5-haiku-latest",
         "openai": _env("OPENAI_VISION_MODEL") or _env("OPENAI_MODEL") or "gpt-4o-mini",
+        "custom": _env("CUSTOM_LLM_MODEL") or "llama3.2",
     }.get(provider, "")
 
 
@@ -145,7 +184,7 @@ def _request(method: str, url: str, *, provider: str, retries: int = 3, **kwargs
     last: Exception | None = None
     for attempt in range(retries):
         try:
-            resp = httpx.request(method, url, timeout=HTTP_TIMEOUT, **kwargs)
+            resp = httpx.request(method, url, timeout=_http_timeout(), **kwargs)
         except httpx.TimeoutException:
             last = ProviderError(provider, "timeout", "timeout", "Request timed out")
         except httpx.HTTPError:
@@ -165,6 +204,10 @@ def _request(method: str, url: str, *, provider: str, retries: int = 3, **kwargs
                 raise err
             last = err
         _record_failure(provider)
+        # A local endpoint that refuses the connection will not recover within
+        # seconds, so retrying only adds latency to every row.
+        if provider == "custom" and isinstance(last, ProviderError) and last.kind == "network":
+            break
         if attempt < retries - 1:
             time.sleep(min(4.0, 0.5 * (2 ** attempt)))
     raise last if isinstance(last, ProviderError) else ProviderError(provider, "network", "unknown", "Request failed")
@@ -220,6 +263,8 @@ def _image_part(image_path: str | None) -> tuple[str, str] | None:
 
 
 def _models_url(provider: str, api_key: str) -> str:
+    if provider == "custom":
+        return _custom_base_url() + "/models"
     return {
         "gemini": "https://generativelanguage.googleapis.com/v1beta/models",
         "groq": "https://api.groq.com/openai/v1/models",
@@ -236,7 +281,7 @@ def _list_models(provider: str, api_key: str) -> list[str]:
         headers["x-goog-api-key"] = api_key
     elif provider == "anthropic":
         headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
-    else:
+    elif api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
         data = _request("GET", url, provider=provider, headers=headers, retries=1)
@@ -345,9 +390,9 @@ def _gemini(system: str, payload: dict[str, Any], image_path: str | None = None)
 
 
 def _openai_compatible(system: str, payload: dict[str, Any], image_path: str | None, provider: str, base_url: str, extra_headers: dict[str, str] | None = None) -> dict[str, Any]:
-    key = _key_for(provider)
-    if not key:
+    if not _configured(provider):
         return {"ai": "skipped", "issues": []}
+    key = _key_for(provider)
     model = _model(provider)
     content: Any = json.dumps(payload, ensure_ascii=False)
     if image_path:
@@ -357,13 +402,17 @@ def _openai_compatible(system: str, payload: dict[str, Any], image_path: str | N
                 {"type": "text", "text": json.dumps(payload, ensure_ascii=False)},
                 {"type": "image_url", "image_url": {"url": f"data:{img[0]};base64,{img[1]}"}},
             ]
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
         "temperature": 0.1,
-        "response_format": {"type": "json_object"},
     }
-    headers = {"Authorization": f"Bearer {key}"}
+    # Some local servers reject response_format; allow opting out.
+    if provider != "custom" or _env_bool("CUSTOM_LLM_JSON_MODE", True):
+        body["response_format"] = {"type": "json_object"}
+    headers: dict[str, str] = {}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     if extra_headers:
         headers.update(extra_headers)
     try:
@@ -399,6 +448,13 @@ def _openai(system: str, payload: dict[str, Any], image_path: str | None = None)
     return _openai_compatible(system, payload, image_path, "openai", "https://api.openai.com/v1/chat/completions")
 
 
+def _custom(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
+    base = _custom_base_url()
+    if not base:
+        return {"ai": "skipped", "issues": []}
+    return _openai_compatible(system, payload, image_path, "custom", base + "/chat/completions")
+
+
 def _anthropic(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
     key = _key_for("anthropic")
     if not key:
@@ -425,8 +481,8 @@ def _anthropic(system: str, payload: dict[str, Any], image_path: str | None = No
     return out
 
 
-_TEXTS = {"gemini": _gemini, "groq": _groq, "openrouter": _openrouter}
-_VISIONS = {"gemini": _gemini, "anthropic": _anthropic, "openai": _openai}
+_TEXTS = {"gemini": _gemini, "groq": _groq, "openrouter": _openrouter, "custom": _custom}
+_VISIONS = {"gemini": _gemini, "anthropic": _anthropic, "openai": _openai, "custom": _custom}
 
 
 def llm_json(system: str, payload: dict[str, Any], image_path: str | None = None, purpose: str = "text") -> dict[str, Any]:
@@ -436,7 +492,7 @@ def llm_json(system: str, payload: dict[str, Any], image_path: str | None = None
     errors: list[dict[str, str]] = []
     skipped = True
     for provider in chain:
-        if not _key_for(provider):
+        if not _configured(provider):
             continue
         skipped = False
         if not _can_use(provider):
@@ -467,10 +523,10 @@ def llm_health() -> dict[str, Any]:
     now = time.time()
     report: dict[str, Any] = {}
     for p in providers:
-        key = _key_for(p)
-        if not key:
+        if not _configured(p):
             report[p] = {"configured": False, "ok": None}
             continue
+        key = _key_for(p)
         cached = _health_cache.get(p)
         if cached and now - cached["checked_at"] < HEALTH_TTL_S:
             report[p] = cached["value"]
