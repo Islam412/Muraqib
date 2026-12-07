@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.findings import normalize_finding, product_status, validate_type
+from app.findings import TAXONOMY, normalize_finding, product_status, validate_type
 
 
 def test_statuses():
@@ -26,3 +26,10 @@ def test_normalize_drops_empty_evidence_and_ids():
     assert f["type"] == "OTHER"
     assert f["severity"] == "medium"  # unknown severity normalizes
     assert f["confidence"] == 1.0
+
+
+def test_service_reuses_taxonomy_single_source():
+    import app.service as service
+
+    assert service.TAXONOMY is TAXONOMY
+    assert "OTHER" in TAXONOMY

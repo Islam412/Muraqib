@@ -1,11 +1,5 @@
 const I18N = window.I18N;
-const TYPES = [
-  "IMG_MISSING","IMG_ORPHAN","LOW_RESOLUTION","ASPECT_OUTLIER","FILE_TOO_LARGE","BLUR",
-  "MULTIPLE_ITEMS","GARBLED_TEXT","COLOR_MISMATCH","PRODUCT_TYPE_MISMATCH","BRAND_MISMATCH",
-  "UNVERIFIED_BRAND","BRAND_SPELLING","MISSING_SPACE","DUPLICATE_WORD","SIZE_MISMATCH",
-  "NAME_EN_AR_MISMATCH","DESC_GENERIC","DESC_DUPLICATE","PRICE_FORMULA_OUTLIER","HIGH_DISCOUNT",
-  "SALE_INCONSISTENT","PRICE_ABOVE_MARKET","PRICE_BELOW_MARKET","OTHER"
-];
+let TYPES = ["OTHER"];
 const MAPPING_FIELDS = ["sku","name_en","name_ar","desc_en","desc_ar","price","sale_price","has_sale"];
 
 const state = {
@@ -359,7 +353,16 @@ async function pollJob(jobId) {
   throw new Error(t("statusError"));
 }
 
+async function loadTypes() {
+  try {
+    const res = await fetch("/api/types");
+    const data = await res.json();
+    if (Array.isArray(data.types) && data.types.length) TYPES = data.types;
+  } catch { /* keep fallback */ }
+}
+
 async function loadBatch() {
+  await typesReady;
   if (!state.batchId) return;
   const res = await fetch(`/api/batches/${state.batchId}`);
   const data = await res.json().catch(() => ({}));
@@ -808,8 +811,9 @@ function wire() {
   });
 }
 
+const typesReady = loadTypes();
 wire();
-populateMissedTypes();
+typesReady.then(populateMissedTypes);
 applyI18n();
 loadRecent();
 

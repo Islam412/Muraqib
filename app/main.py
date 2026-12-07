@@ -39,6 +39,7 @@ def _patched_multipart_init(self, *args, **kwargs):
 
 MultiPartParser.__init__ = _patched_multipart_init
 
+from .findings import TAXONOMY
 from .db import get_conn, init_db, q, q1
 from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
@@ -358,6 +359,11 @@ def evaluate(batch_id: int, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         return evaluate_batch(batch_id, golden)
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+@app.get("/api/types")
+def types() -> dict[str, Any]:
+    return {"types": TAXONOMY}
 
 
 @app.get("/api/settings")

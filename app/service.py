@@ -34,7 +34,9 @@ from .detectors import (
     layer3_images_local,
     orphans,
 )
-from .findings import FIELD_LABELS, STATUS_AR, STATUS_EN, normalize_finding, product_status, validate_type
+from .findings import (
+    FIELD_LABELS, STATUS_AR, STATUS_EN, TAXONOMY, normalize_finding, product_status, validate_type,
+)
 from .ingest import index_images, images_for_product, read_excel
 from .providers import (
     ProviderError,
@@ -50,15 +52,6 @@ from .utils import normalize_sku
 ROOT = Path(__file__).resolve().parent.parent
 UPLOADS = ROOT / "data" / "uploads"
 EXPORTS = ROOT / "data" / "exports"
-TAXONOMY = [
-    "IMG_MISSING", "IMG_ORPHAN", "LOW_RESOLUTION", "ASPECT_OUTLIER", "FILE_TOO_LARGE",
-    "BLUR", "MULTIPLE_ITEMS", "GARBLED_TEXT", "COLOR_MISMATCH", "PRODUCT_TYPE_MISMATCH",
-    "BRAND_MISMATCH", "UNVERIFIED_BRAND", "BRAND_SPELLING", "MISSING_SPACE", "DUPLICATE_WORD",
-    "SIZE_MISMATCH", "NAME_EN_AR_MISMATCH", "DESC_GENERIC", "DESC_DUPLICATE",
-    "PRICE_FORMULA_OUTLIER", "HIGH_DISCOUNT", "SALE_INCONSISTENT", "PRICE_ABOVE_MARKET",
-    "PRICE_BELOW_MARKET", "OTHER",
-]
-
 _AI_TYPE_MAP = {
     "IMG_WRONG_PRODUCT": "PRODUCT_TYPE_MISMATCH",
     "IMG_BLURRY": "BLUR",

@@ -4,7 +4,7 @@ Latest run: 2026-12-07 (phases B→H + follow-up).
 
 ## Summary
 All phases A→H implemented and verified locally, plus follow-up polish (progress page,
-review feedback loop, duplicate-image detection, Apple design tokens). `pytest` 20/20,
+review feedback loop, duplicate-image detection, Apple design tokens). `pytest` 21/21,
 `python -m app.selftest` 22/22, live upload (Excel + images ZIP) → mapping → analyze →
 review → evaluate → export smoke-tested over HTTP. No valid provider keys were available, so AI/vision/search
 paths were verified only through the `Not checked` (missing-key) behaviour; live-provider
@@ -120,6 +120,6 @@ calls remain unverified (keys leaked earlier must be rotated).
   restart opencode for it to load.
 - Tests — `tests/test_feedback.py` (reject lowers confidence, decision preserved,
   feedback summary counts) and duplicate-image cases in `tests/test_images.py`.
-- Verification — `pytest -q` → **20 passed**; `python -m app.selftest` → **22/22 PASS**,
+- Verification — `pytest -q` → **21 passed**; `python -m app.selftest` → **22/22 PASS**,
   `ACCEPTANCE CHECKLIST: PASS`; `node --check app/static/app.js` OK;
   `py_compile app/*.py` OK.

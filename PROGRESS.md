@@ -36,7 +36,7 @@
   re-analysis and are passed to the auditor; summary exposes feedback counts.
 - Duplicate-image detection: identical image hashes reused across SKUs are flagged
   as low-severity `OTHER` findings with shared-SKU evidence.
-- Tests: 20 pytest (mapping/images/statuses/pipeline/golden/feedback/no-golden-in-detectors)
+- Tests: 21 pytest (mapping/images/statuses/pipeline/golden/feedback/no-golden-in-detectors)
   and `app/selftest.py` (22 checks).
 
 ## Verified acceptance
@@ -47,7 +47,7 @@
 - Golden Scabali: recall 1.0, precision 0.3538, tp/fp/fn 23/42/0.
 - Cosmo: header row 500, 655 products, SKUs, full no-key analysis completes.
 - API smoke: upload ZIP → mapping → analyze (SSE) → export → PATCH/manual → evaluate.
-- `pytest` 20/20; `python -m app.selftest` 22/22; `py_compile` OK.
+- `pytest` 21/21; `python -m app.selftest` 22/22; `py_compile` OK.
 
 ## Known limits
 - Previously pasted provider keys are leaked and must be rotated; no live provider test.
