@@ -38,6 +38,8 @@
   as low-severity `OTHER` findings with shared-SKU evidence.
 - Results insights panel: low-confidence findings and repeated `OTHER` descriptions
   are now surfaced in the UI (English/Arabic), satisfying the review visibility gate.
+- Per-product **Excel** button beside every Results row; downloads a two-sheet
+  workbook (`Product` + `Issues`) named `<SKU>_batch<id>_audited.xlsx`.
 - Tests: 22 pytest (mapping/images/statuses/pipeline/golden/feedback/no-golden-in-detectors)
   and `app/selftest.py` (22 checks).
 

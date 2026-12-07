@@ -59,6 +59,17 @@ def test_scabali_end_to_end(tmp_db, scabali, tmp_path, monkeypatch):
         wb.close()
     assert {"Summary", "Products", "Issues", "Prices", "Orphans-Missing", "Sheet1"} <= sheets
 
+    # Per-product Excel export (button beside each product row).
+    product = data["products"][0]
+    product_out = service.export_product_excel(batch_id, product["id"])
+    assert product_out.exists()
+    wb = load_workbook(product_out, read_only=True)
+    try:
+        assert {"Product", "Issues"} <= set(wb.sheetnames)
+        assert wb["Product"].cell(row=2, column=2).value == product["sku"]
+    finally:
+        wb.close()
+
     # Original sheet is untouched (same dimensions and cell values).
     assert _sheet_values(xlsx, "Sheet1") == _sheet_values(xlsx_out, "Sheet1")
 

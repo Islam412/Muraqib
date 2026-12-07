@@ -116,7 +116,11 @@ calls remain unverified (keys leaked earlier must be rotated).
   (`#0066cc`/`#2997ff`, parchment, hairlines, pill buttons, flat surfaces, no
   shadows), Amiri typography, logical properties for RTL, reduced-motion support,
   responsive breakpoints. `DESIGN.md` documents the reference and tokens.
-- `app/static/index.html` + `app.js` + `i18n.js` — Results **insights** panel showing
+- `app/service.py` + `app/main.py` — `export_product_excel` and
+  `GET /api/batches/{id}/products/{pid}/export` build a per-product workbook
+  (`Product` row, `Issues` with fixes) named `<SKU>_batch<id>_audited.xlsx`.
+- `app/static/index.html` + `app.js` + `i18n.js` — Results rows include an **Excel**
+  action per product; workbook downloads directly. Results **insights** panel showing
   the sub-0.5 low-confidence list (SKU/type/field/confidence/evidence) and repeated
   `OTHER` descriptions with counts, both localized. `get_batch_summary` now returns
   aggregated `other_patterns`, covered by `tests/test_feedback.py`.
@@ -130,4 +134,6 @@ calls remain unverified (keys leaked earlier must be rotated).
 - Browser smoke (headless Firefox + Marionette, no extra dependencies): 6 pages render,
   Amiri computed on `body`, Progress tab activates, dark theme toggle applies, EN
   toggle switches `dir=ltr`/`lang=en`, both persist after reload, opening a recent
-  batch shows Results (5 rows) with the insights panel populated.
+  batch shows Results with the insights panel populated; every result row exposes
+  an Excel link (65/65 in the smoke batch), and the endpoint returns a valid 2-sheet
+  workbook for products with and without findings.

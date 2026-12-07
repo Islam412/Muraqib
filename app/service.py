@@ -1117,3 +1117,61 @@ def export_batch_excel(batch_id: int) -> Path:
     out = EXPORTS / f"{safe}_audited.xlsx"
     wb.save(out)
     return out
+
+
+def export_product_excel(batch_id: int, product_id: int) -> Path:
+    """Single-product workbook: product row + its findings/suggested fixes."""
+    data = get_batch_summary(batch_id, include_meta=True)
+    if not data:
+        raise ValueError("batch not found")
+    product = next((p for p in data["products"] if int(p["id"]) == int(product_id)), None)
+    if not product:
+        raise ValueError("product not found")
+    findings = [
+        f for f in data["findings"]
+        if int(f.get("product_id") or 0) == int(product_id) and f.get("status") != "rejected"
+    ]
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Product"
+    ws.append([
+        "Row", "SKU", "Status", "Name EN", "Name AR", "Desc EN", "Desc AR",
+        "Price", "Sale price", "Has sale", "Image file(s)", "Not checked",
+        "Findings", "Suggested fixes",
+    ])
+    fixes: list[str] = []
+    for f in findings:
+        if f.get("suggested_fix") and f["suggested_fix"] not in fixes:
+            fixes.append(f["suggested_fix"])
+    desc = " | ".join(f"[{f.get('type')}] {f.get('description') or ''}" for f in findings)[:2000]
+    ws.append([
+        product.get("row_index"), product.get("sku"), product.get("status"),
+        product.get("name_en"), product.get("name_ar"), product.get("desc_en"), product.get("desc_ar"),
+        product.get("price"), product.get("sale_price"), product.get("has_sale"),
+        ", ".join(product.get("image_files") or []),
+        ", ".join(product.get("not_checked") or []),
+        desc, " | ".join(fixes)[:2000],
+    ])
+    ws.cell(row=2, column=3).fill = _status_fill(str(product.get("status")))
+    _style_report_sheet(ws, {
+        "A": 8, "B": 16, "C": 14, "D": 32, "E": 32, "F": 32, "G": 32,
+        "H": 11, "I": 11, "J": 9, "K": 34, "L": 24, "M": 70, "N": 70,
+    })
+
+    ws_i = wb.create_sheet("Issues")
+    ws_i.append(["SKU", "Field", "Type", "Severity", "Description", "Evidence", "Confidence", "Source", "Status", "Suggested fix"])
+    for f in findings:
+        ws_i.append([
+            f.get("sku") or product.get("sku") or "ALL",
+            FIELD_LABELS.get(f.get("field") or "", f.get("field") or ""),
+            f.get("type"), f.get("severity"), f.get("description"), f.get("evidence"),
+            f.get("confidence"), f.get("source"), f.get("status"), f.get("suggested_fix"),
+        ])
+        ws_i.cell(row=ws_i.max_row, column=4).fill = _sev_fill(str(f.get("severity")))
+    _style_report_sheet(ws_i, {"A": 16, "B": 16, "C": 22, "D": 10, "E": 56, "F": 56, "G": 11, "H": 12, "I": 12, "J": 56})
+
+    EXPORTS.mkdir(parents=True, exist_ok=True)
+    sku = re.sub(r"[^A-Za-z0-9._\-\u0600-\u06FF ]+", "_", str(product.get("sku") or "product")).strip() or "product"
+    out = EXPORTS / f"{sku}_batch{batch_id}_audited.xlsx"
+    wb.save(out)
+    return out

@@ -153,6 +153,7 @@ def main() -> int:
             "page-review" in html and "page-evaluate" in html and "page-settings" in html,
             "EventSource" in js, "/events" in js, "mappingGrid" in js, "renderProgress" in js,
             "/api/types" in js, "renderInsights" in js, "lowConfidenceList" in html and "otherPatternsList" in html,
+            "export-mini" in js, "/products/" in js and "/export" in js,
             "jar" not in i18n and "ar:" in i18n and "en:" in i18n,
             "--primary" in css and "[data-theme=\"dark\"]" in css,
             "#0066cc" in css and "--parchment" in css and "Amiri" in css,

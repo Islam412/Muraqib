@@ -50,6 +50,7 @@ from .service import (
     create_batch,
     export_batch_excel,
     export_findings_csv,
+    export_product_excel,
     get_batch_summary,
     get_mapping,
     get_product_images,
@@ -291,6 +292,15 @@ def export_batch(batch_id: int):
     if not get_batch_summary(batch_id):
         raise HTTPException(404, "Batch not found")
     path = export_batch_excel(batch_id)
+    return FileResponse(path, filename=path.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@app.get("/api/batches/{batch_id}/products/{product_id}/export")
+def export_product(batch_id: int, product_id: int):
+    try:
+        path = export_product_excel(batch_id, product_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
     return FileResponse(path, filename=path.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 

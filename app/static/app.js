@@ -459,7 +459,7 @@ function renderResults() {
   if (!body) return;
   const d = state.batchData;
   if (!d) {
-    body.innerHTML = `<tr><td colspan="9" class="empty">${esc(t("noData"))}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="10" class="empty">${esc(t("noData"))}</td></tr>`;
     return;
   }
   const sev = $("severityFilter").value;
@@ -488,7 +488,7 @@ function renderResults() {
 
   $("resultsMeta").textContent = `${rows.length} / ${activeFindings().length}`;
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="9" class="empty">${esc(t("empty"))}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="10" class="empty">${esc(t("empty"))}</td></tr>`;
     return;
   }
   body.innerHTML = rows.map((f) => {
@@ -511,6 +511,7 @@ function renderResults() {
       <td>${esc(f.description || "")}</td>
       <td class="muted">${esc(f.evidence || "")}</td>
       <td class="muted">${esc(f.suggested_fix || "")}</td>
+      <td>${p.id ? `<a class="pill export-mini" href="/api/batches/${esc(state.batchId)}/products/${esc(p.id)}/export" download title="${esc(t("exportProduct"))}">Excel</a>` : "—"}</td>
     </tr>`;
   }).join("");
 }

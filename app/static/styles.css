@@ -271,3 +271,6 @@ summary { cursor: pointer; font-weight: 600; }
 .pattern-item { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: var(--radius-md); background: var(--pearl); }
 .pattern-item .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .pattern-item .grow { flex: 1; min-width: 140px; }
+
+.export-mini { display: inline-block; padding: .28rem .65rem; font-size: .78rem; white-space: nowrap; text-decoration: none; }
+.export-mini:hover { text-decoration: none; border-color: var(--primary); }
