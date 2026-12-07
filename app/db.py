@@ -128,6 +128,31 @@ def init_db() -> None:
             report_json TEXT,
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS link_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            input_name TEXT,
+            input_path TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            summary_json TEXT DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS link_rows (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER NOT NULL,
+            row_index INTEGER,
+            sku TEXT,
+            source_url TEXT,
+            image_url TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            error TEXT,
+            result_json TEXT DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(job_id) REFERENCES link_jobs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_link_rows_job ON link_rows(job_id);
+        CREATE INDEX IF NOT EXISTS idx_link_rows_status ON link_rows(job_id, status);
         """
     )
 
@@ -242,3 +267,48 @@ def price_cache_set(conn: sqlite3.Connection, key: str, query: str, payload: dic
         "INSERT OR REPLACE INTO price_cache(cache_key, query, payload_json, fetched_at) VALUES(?,?,?,?)",
         (key, query, json.dumps(payload, ensure_ascii=False), utc_now()),
     )
+
+
+
+def link_job_create(conn: sqlite3.Connection, input_name: str, input_path: str, summary: dict[str, Any] | None = None) -> int:
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO link_jobs(created_at,input_name,input_path,status,summary_json) VALUES(?,?,?,?,?)",
+        (utc_now(), input_name, input_path, 'pending', json.dumps(summary or {}, ensure_ascii=False)),
+    )
+    return int(cur.lastrowid)
+
+
+def link_job_update(conn: sqlite3.Connection, job_id: int, *, status: str | None = None, summary: dict[str, Any] | None = None) -> None:
+    row = q1(conn, "SELECT summary_json FROM link_jobs WHERE id=?", (job_id,))
+    if not row:
+        return
+    cur_summary = {}
+    try:
+        cur_summary = json.loads(row.get('summary_json') or '{}')
+    except Exception:
+        cur_summary = {}
+    if summary:
+        cur_summary.update(summary)
+    if status is None:
+        conn.execute("UPDATE link_jobs SET summary_json=? WHERE id=?", (json.dumps(cur_summary, ensure_ascii=False), job_id))
+    else:
+        conn.execute("UPDATE link_jobs SET status=?, summary_json=? WHERE id=?", (status, json.dumps(cur_summary, ensure_ascii=False), job_id))
+
+
+def link_row_upsert(conn: sqlite3.Connection, job_id: int, row_index: int, sku: str | None, source_url: str | None, image_url: str | None, result: dict[str, Any], status: str, error: str | None = None) -> int:
+    existing = q1(conn, "SELECT id FROM link_rows WHERE job_id=? AND row_index=?", (job_id, row_index))
+    payload = json.dumps(result or {}, ensure_ascii=False, default=str)
+    if existing:
+        conn.execute(
+            "UPDATE link_rows SET sku=?, source_url=?, image_url=?, status=?, error=?, result_json=? WHERE id=?",
+            (sku, source_url, image_url, status, error, payload, existing['id']),
+        )
+        return int(existing['id'])
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO link_rows(job_id,row_index,sku,source_url,image_url,status,error,result_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (job_id, row_index, sku, source_url, image_url, status, error, payload, utc_now()),
+    )
+    return int(cur.lastrowid)
+

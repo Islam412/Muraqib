@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="ar" dir="rtl" data-theme="light">
 <head>
   <meta charset="utf-8" />
@@ -11,277 +11,386 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <a class="skip" href="#main" data-i18n="navUpload">الرفع</a>
-  <div class="page">
-    <header class="topbar">
-      <div class="brand">
+  <a class="skip" href="#main" data-i18n="navUpload">Upload</a>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
         <div class="brand-mark" aria-hidden="true">م</div>
-        <div>
-          <div class="brand-name" data-i18n="appName">مُراقِب</div>
-          <div class="brand-sub" data-i18n="appSub">مراجعة جودة المنتجات بالذكاء الاصطناعي</div>
+        <div class="brand-text">
+          <div class="brand-name" data-i18n="appName">Muraqib</div>
+          <div class="brand-sub" data-i18n="appSub">AI-powered product quality review</div>
         </div>
       </div>
-      <nav class="nav" aria-label="Primary">
-        <button class="tab active" data-page="upload" data-i18n="navUpload" type="button">الرفع</button>
-        <button class="tab" data-page="progress" data-i18n="navProgress" type="button">التقدم</button>
-        <button class="tab" data-page="results" data-i18n="navResults" type="button">النتائج</button>
-        <button class="tab" data-page="review" data-i18n="navReview" type="button">المراجعة</button>
-        <button class="tab" data-page="evaluate" data-i18n="navEvaluate" type="button">التقييم</button>
-        <button class="tab" data-page="settings" data-i18n="navSettings" type="button">الإعدادات</button>
+
+      <div class="sidebar-section-label" data-i18n="workspace">Workspace</div>
+      <nav class="sidebar-nav" aria-label="Primary">
+        <button class="tab active" data-page="upload" type="button">
+          <span class="tab-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 16V4m0 0 4 4m-4-4-4 4"/><path d="M4 20h16"/></svg>
+          </span>
+          <span class="tab-label" data-i18n="navUpload">Upload</span>
+        </button>
+
+        <button class="tab" data-page="link-import" type="button">
+          <span class="tab-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 13a5 5 0 0 0 7.1 0l3.5-3.5a5 5 0 0 0-7.1-7.1L11.5 4.4"/><path d="M14 11a5 5 0 0 0-7.1 0l-3.5 3.5a5 5 0 1 0 7.1 7.1l2-2"/></svg>
+          </span>
+          <span class="tab-label" data-i18n="navLinkImport">Link Import</span>
+        </button>
+        <button class="tab" data-page="progress" type="button">
+          <span class="tab-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><path d="M12 8v5l3 2"/></svg>
+          </span>
+          <span class="tab-label" data-i18n="navProgress">Progress</span>
+        </button>
+        <button class="tab" data-page="results" type="button">
+          <span class="tab-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+          </span>
+          <span class="tab-label" data-i18n="navResults">Results</span>
+        </button>
+        <button class="tab" data-page="review" type="button">
+          <span class="tab-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l2 2 4-5"/><path d="M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z"/></svg>
+          </span>
+          <span class="tab-label" data-i18n="navReview">Review</span>
+        </button>
+        <button class="tab" data-page="evaluate" type="button">
+          <span class="tab-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19h16M7 16V9m5 7V5m5 11v-7"/></svg>
+          </span>
+          <span class="tab-label" data-i18n="navEvaluate">Evaluate</span>
+        </button>
+        <button class="tab" data-page="settings" type="button">
+          <span class="tab-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19 12a7 7 0 0 0-.1-1l2.1-1.6-1.5-2.6-2.5 1a7 7 0 0 0-1.7-1l-.4-2.7h-3l-.4 2.7a7 7 0 0 0-1.7 1l-2.5-1-1.5 2.6L5.1 11a7 7 0 0 0 0 2l-2.1 1.6 1.5 2.6 2.5-1a7 7 0 0 0 1.7 1l.4 2.7h3l.4-2.7a7 7 0 0 0 1.7-1l2.5 1 1.5-2.6L18.9 13a7 7 0 0 0 .1-1Z"/></svg>
+          </span>
+          <span class="tab-label" data-i18n="navSettings">Settings</span>
+        </button>
       </nav>
-      <div class="controls">
-        <button id="langBtn" class="pill" type="button" aria-label="Language">EN</button>
-        <button id="themeBtn" class="pill" type="button" data-i18n="dark">الوضع الداكن</button>
+
+      <div class="sidebar-foot">
+        <div class="sidebar-meta">
+          <span class="meta-dot" aria-hidden="true"></span>
+          <span id="sidebarStatus" class="muted small" data-i18n="statusIdle">Ready</span>
+        </div>
+        <div class="sidebar-controls">
+          <button id="langBtn" class="pill" type="button" aria-label="Language">EN</button>
+          <button id="themeBtn" class="pill" type="button" data-i18n="dark">Dark mode</button>
+        </div>
       </div>
-    </header>
+    </aside>
 
-    <main id="main" class="shell">
-      <section id="page-upload" class="page-section active">
-        <div class="hero card">
-          <p class="eyebrow" data-i18n="eyebrow">جاهز للفحص</p>
-          <h1 data-i18n="heroTitle">ارفع ملف الإكسيل والصور، ودَع مُراقِب يكتشف الأخطاء.</h1>
-          <p class="muted" data-i18n="heroBody">يفحص الاسم والوصف بالعربي والإنجليزي، جودة الصورة وصحتها، والسعر مقابل السوق المصري.</p>
+    <div class="sidebar-overlay" id="sidebarOverlay" aria-hidden="true"></div>
 
-          <div class="upload-row">
-            <label class="upload-box" id="excelDrop">
-              <span class="upload-title" data-i18n="excelLabel">ملف الإكسيل</span>
-              <span class="upload-hint" id="excelName" data-i18n="excelHint">.xlsx</span>
-              <input id="excelInput" type="file" accept=".xlsx,.xls" />
-            </label>
-            <label class="upload-box" id="imagesDrop">
-              <span class="upload-title" data-i18n="imagesLabel">صور المنتجات</span>
-              <span class="upload-hint" id="imagesName" data-i18n="imagesHint">اسم الملف = SKU</span>
-              <input id="imagesInput" type="file" accept="image/*,.zip" multiple />
-              <div class="mini-actions">
-                <button type="button" class="link-btn" id="pickFolderBtn" data-i18n="pickFolder">اختيار مجلد صور</button>
+    <div class="main-wrap">
+      <header class="main-topbar">
+        <div class="main-topbar-left">
+          <button id="menuBtn" class="pill menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="sidebar">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          </button>
+          <div>
+            <p class="eyebrow" id="pageEyebrow" data-i18n="eyebrow">Ready to review</p>
+            <h1 class="page-title" id="pageTitle" data-i18n="navUpload">Upload</h1>
+            <p class="muted page-subtitle" id="pageSubtitle" data-i18n="heroBody">Upload Excel and images, then let Muraqib find the issues.</p>
+          </div>
+        </div>
+        <div class="main-topbar-right">
+          <div class="batch-chip" id="topbarBatch">
+            <span class="batch-chip-label" data-i18n="batch">Batch</span>
+            <span class="batch-chip-value" id="topbarBatchValue">—</span>
+          </div>
+        </div>
+      </header>
+
+      <main id="main" class="shell">
+        <section id="page-upload" class="page-section active">
+          <div class="hero card">
+            <p class="eyebrow" data-i18n="eyebrow">Ready to review</p>
+            <h2 data-i18n="heroTitle">Upload your Excel and images. Let Muraqib find the issues.</h2>
+            <p class="muted" data-i18n="heroBody">Checks Arabic/English names and descriptions, image quality and correctness, and price vs. the Egyptian market.</p>
+
+            <div class="upload-row">
+              <label class="upload-box" id="excelDrop">
+                <span class="upload-title" data-i18n="excelLabel">Excel file</span>
+                <span class="upload-hint" id="excelName" data-i18n="excelHint">.xlsx</span>
+                <input id="excelInput" type="file" accept=".xlsx,.xls" />
+              </label>
+              <label class="upload-box" id="imagesDrop">
+                <span class="upload-title" data-i18n="imagesLabel">Product images</span>
+                <span class="upload-hint" id="imagesName" data-i18n="imagesHint">filename = SKU</span>
+                <input id="imagesInput" type="file" accept="image/*,.zip" multiple />
+                <div class="mini-actions">
+                  <button type="button" class="link-btn" id="pickFolderBtn" data-i18n="pickFolder">Choose image folder</button>
+                </div>
+                <input id="folderInput" type="file" accept="image/*" multiple webkitdirectory directory style="display:none" />
+              </label>
+            </div>
+
+            <div class="actions">
+              <button id="uploadBtn" class="primary" type="button" data-i18n="uploadBtn">Upload files</button>
+              <button id="analyzeBtn" class="primary secondary" type="button" disabled data-i18n="analyzeBtn">Start review</button>
+              <span class="status" id="status" role="status" aria-live="polite" data-i18n="statusIdle">Ready</span>
+            </div>
+            <div class="progress-wrap" id="progressWrap" aria-hidden="true">
+              <div class="progress-bar" id="progressBar"></div>
+            </div>
+            <p class="muted small" id="batchInfo"></p>
+          </div>
+
+          <div class="card" id="mappingCard" hidden>
+            <div class="table-head">
+              <div>
+                <h2 data-i18n="mappingTitle">Confirm column mapping</h2>
+                <span class="muted" data-i18n="mappingHint">Review and adjust the detected fields before analysis.</span>
               </div>
-              <input id="folderInput" type="file" accept="image/*" multiple webkitdirectory directory style="display:none" />
-            </label>
-          </div>
-
-          <div class="actions">
-            <button id="uploadBtn" class="primary" type="button" data-i18n="uploadBtn">رفع الملفات</button>
-            <button id="analyzeBtn" class="primary secondary" type="button" disabled data-i18n="analyzeBtn">ابدأ الفحص</button>
-            <span class="status" id="status" role="status" aria-live="polite" data-i18n="statusIdle">الخادم يعمل — جاهز</span>
-          </div>
-          <div class="progress-wrap" id="progressWrap" aria-hidden="true">
-            <div class="progress-bar" id="progressBar"></div>
-          </div>
-          <p class="muted small" id="batchInfo"></p>
-        </div>
-
-        <div class="card" id="mappingCard" hidden>
-          <div class="table-head">
-            <div>
-              <h2 data-i18n="mappingTitle">تأكيد ربط الأعمدة</h2>
-              <span class="muted" data-i18n="mappingHint">راجع الحقول المكتشفة وعدّلها قبل الفحص.</span>
+              <button id="confirmMappingBtn" class="primary" type="button" data-i18n="confirmMapping">Confirm & analyze</button>
             </div>
-            <button id="confirmMappingBtn" class="primary" type="button" data-i18n="confirmMapping">تأكيد وفحص</button>
-          </div>
-          <div class="mapping-grid" id="mappingGrid"></div>
-          <div class="table-wrap">
-            <table class="mini-table">
-              <thead><tr>
-                <th data-i18n="thSku">SKU</th><th data-i18n="fieldNameEn">الاسم الإنجليزي</th>
-                <th data-i18n="fieldNameAr">الاسم العربي</th><th data-i18n="fieldPrice">السعر</th>
-              </tr></thead>
-              <tbody id="mappingSample"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <h2 data-i18n="recent">الدفعات الأخيرة</h2>
-          <div id="recentList" class="recent-list skeleton-block" aria-busy="true"></div>
-        </div>
-      </section>
-
-      <section id="page-progress" class="page-section">
-        <div class="card">
-          <div class="table-head">
-            <div>
-              <h2 data-i18n="progressTitle">تقدم الفحص</h2>
-              <span class="muted" data-i18n="progressHint">تحديثات مباشرة أثناء تحليل الصور والنصوص والأسعار.</span>
-            </div>
-            <button id="jobResultsBtn" class="primary" type="button" data-i18n="viewResults" disabled>عرض النتائج</button>
-          </div>
-          <div class="progress-wrap" aria-hidden="true"><div class="progress-bar" id="jobBar"></div></div>
-          <div class="job-grid">
-            <div class="metric"><span data-i18n="jobStatus">الحالة</span><b id="jobStatus">—</b></div>
-            <div class="metric"><span data-i18n="jobProgress">التقدم</span><b id="jobPercent">0%</b></div>
-            <div class="metric"><span data-i18n="findings">الملاحظات</span><b id="jobFindings">—</b></div>
-            <div class="metric"><span data-i18n="jobMessage">الرسالة</span><b id="jobMessage" class="small">—</b></div>
-          </div>
-          <p class="muted small" id="jobTypes"></p>
-        </div>
-      </section>
-
-      <section id="page-results" class="page-section">
-        <div class="stats" id="statsRow">
-          <div class="card stat"><div class="stat-label" data-i18n="products">المنتجات</div><div class="stat-value" id="statProducts">—</div></div>
-          <div class="card stat"><div class="stat-label" data-i18n="imagesLinked">الصور المرتبطة</div><div class="stat-value" id="statImages">—</div></div>
-          <div class="card stat"><div class="stat-label" data-i18n="findings">الملاحظات</div><div class="stat-value" id="statFindings">—</div></div>
-          <div class="card stat"><div class="stat-label" data-i18n="fix">إصلاح</div><div class="stat-value" id="statFix">—</div></div>
-          <div class="card stat"><div class="stat-label" data-i18n="notChecked">لم يُفحص</div><div class="stat-value" id="statNotChecked">—</div></div>
-        </div>
-
-        <div class="card" id="insightsCard">
-          <div class="table-head">
-            <div>
-              <h2 data-i18n="insights">أنماط تحتاج انتباهًا</h2>
-              <span class="muted" data-i18n="insightsHint">ملاحظات منخفضة الثقة وأوصاف OTHER المتكررة.</span>
-            </div>
-          </div>
-          <div class="insights-grid">
-            <div>
-              <h3 data-i18n="lowConfidence">ثقة منخفضة</h3>
-              <p class="muted small" data-i18n="lowConfidenceHint">لم تُضف كنزاعات لأن الثقة أقل من 50%.</p>
-              <div id="lowConfidenceList" class="pattern-list"></div>
-            </div>
-            <div>
-              <h3 data-i18n="otherPatterns">أوصاف OTHER المتكررة</h3>
-              <p class="muted small" data-i18n="otherPatternsHint">أنماط متكررة لم يُطابقها نوع محدد.</p>
-              <div id="otherPatternsList" class="pattern-list"></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="card table-card">
-          <div class="table-head">
-            <div>
-              <h2 data-i18n="navResults">النتائج</h2>
-              <span class="muted" id="resultsMeta"></span>
-            </div>
-            <div class="filters">
-              <input id="searchInput" class="pill input" type="search" data-i18n-placeholder="searchPlaceholder" placeholder="بحث" />
-              <select id="severityFilter" class="pill select">
-                <option value="all" data-i18n="allSeverities">كل الخطورة</option>
-                <option value="high" data-i18n="sevHigh">عالية</option>
-                <option value="medium" data-i18n="sevMed">متوسطة</option>
-                <option value="low" data-i18n="sevLow">منخفضة</option>
-              </select>
-              <select id="typeFilter" class="pill select"><option value="all" data-i18n="allTypes">كل الأنواع</option></select>
-              <select id="statusFilter" class="pill select">
-                <option value="all" data-i18n="allStatuses">كل الحالات</option>
-                <option value="OK" data-i18n="ok">سليم</option>
-                <option value="Fix" data-i18n="fix">إصلاح</option>
-                <option value="Needs review" data-i18n="needsReview">مراجعة</option>
-                <option value="Not checked" data-i18n="notChecked">لم يُفحص</option>
-              </select>
-              <select id="sortSelect" class="pill select">
-                <option value="severity" data-i18n="sortSeverity">الخطورة</option>
-                <option value="sku" data-i18n="sortSku">SKU</option>
-              </select>
-              <button id="exportBtn" class="pill" type="button" data-i18n="exportExcel">تصدير Excel</button>
-              <button id="exportAllProductsBtn" class="pill" type="button" data-i18n="exportAllProducts">تصدير كل الأخطاء (Excel)</button>
-              <button id="exportErrorsBtn" class="pill primary" type="button" data-i18n="exportErrorsOnly">تصدير الأخطاء فقط (Excel)</button>
-              <button id="csvBtn" class="pill" type="button" data-i18n="exportCsv">تصدير CSV</button>
-              <button id="goldenBtn" class="pill" type="button" data-i18n="saveGolden">حفظ كمرجع</button>
-            </div>
-          </div>
-          <div class="results-layout">
+            <div class="mapping-grid" id="mappingGrid"></div>
             <div class="table-wrap">
-              <table class="results">
+              <table class="mini-table">
                 <thead><tr>
-                  <th data-i18n="thSku">SKU</th>
-                  <th data-i18n="thStatus">الحالة</th>
-                  <th data-i18n="thImage">الصورة</th>
-                  <th data-i18n="thField">الحقل</th>
-                  <th data-i18n="thType">النوع</th>
-                  <th data-i18n="thSeverity">الخطورة</th>
-                  <th data-i18n="thDescription">الوصف</th>
-                  <th data-i18n="thEvidence">الدليل</th>
-                  <th data-i18n="thFix">الحل المقترح</th>
-                  <th data-i18n="excelExport">Excel</th>
+                  <th data-i18n="thSku">SKU</th><th data-i18n="fieldNameEn">Name EN</th>
+                  <th data-i18n="fieldNameAr">Name AR</th><th data-i18n="fieldPrice">Price</th>
                 </tr></thead>
-                <tbody id="resultsBody">
-                  <tr><td colspan="10" class="empty" data-i18n="noData">لا توجد بيانات بعد.</td></tr>
-                </tbody>
+                <tbody id="mappingSample"></tbody>
               </table>
             </div>
-            <aside class="preview card" id="previewPanel" hidden>
-              <div class="table-head">
-                <h3 id="previewTitle">—</h3>
-                <button class="pill" id="closePreview" type="button" data-i18n="close">إغلاق</button>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="recent">Recent batches</h2>
+            <div id="recentList" class="recent-list skeleton-block" aria-busy="true"></div>
+          </div>
+        </section>
+        <section id="page-link-import" class="page-section">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="linkImportTitle">Link Import</h2>
+                <p class="muted small" data-i18n="linkImportHint">Excel روابط (Amazon/Noon/صور) → تنزيل صور + استخراج اسم/وصف/سعر + ترجمة AR/EN + ملف Excel جديد + Log</p>
               </div>
-              <div id="previewBody" class="preview-body"></div>
-            </aside>
+            </div>
+            <div class="upload-row">
+              <label class="upload-box" id="linkExcelDrop">
+                <span class="upload-title" data-i18n="linkExcelLabel">Excel links file</span>
+                <span class="upload-hint" id="linkExcelName">.xlsx</span>
+                <input id="linkExcelInput" type="file" accept=".xlsx,.xls" />
+              </label>
+              <div class="upload-box">
+                <span class="upload-title" data-i18n="linkOptions">Options</span>
+                <label class="small muted" style="display:flex;gap:8px;align-items:center;margin-top:8px"><input id="linkUseAi" type="checkbox" checked /> <span data-i18n="linkUseAi">Use AI (Gemini) for translation / missing name+desc</span></label>
+                <label class="small muted" style="display:flex;gap:8px;align-items:center;margin-top:8px"><span data-i18n="linkLimitLabel">Limit rows (0 = all)</span>
+                  <input id="linkLimit" type="number" min="0" value="20" style="max-width:120px" />
+                </label>
+                <p class="small muted" style="margin-top:8px" data-i18n="linkLimitHint">للتجربة السريعة استخدم 20 صف أولًا.</p>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="linkStartBtn" class="primary" type="button" data-i18n="linkStartBtn">Start link import</button>
+              <button id="linkExportBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadExcel">Download result Excel</button>
+              <button id="linkLogBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadLog">Download log CSV</button>
+              <span id="linkJobStatus" class="muted small"></span>
+            </div>
+            <div style="margin-top:10px">
+              <div class="small muted" id="linkUploadLabel">Upload: 0%</div>
+              <div class="progress-track" style="margin-top:4px"><div id="linkUploadBar" class="progress-fill" style="width:0%"></div></div>
+            </div>
+            <div style="margin-top:10px">
+              <div class="small muted" id="linkProcessLabel">Processing: 0%</div>
+              <div class="progress-track" style="margin-top:4px"><div id="linkJobBar" class="progress-fill" style="width:0%"></div></div>
+            </div>
+            <div class="small muted" id="linkJobMeta" style="margin-top:8px"></div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <section id="page-review" class="page-section">
-        <div class="card">
-          <div class="table-head">
-            <div>
-              <h2 data-i18n="reviewTitle">المراجعة</h2>
-              <span class="muted" data-i18n="reviewHint">اقبل أو ارفض الملاحظات أو صحّح نوعها، وأضف ما فات.</span>
-            </div>
-            <button id="reviewGoldenBtn" class="pill" type="button" data-i18n="saveGolden">حفظ كمرجع</button>
-          </div>
-          <div id="reviewList" class="review-list"></div>
-        </div>
 
-        <div class="card">
-          <h2 data-i18n="addMissed">إضافة ملاحظة فائتة</h2>
-          <form id="missedForm" class="form-grid">
-            <label><span data-i18n="sku">SKU</span><input name="sku" class="pill input" /></label>
-            <label><span data-i18n="field">الحقل</span><input name="field" class="pill input" /></label>
-            <label><span data-i18n="type">النوع</span><select name="type" class="pill select" id="missedType"></select></label>
-            <label><span data-i18n="severity">الخطورة</span>
-              <select name="severity" class="pill select">
-                <option value="high" data-i18n="sevHigh">عالية</option>
-                <option value="medium" data-i18n="sevMed">متوسطة</option>
-                <option value="low" data-i18n="sevLow">منخفضة</option>
-              </select>
-            </label>
-            <label class="wide"><span data-i18n="description">الوصف</span><input name="description" class="pill input" required /></label>
-            <label class="wide"><span data-i18n="evidence">الدليل</span><input name="evidence" class="pill input" /></label>
-            <label class="wide"><span data-i18n="suggestedFix">الحل المقترح</span><input name="suggested_fix" class="pill input" /></label>
-            <button class="primary" type="submit" data-i18n="add">إضافة</button>
-          </form>
-        </div>
-      </section>
+        <section id="page-progress" class="page-section">
+          <div class="card">
+            <div class="table-head">
+              <div>
+                <h2 data-i18n="progressTitle">Review progress</h2>
+                <span class="muted" data-i18n="progressHint">Live updates while images, text and prices are analyzed.</span>
+              </div>
+              <button id="jobResultsBtn" class="primary" type="button" data-i18n="viewResults" disabled>View results</button>
+            </div>
+            <div class="progress-wrap" aria-hidden="true"><div class="progress-bar" id="jobBar"></div></div>
+            <div class="job-grid">
+              <div class="metric"><span data-i18n="jobStatus">Status</span><b id="jobStatus">—</b></div>
+              <div class="metric"><span data-i18n="jobProgress">Progress</span><b id="jobPercent">0%</b></div>
+              <div class="metric"><span data-i18n="findings">Findings</span><b id="jobFindings">—</b></div>
+              <div class="metric"><span data-i18n="jobMessage">Message</span><b id="jobMessage" class="small">—</b></div>
+            </div>
+            <p class="muted small" id="jobTypes"></p>
+          </div>
+        </section>
 
-      <section id="page-evaluate" class="page-section">
-        <div class="card">
-          <div class="table-head">
-            <div>
-              <h2 data-i18n="evaluateTitle">التقييم مقابل المرجع</h2>
-              <span class="muted" data-i18n="evaluateHint">اختر ملف Golden ثم احسب الاستدعاء والدقة.</span>
-            </div>
-            <div class="filters">
-              <select id="goldenSelect" class="pill select"><option data-i18n="goldenFile">ملف المرجع</option></select>
-              <button id="evaluateBtn" class="primary" type="button" data-i18n="runEvaluate">تشغيل التقييم</button>
-            </div>
+        <section id="page-results" class="page-section">
+          <div class="stats" id="statsRow">
+            <div class="card stat"><div class="stat-label" data-i18n="products">Products</div><div class="stat-value" id="statProducts">—</div></div>
+            <div class="card stat"><div class="stat-label" data-i18n="imagesLinked">Linked images</div><div class="stat-value" id="statImages">—</div></div>
+            <div class="card stat"><div class="stat-label" data-i18n="findings">Findings</div><div class="stat-value" id="statFindings">—</div></div>
+            <div class="card stat"><div class="stat-label" data-i18n="fix">Fix</div><div class="stat-value" id="statFix">—</div></div>
+            <div class="card stat"><div class="stat-label" data-i18n="notChecked">Not checked</div><div class="stat-value" id="statNotChecked">—</div></div>
           </div>
-          <div id="evaluateReport" class="report"></div>
-        </div>
-      </section>
 
-      <section id="page-settings" class="page-section">
-        <div class="card">
-          <div class="table-head">
-            <div>
-              <h2 data-i18n="settingsTitle">الإعدادات</h2>
-              <span class="muted" data-i18n="settingsHint">حالة المزوّدين والحدود. المفاتيح مخفية دائماً.</span>
+          <div class="card" id="insightsCard">
+            <div class="table-head">
+              <div>
+                <h2 data-i18n="insights">Patterns to watch</h2>
+                <span class="muted" data-i18n="insightsHint">Low-confidence findings and repeated OTHER descriptions.</span>
+              </div>
+            </div>
+            <div class="insights-grid">
+              <div>
+                <h3 data-i18n="lowConfidence">Low confidence</h3>
+                <p class="muted small" data-i18n="lowConfidenceHint">Not added as findings because confidence is below 50%.</p>
+                <div id="lowConfidenceList" class="pattern-list"></div>
+              </div>
+              <div>
+                <h3 data-i18n="otherPatterns">Repeated OTHER descriptions</h3>
+                <p class="muted small" data-i18n="otherPatternsHint">Repeated patterns that no specific type matched.</p>
+                <div id="otherPatternsList" class="pattern-list"></div>
+              </div>
             </div>
           </div>
-          <div class="settings-grid">
-            <div>
-              <h3 data-i18n="providers">المزوّدون</h3>
-              <table class="mini-table"><thead><tr>
-                <th data-i18n="type">النوع</th><th data-i18n="configured">مُهيّأ</th><th data-i18n="healthy">سليم</th><th data-i18n="circuit">القاطع</th>
-              </tr></thead><tbody id="providerRows"></tbody></table>
+
+          <div class="card table-card">
+            <div class="table-head">
+              <div>
+                <h2 data-i18n="navResults">Results</h2>
+                <span class="muted" id="resultsMeta"></span>
+              </div>
+              <div class="filters">
+                <input id="searchInput" class="pill input" type="search" data-i18n-placeholder="searchPlaceholder" placeholder="Search" />
+                <select id="severityFilter" class="pill select">
+                  <option value="all" data-i18n="allSeverities">All severities</option>
+                  <option value="high" data-i18n="sevHigh">High</option>
+                  <option value="medium" data-i18n="sevMed">Medium</option>
+                  <option value="low" data-i18n="sevLow">Low</option>
+                </select>
+                <select id="typeFilter" class="pill select"><option value="all" data-i18n="allTypes">All types</option></select>
+                <select id="statusFilter" class="pill select">
+                  <option value="all" data-i18n="allStatuses">All statuses</option>
+                  <option value="OK" data-i18n="ok">OK</option>
+                  <option value="Fix" data-i18n="fix">Fix</option>
+                  <option value="Needs review" data-i18n="needsReview">Needs review</option>
+                  <option value="Not checked" data-i18n="notChecked">Not checked</option>
+                </select>
+                <select id="sortSelect" class="pill select">
+                  <option value="severity" data-i18n="sortSeverity">Sort: severity</option>
+                  <option value="sku" data-i18n="sortSku">Sort: SKU</option>
+                </select>
+                <button id="exportBtn" class="pill" type="button" data-i18n="exportExcel">Export Excel</button>
+                <button id="exportAllProductsBtn" class="pill" type="button" data-i18n="exportAllProducts">Export all errors (Excel)</button>
+                <button id="csvBtn" class="pill" type="button" data-i18n="exportCsv">Export CSV</button>
+                <button id="goldenBtn" class="pill" type="button" data-i18n="saveGolden">Save as golden</button>
+              </div>
             </div>
-            <div>
-              <h3 data-i18n="thresholds">الحدود</h3>
-              <pre id="thresholdsBox" class="code"></pre>
+            <div class="results-layout">
+              <div class="table-wrap">
+                <table class="results">
+                  <thead><tr>
+                    <th data-i18n="thSku">SKU</th>
+                    <th data-i18n="thStatus">Status</th>
+                    <th data-i18n="thImage">Image</th>
+                    <th data-i18n="thField">Field</th>
+                    <th data-i18n="thType">Type</th>
+                    <th data-i18n="thSeverity">Severity</th>
+                    <th data-i18n="thDescription">Description</th>
+                    <th data-i18n="thEvidence">Evidence</th>
+                    <th data-i18n="thFix">Suggested fix</th>
+                    <th data-i18n="excelExport">Excel</th>
+                  </tr></thead>
+                  <tbody id="resultsBody">
+                    <tr><td colspan="10" class="empty" data-i18n="noData">No data yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <aside class="preview card" id="previewPanel" hidden>
+                <div class="table-head">
+                  <h3 id="previewTitle">—</h3>
+                  <button class="pill" id="closePreview" type="button" data-i18n="close">Close</button>
+                </div>
+                <div id="previewBody" class="preview-body"></div>
+              </aside>
             </div>
           </div>
-        </div>
-      </section>
-    </main>
+        </section>
+
+        <section id="page-review" class="page-section">
+          <div class="card">
+            <div class="table-head">
+              <div>
+                <h2 data-i18n="reviewTitle">Review</h2>
+                <span class="muted" data-i18n="reviewHint">Accept, reject or correct findings, and add anything missed.</span>
+              </div>
+              <button id="reviewGoldenBtn" class="pill" type="button" data-i18n="saveGolden">Save as golden</button>
+            </div>
+            <div id="reviewList" class="review-list"></div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="addMissed">Add missed finding</h2>
+            <form id="missedForm" class="form-grid">
+              <label><span data-i18n="sku">SKU</span><input name="sku" class="pill input" /></label>
+              <label><span data-i18n="field">Field</span><input name="field" class="pill input" /></label>
+              <label><span data-i18n="type">Type</span><select name="type" class="pill select" id="missedType"></select></label>
+              <label><span data-i18n="severity">Severity</span>
+                <select name="severity" class="pill select">
+                  <option value="high" data-i18n="sevHigh">High</option>
+                  <option value="medium" data-i18n="sevMed">Medium</option>
+                  <option value="low" data-i18n="sevLow">Low</option>
+                </select>
+              </label>
+              <label class="wide"><span data-i18n="description">Description</span><input name="description" class="pill input" required /></label>
+              <label class="wide"><span data-i18n="evidence">Evidence</span><input name="evidence" class="pill input" /></label>
+              <label class="wide"><span data-i18n="suggestedFix">Suggested fix</span><input name="suggested_fix" class="pill input" /></label>
+              <button class="primary" type="submit" data-i18n="add">Add</button>
+            </form>
+          </div>
+        </section>
+
+        <section id="page-evaluate" class="page-section">
+          <div class="card">
+            <div class="table-head">
+              <div>
+                <h2 data-i18n="evaluateTitle">Evaluate against golden</h2>
+                <span class="muted" data-i18n="evaluateHint">Choose a golden file to compute precision and recall.</span>
+              </div>
+              <div class="filters">
+                <select id="goldenSelect" class="pill select"><option data-i18n="goldenFile">Golden file</option></select>
+                <button id="evaluateBtn" class="primary" type="button" data-i18n="runEvaluate">Run evaluation</button>
+              </div>
+            </div>
+            <div id="evaluateReport" class="report"></div>
+          </div>
+        </section>
+
+        <section id="page-settings" class="page-section">
+          <div class="card">
+            <div class="table-head">
+              <div>
+                <h2 data-i18n="settingsTitle">Settings</h2>
+                <span class="muted" data-i18n="settingsHint">Provider status and thresholds. Keys are always masked.</span>
+              </div>
+            </div>
+            <div class="settings-grid">
+              <div>
+                <h3 data-i18n="providers">Providers</h3>
+                <table class="mini-table"><thead><tr>
+                  <th data-i18n="type">Type</th><th data-i18n="configured">Configured</th><th data-i18n="healthy">Healthy</th><th data-i18n="circuit">Circuit breaker</th>
+                </tr></thead><tbody id="providerRows"></tbody></table>
+              </div>
+              <div>
+                <h3 data-i18n="thresholds">Thresholds</h3>
+                <pre id="thresholdsBox" class="code"></pre>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
   <script src="/static/i18n.js"></script>
   <script src="/static/app.js"></script>

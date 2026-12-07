@@ -456,6 +456,11 @@ def llm_json(system: str, payload: dict[str, Any], image_path: str | None = None
     return {"ai": "error", "issues": [], "errors": errors}
 
 
+def llm_generate(system: str, payload: dict[str, Any], image_path: str | None = None, purpose: str = "text") -> dict[str, Any]:
+    """Generic LLM JSON call (extraction/translation). Returns full parsed JSON + ai/provider/errors."""
+    return llm_json(system, payload, image_path=image_path, purpose=purpose)
+
+
 def llm_health() -> dict[str, Any]:
     """Cheap per-provider health check (one call), cached for HEALTH_TTL_S."""
     providers = sorted({*TEXT_CHAIN, *VISION_CHAIN})

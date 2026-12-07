@@ -1,4 +1,4 @@
-const I18N = window.I18N;
+﻿const I18N = window.I18N;
 let TYPES = ["OTHER"];
 const MAPPING_FIELDS = ["sku","name_en","name_ar","desc_en","desc_ar","price","sale_price","has_sale"];
 
@@ -12,7 +12,9 @@ const state = {
   batchData: null,
   mappingData: null,
   jobSource: null,
-  job: null
+  job: null,
+  linkJobId: null,
+  linkJobPoll: null
 };
 
 const $ = (id) => document.getElementById(id);
@@ -80,6 +82,9 @@ function applyI18n() {
   updateFileLabels();
   if (state.batchData) { renderStats(); renderResults(); renderReview(); }
   if (state.mappingData) renderMapping(state.mappingData);
+  updateTopbar();
+  const st = $("status");
+  if (st) syncSidebarStatus(st.textContent || t("statusIdle"));
 }
 
 function setStatus(message, busy) {
@@ -112,8 +117,8 @@ function renderProgress() {
   if (!job) {
     statusEl.textContent = t("noJob");
     $("jobPercent").textContent = "0%";
-    $("jobFindings").textContent = "—";
-    $("jobMessage").textContent = "—";
+    $("jobFindings").textContent = "â€”";
+    $("jobMessage").textContent = "â€”";
     $("jobTypes").textContent = "";
     $("jobResultsBtn").disabled = true;
     return;
@@ -121,12 +126,12 @@ function renderProgress() {
   const pct = Math.max(0, Math.min(100, job.progress || 0));
   statusEl.textContent = jobStatusLabel(job.status);
   $("jobPercent").textContent = pct + "%";
-  $("jobMessage").textContent = job.message || "—";
+  $("jobMessage").textContent = job.message || "â€”";
   const result = job.result || {};
-  $("jobFindings").textContent = result.findings_count != null ? result.findings_count : "—";
+  $("jobFindings").textContent = result.findings_count != null ? result.findings_count : "â€”";
   const types = result.by_type || {};
   $("jobTypes").textContent = Object.keys(types).length
-    ? Object.entries(types).map(([k, v]) => `${k}: ${v}`).join(" · ")
+    ? Object.entries(types).map(([k, v]) => `${k}: ${v}`).join(" Â· ")
     : "";
   $("jobResultsBtn").disabled = !(state.batchId && job.status === "done");
 }
@@ -219,8 +224,9 @@ async function uploadBatch() {
     state.batchId = data.batch_id;
     state.batchData = null;
     state.mappingData = data;
+    updateTopbar();
     $("analyzeBtn").disabled = false;
-    $("batchInfo").textContent = `${t("batch")} #${state.batchId} — ${data.total_products ?? 0} ${t("products")} — ${data.images_received ?? 0} ${t("images")}`;
+    $("batchInfo").textContent = `${t("batch")} #${state.batchId} â€” ${data.total_products ?? 0} ${t("products")} â€” ${data.images_received ?? 0} ${t("images")}`;
     renderMapping(data);
     $("mappingCard").hidden = false;
     setStatus(`${t("statusIdle")} (#${state.batchId})`);
@@ -248,10 +254,10 @@ function renderMapping(data) {
   const sample = data.sample || [];
   $("mappingSample").innerHTML = sample.length
     ? sample.map((p) => `<tr>
-        <td class="mono">${esc(p.sku || "—")}</td>
-        <td>${esc(p.name_en || "—")}</td>
-        <td>${esc(p.name_ar || "—")}</td>
-        <td>${esc(p.price ?? "—")}</td>
+        <td class="mono">${esc(p.sku || "â€”")}</td>
+        <td>${esc(p.name_en || "â€”")}</td>
+        <td>${esc(p.name_ar || "â€”")}</td>
+        <td>${esc(p.price ?? "â€”")}</td>
       </tr>`).join("")
     : `<tr><td colspan="4" class="empty">${esc(t("noData"))}</td></tr>`;
 }
@@ -373,7 +379,7 @@ async function loadBatch() {
   populateFilters();
   renderResults();
   renderReview();
-  $("batchInfo").textContent = `${t("batch")} #${state.batchId} — ${(data.batch && data.batch.excel_name) || ""}`;
+  $("batchInfo").textContent = `${t("batch")} #${state.batchId} â€” ${(data.batch && data.batch.excel_name) || ""}`;
 }
 
 function productFor(finding) {
@@ -427,7 +433,7 @@ function renderInsights() {
     ? low.map((f) => `<div class="pattern-item">
         <div class="row"><span class="mono">${esc(f.sku || "ALL")}</span>
           ${badge(f.type || "OTHER", "st-needs")}
-          <span class="muted small">${esc(f.field || "—")} · ${esc(t("confidence"))} ${Math.round((f.confidence || 0) * 100)}%</span></div>
+          <span class="muted small">${esc(f.field || "â€”")} Â· ${esc(t("confidence"))} ${Math.round((f.confidence || 0) * 100)}%</span></div>
         <div class="small">${esc(f.description || "")}</div>
         ${f.evidence ? `<div class="muted small">${esc(f.evidence)}</div>` : ""}
       </div>`).join("")
@@ -499,19 +505,19 @@ function renderResults() {
       ? `<button class="preview-btn" type="button" data-preview="${esc(p.id)}" data-finding="${esc(f.id)}" aria-label="${esc(t("preview"))}">
            <img class="thumb" loading="lazy" src="/api/batches/${esc(state.batchId)}/products/${esc(p.id)}/image/0" alt="${esc(name)}" />
          </button>`
-      : "—";
+      : "â€”";
     const st = p.status || "OK";
     return `<tr>
-      <td class="mono">${esc(f.sku || p.sku || "—")}<div class="muted small">${esc(name)}</div></td>
+      <td class="mono">${esc(f.sku || p.sku || "â€”")}<div class="muted small">${esc(name)}</div></td>
       <td>${badge(statusLabel(st), "st-" + statusClass(st))}</td>
       <td>${imageCell}</td>
-      <td class="mono">${esc(f.field || "—")}</td>
+      <td class="mono">${esc(f.field || "â€”")}</td>
       <td class="mono">${esc(f.type)}</td>
       <td>${badge(severityLabel(f.severity), "sev-" + esc(f.severity))}</td>
       <td>${esc(f.description || "")}</td>
       <td class="muted">${esc(f.evidence || "")}</td>
       <td class="muted">${esc(f.suggested_fix || "")}</td>
-      <td>${p.id ? `<a class="pill export-mini" href="/api/batches/${esc(state.batchId)}/products/${esc(p.id)}/export" download title="${esc(t("exportProduct"))}">Excel</a>` : "—"}</td>
+      <td>${p.id ? `<a class="pill export-mini" href="/api/batches/${esc(state.batchId)}/products/${esc(p.id)}/export" download title="${esc(t("exportProduct"))}">Excel</a>` : "â€”"}</td>
     </tr>`;
   }).join("");
 }
@@ -714,11 +720,11 @@ async function loadSettings() {
       const ok = h.ok === true;
       const circuit = (data.circuits || {})[kind];
       const circuitText = circuit
-        ? `${circuit.failures ?? 0}${circuit.open ? " · " + (circuit.retry_in_s ?? 0) + "s" : ""}`
-        : "—";
+        ? `${circuit.failures ?? 0}${circuit.open ? " Â· " + (circuit.retry_in_s ?? 0) + "s" : ""}`
+        : "â€”";
       return `<tr><td>${esc(t(kind + "Provider"))}</td>
-        <td>${configured ? "✓" : "—"}</td>
-        <td>${ok ? badge(t("healthy"), "st-ok") : "—"}</td>
+        <td>${configured ? "âœ“" : "â€”"}</td>
+        <td>${ok ? badge(t("healthy"), "st-ok") : "â€”"}</td>
         <td class="mono small">${esc(circuitText)}</td></tr>`;
     }).join("");
     $("providerRows").innerHTML = rows;
@@ -738,7 +744,7 @@ async function loadRecent() {
     box.setAttribute("aria-busy", "false");
     box.innerHTML = rows.length
       ? rows.map((b) => `<div class="recent-item">
-          <div><b>#${b.id}</b> ${esc(b.excel_name || "")} <span class="muted small">${esc(b.created_at || "")} — ${b.products} ${esc(t("products"))} — ${b.findings} ${esc(t("findings"))}</span></div>
+          <div><b>#${b.id}</b> ${esc(b.excel_name || "")} <span class="muted small">${esc(b.created_at || "")} â€” ${b.products} ${esc(t("products"))} â€” ${b.findings} ${esc(t("findings"))}</span></div>
           <button class="pill" type="button" data-open="${b.id}">${esc(t("loadBatch"))}</button>
         </div>`).join("")
       : `<p class="muted">${esc(t("noData"))}</p>`;
@@ -748,10 +754,37 @@ async function loadRecent() {
   }
 }
 
+function setSidebar(open) {
+  document.body.classList.toggle("sidebar-open", !!open);
+  const btn = $("menuBtn");
+  if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function updateTopbar() {
+  const title = $("pageTitle");
+  const eyebrow = $("pageEyebrow");
+  const subtitle = $("pageSubtitle");
+  const pageKey = { upload: "navUpload", "link-import": "navLinkImport", progress: "navProgress", results: "navResults", review: "navReview", evaluate: "navEvaluate", settings: "navSettings" }[state.page] || "navUpload";
+  const subKey = { upload: "heroBody", "link-import": "linkImportHint", progress: "progressHint", results: "insightsHint", review: "reviewHint", evaluate: "evaluateHint", settings: "settingsHint" }[state.page] || "heroBody";
+  if (title) title.textContent = t(pageKey);
+  if (eyebrow) eyebrow.textContent = t("eyebrow");
+  if (subtitle) subtitle.textContent = t(subKey);
+  const chip = $("topbarBatchValue");
+  if (chip) chip.textContent = state.batchId ? `#${state.batchId}` : "â€”";
+}
+
+function syncSidebarStatus(message) {
+  const el = $("sidebarStatus");
+  if (el) el.textContent = message;
+}
+
 function showPage(page) {
   state.page = page;
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
   document.querySelectorAll(".page-section").forEach((s) => s.classList.toggle("active", s.id === "page-" + page));
+  try { if (location.hash !== '#' + page) history.replaceState(null, '', '#' + page); } catch {}
+  updateTopbar();
+  setSidebar(false);
   if (page === "results" || page === "review") {
     if (state.batchId && !state.batchData) loadBatch().catch(() => toast(t("statusError"), "error"));
   }
@@ -761,6 +794,142 @@ function showPage(page) {
   if (page === "upload") loadRecent();
 }
 
+
+function setLinkUploadProgress(pct, label) {
+  const bar = $("linkUploadBar");
+  const txt = $("linkUploadLabel");
+  if (bar) bar.style.width = Math.max(0, Math.min(100, pct)) + "%";
+  if (txt) txt.textContent = label || `Upload: ${Math.round(pct)}%`;
+}
+
+function setLinkProcessProgress(pct, label) {
+  const bar = $("linkJobBar");
+  const txt = $("linkProcessLabel");
+  if (bar) bar.style.width = Math.max(0, Math.min(100, pct)) + "%";
+  if (txt) txt.textContent = label || `Processing: ${Math.round(pct)}%`;
+}
+
+async function downloadLinkJobFile(kind) {
+  if (!state.linkJobId) return;
+  const url = kind === 'log' ? `/api/link-jobs/${state.linkJobId}/log` : `/api/link-jobs/${state.linkJobId}/export`;
+  const btn = kind === 'log' ? $("linkLogBtn") : $("linkExportBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || 'Download failed');
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('content-disposition') || '';
+    const m = cd.match(/filename="?([^";]+)"?/i);
+    const fallback = kind === 'log' ? `link_import_${state.linkJobId}_log.csv` : `link_import_${state.linkJobId}.xlsx`;
+    const name = m ? m[1] : fallback;
+    const a = document.createElement('a');
+    const obj = URL.createObjectURL(blob);
+    a.href = obj;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(obj), 1000);
+  } catch (err) {
+    toast(err.message || 'Download failed', 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function uploadLinkJobFile(file, limit, useAi) {
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("excel", file);
+    fd.append("limit", String(limit));
+    fd.append("use_ai", useAi ? "true" : "false");
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/link-jobs");
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const pct = (e.loaded / e.total) * 100;
+        setLinkUploadProgress(pct, `Upload: ${pct.toFixed(0)}% (${Math.round(e.loaded/1024)} KB / ${Math.round(e.total/1024)} KB)`);
+      } else {
+        setLinkUploadProgress(50, 'Upload: ...');
+      }
+    };
+    xhr.onerror = () => reject(new Error("Upload failed"));
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else reject(new Error(data.detail || "Link job failed"));
+    };
+    xhr.send(fd);
+  });
+}
+
+async function startLinkJob() {
+  const input = $("linkExcelInput");
+  const file = input && input.files ? input.files[0] : null;
+  if (!file) { toast(t("noExcel"), "error"); return; }
+  const btn = $("linkStartBtn");
+  if (btn) btn.disabled = true;
+  setStatus("Link import: uploading...");
+  setLinkUploadProgress(0, 'Upload: 0%');
+  setLinkProcessProgress(0, 'Processing: 0%');
+  $("linkJobMeta").textContent = '';
+  $("linkExportBtn").classList.add("hidden");
+  $("linkLogBtn").classList.add("hidden");
+  try {
+    const limit = Number(($("linkLimit") && $("linkLimit").value) || 0);
+    const useAi = $("linkUseAi") && $("linkUseAi").checked;
+    const data = await uploadLinkJobFile(file, limit, useAi);
+    setLinkUploadProgress(100, 'Upload: 100%');
+    state.linkJobId = data.job_id;
+    $("linkJobStatus").textContent = `Job #${data.job_id} queued`;
+    $("linkJobMeta").textContent = `Rows: ${data.total_rows || 0} (limit=${data.limit ?? 0}, ai=${data.use_ai ? 'on' : 'off'})`;
+    if (state.linkJobPoll) clearInterval(state.linkJobPoll);
+    await pollLinkJob();
+    state.linkJobPoll = setInterval(pollLinkJob, 1500);
+  } catch (err) {
+    toast(err.message || "Link import failed", "error");
+    setStatus(t("statusError"));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function pollLinkJob() {
+  if (!state.linkJobId) return;
+  try {
+    const res = await fetch(`/api/link-jobs/${state.linkJobId}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Failed to load link job");
+    const summary = data.summary || {};
+    const total = Number(summary.total_rows || data.row_count || 0);
+    const processed = Number(summary.processed || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (data.status === "done" ? 100 : 0);
+    setLinkProcessProgress(pct, `Processing: ${pct}% (${processed}/${total || '?'})`);
+    $("linkJobStatus").textContent = `Job #${data.id} - ${data.status} (${processed}/${total})`;
+    const parts = [`ok: ${summary.ok ?? 0}`, `errors: ${summary.errors ?? 0}`];
+    if (summary.output_xlsx) parts.push("Excel ready");
+    $("linkJobMeta").textContent = parts.join(" | ");
+    if (data.status === "done") {
+      if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+      setLinkProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
+      $("linkExportBtn").classList.remove("hidden");
+      $("linkLogBtn").classList.remove("hidden");
+      $("linkExportBtn").onclick = () => downloadLinkJobFile('excel');
+      $("linkLogBtn").onclick = () => downloadLinkJobFile('log');
+      setStatus("Link import done.");
+      toast("Link import done", "success");
+    } else if (data.status === "error") {
+      if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+      setStatus(t("statusError"));
+    }
+  } catch (err) {
+    console.warn(err);
+  }
+}
 function wire() {
   $("langBtn").addEventListener("click", () => { state.lang = state.lang === "ar" ? "en" : "ar"; applyI18n(); });
   $("themeBtn").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; applyI18n(); });
@@ -782,6 +951,14 @@ function wire() {
 
   $("uploadBtn").addEventListener("click", uploadBatch);
   $("analyzeBtn").addEventListener("click", runAnalyze);
+
+  const linkInput = $("linkExcelInput");
+  if (linkInput) linkInput.addEventListener("change", (e) => {
+    const f = e.target.files && e.target.files[0];
+    $("linkExcelName").textContent = f ? f.name : ".xlsx";
+  });
+  const linkBtn = $("linkStartBtn");
+  if (linkBtn) linkBtn.addEventListener("click", startLinkJob);
   $("confirmMappingBtn").addEventListener("click", confirmMapping);
   $("exportBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/export`));
   $("exportAllProductsBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/products/export`));
@@ -837,15 +1014,24 @@ function wire() {
       showPage("results");
     } catch (err) { toast(err.message, "error"); }
   });
+
+  const menu = $("menuBtn");
+  if (menu) menu.addEventListener("click", () => setSidebar(!document.body.classList.contains("sidebar-open")));
+  const overlay = $("sidebarOverlay");
+  if (overlay) overlay.addEventListener("click", () => setSidebar(false));
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") setSidebar(false); });
 }
 
 const typesReady = loadTypes();
 wire();
 typesReady.then(populateMissedTypes);
 applyI18n();
+const initialPage = (location.hash || '').replace('#','');
+if (initialPage && document.getElementById('page-' + initialPage)) showPage(initialPage);
 loadRecent();
 
 fetch("/api/health")
   .then((r) => r.json())
   .then(() => setStatus(t("statusIdle")))
   .catch(() => setStatus(t("statusError")));
+

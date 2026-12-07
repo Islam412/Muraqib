@@ -274,3 +274,141 @@ summary { cursor: pointer; font-weight: 600; }
 
 .export-mini { display: inline-block; padding: .28rem .65rem; font-size: .78rem; white-space: nowrap; text-decoration: none; }
 .export-mini:hover { text-decoration: none; border-color: var(--primary); }
+/* Dashboard layout (sidebar + topbar) */
+.app-shell {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  min-height: 100vh;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 14px;
+  background: var(--canvas);
+  border-inline-end: 1px solid var(--hairline);
+  z-index: 30;
+}
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px 10px;
+  border-bottom: 1px solid var(--divider);
+}
+.brand-text .brand-name { font-weight: 700; font-size: 1.2rem; color: var(--ink); line-height: 1.1; }
+.brand-text .brand-sub { color: var(--muted); font-size: .76rem; margin-top: 2px; }
+
+.sidebar-section-label {
+  padding: 4px 10px 0;
+  color: var(--muted);
+  font-size: .72rem;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.sidebar-nav { display: flex; flex-direction: column; gap: 4px; }
+.sidebar-nav .tab {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-strong);
+  padding: .7rem .85rem;
+  border-radius: 12px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: .96rem;
+  text-align: start;
+}
+.sidebar-nav .tab:hover { background: var(--parchment); color: var(--ink); }
+.sidebar-nav .tab.active {
+  background: var(--parchment);
+  color: var(--ink);
+  border-color: var(--hairline);
+  font-weight: 600;
+}
+.sidebar-nav .tab.active .tab-icon { color: var(--primary); }
+.tab-icon { display: inline-grid; place-items: center; width: 20px; height: 20px; flex: 0 0 20px; color: var(--muted); }
+.tab-label { min-width: 0; }
+
+.sidebar-foot {
+  margin-top: auto;
+  display: grid;
+  gap: 12px;
+  padding: 12px 8px 4px;
+  border-top: 1px solid var(--divider);
+}
+.sidebar-meta { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.meta-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: 0 0 8px; }
+.sidebar-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.main-wrap { min-width: 0; padding: 20px clamp(14px, 2.5vw, 28px) 56px; }
+
+.main-topbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+  padding: 4px 2px 18px;
+  border-bottom: 1px solid var(--hairline);
+}
+.main-topbar-left { display: flex; align-items: flex-start; gap: 14px; min-width: 0; }
+.page-title { margin: 0; font-size: clamp(1.5rem, 2.4vw, 2rem); }
+.page-subtitle { margin: .25rem 0 0; max-width: 760px; }
+.menu-btn { display: none; padding: .55rem .7rem; line-height: 0; }
+
+.batch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: .55rem .9rem;
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: var(--pill);
+  color: var(--muted);
+  font-size: .86rem;
+}
+.batch-chip-value { color: var(--ink); font-weight: 600; }
+
+.sidebar-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,.28);
+  z-index: 25;
+}
+
+@media (max-width: 980px) {
+  .app-shell { grid-template-columns: 1fr; }
+  .sidebar {
+    position: fixed;
+    inset-block: 0;
+    inset-inline-start: 0;
+    width: min(300px, calc(100vw - 24px));
+    height: auto;
+    transform: translateX(-105%);
+    transition: transform .2s ease;
+    box-shadow: none;
+  }
+  [dir="rtl"] .sidebar { transform: translateX(105%); }
+  body.sidebar-open .sidebar { transform: translateX(0); box-shadow: 0 12px 40px rgba(0,0,0,.12); }
+  body.sidebar-open .sidebar-overlay { display: block; }
+  .menu-btn { display: inline-flex; align-items: center; justify-content: center; }
+  .main-wrap { padding-top: 14px; }
+}
+@media (max-width: 733px) {
+  .main-topbar { margin-bottom: 14px; padding-bottom: 14px; }
+  .batch-chip { width: 100%; justify-content: space-between; }
+}
