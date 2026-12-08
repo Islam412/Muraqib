@@ -9,12 +9,14 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from html import unescape
+from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from openpyxl import Workbook, load_workbook
+from PIL import Image, ImageOps
 
 from .db import cache_get, cache_set, get_conn, init_db, link_job_create, link_job_update, link_row_upsert, q, q1, utc_now
 from .free_translate import clean_name as _clean_free_name, translate_name as _translate_name
@@ -60,6 +62,39 @@ def _row_concurrency() -> int:
 
 def _host_failure_limit() -> int:
     return int(_cfg_num("LINK_HOST_FAILURES", 2, 1))
+
+
+_WESERV_BASE = "https://images.weserv.nl/"
+
+
+def _image_proxy() -> str:
+    """Image proxy base URL used as a fallback when a host blocks direct fetches.
+
+    Defaults to images.weserv.nl (free, keyless). Set ``LINK_IMAGE_PROXY=off`` to
+    disable, or point it at another weserv-compatible endpoint.
+    """
+    raw = (os.environ.get("LINK_IMAGE_PROXY") or _WESERV_BASE).strip()
+    if raw.lower() in ("0", "off", "none", "false", "no"):
+        return ""
+    return raw
+
+
+def _proxy_url(url: str) -> str:
+    base = _image_proxy()
+    if not base:
+        return url
+    target = url.split("://", 1)[-1]
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}url={quote(target, safe='')}"
+
+
+def _image_process_enabled() -> bool:
+    raw = (os.environ.get("LINK_IMAGE_PROCESS") or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _image_max_dim() -> int:
+    return int(_cfg_num("LINK_IMAGE_MAX_DIM", 1600, 0))
 
 
 # ---------------------------------------------------------------------------
@@ -494,6 +529,42 @@ def _guess_ext(content_type: str | None, url: str) -> str:
     return ".jpg"
 
 
+def _process_image_bytes(content: bytes, ext: str) -> tuple[bytes | None, str]:
+    """Validate and normalise downloaded image bytes.
+
+    Returns ``(bytes, ext)`` on success, or ``(None, ext)`` when the payload is
+    not a readable image. Processing (EXIF orientation, optional downscale,
+    re-encode to jpg/png) is best-effort; on any error the original bytes are
+    kept so a valid image is never lost. Disable with ``LINK_IMAGE_PROCESS=0``.
+    """
+    if not content:
+        return None, ext
+    try:
+        with Image.open(BytesIO(content)) as im:
+            im.load()
+            if getattr(im, "is_animated", False):
+                return content, ext
+            if not _image_process_enabled():
+                return content, ext
+            im = ImageOps.exif_transpose(im)
+            max_dim = _image_max_dim()
+            if max_dim and max(im.size) > max_dim:
+                im.thumbnail((max_dim, max_dim), Image.LANCZOS)
+            has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+            buf = BytesIO()
+            if has_alpha:
+                if im.mode not in ("RGBA", "LA"):
+                    im = im.convert("RGBA")
+                im.save(buf, format="PNG", optimize=True)
+                return buf.getvalue(), ".png"
+            if im.mode not in ("RGB", "L"):
+                im = im.convert("RGB")
+            im.save(buf, format="JPEG", quality=85, optimize=True)
+            return buf.getvalue(), ".jpg"
+    except Exception:
+        return None, ext
+
+
 def download_images(urls: list[str], dest_dir: Path, sku: str, max_images: int | None = None) -> list[dict[str, Any]]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     limit = max_images or _max_images()
@@ -512,15 +583,24 @@ def download_images(urls: list[str], dest_dir: Path, sku: str, max_images: int |
         return []
 
     def _one(url: str) -> tuple[str, bytes, str] | None:
-        for _attempt in range(2):
-            try:
-                resp = _fetch(url, timeout=_image_timeout())
+        candidates = [url]
+        proxy = _proxy_url(url)
+        if proxy != url:
+            candidates.append(proxy)
+        for cand in candidates:
+            for _attempt in range(2):
+                try:
+                    resp = _fetch(cand, timeout=_image_timeout())
+                except Exception:
+                    continue
                 content = resp.content or b""
                 if len(content) < 200:
-                    return None
-                return url, content, _guess_ext(resp.headers.get("content-type"), url)
-            except Exception:
-                continue
+                    continue
+                ext = _guess_ext(resp.headers.get("content-type"), cand)
+                processed, out_ext = _process_image_bytes(content, ext)
+                if processed:
+                    return url, processed, out_ext
+                break  # payload was not an image -> try the proxy
         return None
 
     # Images are independent requests -> fetch them in parallel.

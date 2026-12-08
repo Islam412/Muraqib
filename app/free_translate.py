@@ -1,14 +1,20 @@
-"""Keyless machine translation over HTTP (no model download, no API key).
+"""Keyless machine translation (no model download, no API key).
 
-Two public endpoints are used, in order:
+Providers are tried in order (each is best-effort, and a failure falls through to
+the next):
 
 1. ``clients5.google.com/translate_a/t?client=dict-chrome-ex`` -- the endpoint
    the Chrome translation extension uses. Fast and unauthenticated.
-2. ``api.mymemory.translated.net`` -- a fallback with a small anonymous quota.
+2. ``deep_translator.MyMemoryTranslator`` -- the ``deep-translator`` package
+   (MyMemory backend, works with no key).
+3. ``api.mymemory.translated.net`` -- the raw MyMemory HTTP endpoint.
+4. ``deep_translator.GoogleTranslator`` -- the ``deep-translator`` package
+   (Google backend), throttled because Google allows only a few requests/sec.
 
-Both are best-effort: a failure returns ``None`` and the caller decides what to
-do (fall back to the LLM chain, or leave the field empty). Results are cached in
-memory so repeated product names across rows cost a single request.
+A failure returns ``None`` and the caller decides what to do (fall back to the
+LLM chain, or leave the field empty). Results are cached in memory so repeated
+product names across rows cost a single request. Google-style providers are
+globally rate-limited so parallel rows never trip ``TooManyRequests``.
 
 Disable everything with ``FREE_TRANSLATE=0``.
 """
@@ -22,6 +28,16 @@ import time
 from typing import Any
 
 import httpx
+
+try:  # optional dependency: pip install deep-translator
+    from deep_translator import GoogleTranslator as _DTGoogle
+    from deep_translator import MyMemoryTranslator as _DTMyMemory
+
+    _HAS_DEEP_TRANSLATOR = True
+except Exception:  # pragma: no cover - package simply not installed
+    _DTGoogle = None  # type: ignore[assignment]
+    _DTMyMemory = None  # type: ignore[assignment]
+    _HAS_DEEP_TRANSLATOR = False
 
 DEFAULT_TIMEOUT = 20.0
 CACHE_LIMIT = 50_000
@@ -47,6 +63,22 @@ _LANG_CODE = {
     "english": "en",
     "ar-en": "en",
 }
+
+# deep-translator backends want language names, not 2-letter codes.
+_DT_LANG = {
+    "ar": "arabic",
+    "en": "english",
+    "fr": "french",
+    "de": "german",
+    "es": "spanish",
+    "it": "italian",
+    "tr": "turkish",
+}
+
+# Google throttles callers (~5 req/s); keep a global minimum gap between Google
+# calls so parallel Link Import rows do not all get TooManyRequests at once.
+_google_lock = threading.Lock()
+_google_last = 0.0
 
 
 def _enabled() -> bool:
@@ -115,7 +147,48 @@ def _record(ok: bool) -> None:
             _cooldown_until = time.time() + _cooldown()
 
 
+def _min_interval() -> float:
+    raw = (os.environ.get("FREE_TRANSLATE_MIN_INTERVAL") or "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else 0.22
+    except ValueError:
+        return 0.22
+
+
+def _throttle_google() -> None:
+    """Space out Google calls to stay under the ~5 req/s anonymous limit."""
+    global _google_last
+    gap = _min_interval()
+    if gap <= 0:
+        return
+    with _google_lock:
+        wait = _google_last + gap - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _google_last = time.time()
+
+
+def _dt_lang(code: str) -> str:
+    return _DT_LANG.get(code, code)
+
+
+def _dt_mymemory(text: str, source: str, target: str, timeout: float) -> str | None:
+    if not _HAS_DEEP_TRANSLATOR or _DTMyMemory is None:
+        return None
+    out = _DTMyMemory(source=_dt_lang(source), target=_dt_lang(target)).translate(text)
+    return (out or "").strip() or None
+
+
+def _dt_google(text: str, source: str, target: str, timeout: float) -> str | None:
+    if not _HAS_DEEP_TRANSLATOR or _DTGoogle is None:
+        return None
+    _throttle_google()
+    out = _DTGoogle(source=source, target=target).translate(text)
+    return (out or "").strip() or None
+
+
 def _google(text: str, source: str, target: str, timeout: float) -> str | None:
+    _throttle_google()
     params = {"client": "dict-chrome-ex", "sl": source, "tl": target, "q": text}
     with _configured_http() as client:
         resp = client.get(_GOOGLE_URL, params=params, timeout=timeout)
@@ -173,7 +246,7 @@ def translate_text(text: str, source: str, target: str, timeout: float | None = 
         return cached
 
     timeout = timeout or float((os.environ.get("FREE_TRANSLATE_TIMEOUT") or "").strip() or DEFAULT_TIMEOUT)
-    for fn in (_google, _mymemory):
+    for fn in (_google, _dt_mymemory, _mymemory, _dt_google):
         try:
             out = fn(text, source, target, timeout)
         except Exception:
@@ -220,4 +293,11 @@ def health() -> dict[str, Any]:
         "ok": _enabled() and cooling <= 0,
         "cooldown_s": int(cooling),
         "cache_entries": len(_cache),
+        "deep_translator": _HAS_DEEP_TRANSLATOR,
+        "providers": [p for p in (
+            "google_http",
+            "mymemory_deep_translator" if _HAS_DEEP_TRANSLATOR else None,
+            "mymemory_http",
+            "google_deep_translator" if _HAS_DEEP_TRANSLATOR else None,
+        ) if p],
     }

@@ -40,15 +40,24 @@
       مقيّد: 425s → 3.5s (بدون AI) / 12.3s (بـ AI) على 20 صف.
 - **Custom OpenAI-compatible provider** (`CUSTOM_LLM_*`) — Ollama/LM Studio/Mistral/Cerebras.
 - **ترجمة مجانية بدون مفتاح** (`app/free_translate.py`) + fallback vision→text في الـ providers.
+- **ترجمة بمكتبة `deep-translator`** (2026-12-08): سلسلة layered — HTTP Google →
+  `deep-translator` MyMemory → HTTP MyMemory → `deep-translator` Google، مع throttle
+  عام (0.22s) لتجنّب rate-limit. المكتبة اختيارية (import محمي) فالتطبيق بيشتغل بدونها.
+- **سحب/معالجة الصور** (2026-12-08): fallback عبر **images.weserv.nl** (مجاني/بدون مفتاح)
+  لسحب الصور من الهوستات المتعطلة + معالجة Pillow (EXIF rotate, تصغير اختياري، تحويل
+  jpg/png مع الحفاظ على الشفافية). يتحكم فيها `LINK_IMAGE_PROXY` / `LINK_IMAGE_PROCESS`
+  / `LINK_IMAGE_MAX_DIM`. متحقق live (تنزيل صورة + weserv 200).
 
 ---
 
 ## التحقق الحالي (Verification)
-- `pytest -q` → **28 passed** (آخر تشغيل 2026-12-08).
+- `pytest -q` → **39 passed** (آخر تشغيل 2026-12-08، بعد إضافة `deep-translator` + الصور).
 - `python -m app.selftest` → كان `22/22 PASS` + `ACCEPTANCE CHECKLIST: PASS`.
 - Scabali: 28 منتج، 28 اسم عربي، 23 صورة، 5 بدون، 0 orphans، أسعار رقمية.
 - Golden Scabali: recall 1.0، precision ~0.35 (tp/fp/fn = 23/42/0).
 - Cosmo1155: header row 500، 655 منتج، SKUs ممتلئة، الفحص بدون مفاتيح يكتمل.
+- ترجمة live: en→ar و ar→en ناجحة عبر السلسلة الجديدة.
+- صور live: تنزيل صورة حقيقية + weserv proxy (200، image/png) ناجح.
 
 ---
 
@@ -60,8 +69,18 @@
 3. **اختبار الـ custom provider لايف:** متحقق منه فقط على fake endpoint، لسه على
    Mistral/Cerebras/Ollama الحقيقي.
 4. **قياس زمن/تكلفة Cosmo** (655 منتج + 1153 صورة) بصور ومفاتيح حقيقية.
-5. **commits معلّقة:** `app/link_import.py` و`app/providers.py` فيهم تغييرات شغّالة
-   **لسه مش متعمولها commit**، ومجلدات `data/link_jobs/` artifacts مش نضيفة.
+5. **commits معلّقة:** تغييرات شغّالة **لسه مش متعمولها commit** في `app/link_import.py`،
+   `app/providers.py`، `app/free_translate.py`، `requirements.txt`، `.env.example`،
+   `tests/test_translate_images.py` (وغيرها)، ومجلدات `data/link_jobs/` artifacts مش نضيفة.
+
+### منجز — الترجمة + سحب/معالجة الصور (2026-12-08)
+- **الترجمة:** اتعملت بمكتبة **`deep-translator`** (أضيفت لـ `requirements.txt`) كطبقة
+  إضافية: HTTP Google → dt MyMemory → HTTP MyMemory → dt Google (throttled). لو
+  المكتبة مش متسطّبة، الكود بيرجع تلقائيًا للـ HTTP endpoints القديمة.
+- **الصور:** **سكربت Python** (httpx + Pillow) + **خدمة مجانية** (images.weserv.nl) كـ
+  fallback للسحب، مع معالجة Pillow (EXIF/تصغير/تحويل) والتحقق إن الـ payload صورة فعلية.
+- الملفات: `app/free_translate.py`، `app/link_import.py`، `requirements.txt`،
+  `.env.example`، `tests/test_translate_images.py`.
 
 ---
 
@@ -100,3 +119,25 @@
 - **2026-12-08 — تثبيت القاعدة:** تأكيد أن `opencode.json` صالح (JSON سليم) وأن
   `AGENTS.md` + `opencode.json` يشيرون لـ `STATUS.md`. القاعدة سارية: **كل خطوة =
   تحديث فوري لهذا الملف** (Changelog + «اللي فاضل»). — الملفات: `STATUS.md`.
+- **2026-12-08 — اتجاه جديد (خطة):** تحديث الحالة بخطة المستخدم: الترجمة تتعمل بـ
+  **package Python**، وسحب/معالجة الصور عبر **سكربت Python أو خدمة مجانية**. لسه
+  بانتظار تأكيد اختيار المكتبة/الخدمة قبل التنفيذ (بدأت بقسم «خطة قادمة»). — الملفات:
+  `STATUS.md`.
+- **2026-12-08 — تثبيت `deep-translator`:** `pip install deep-translator==1.11.4` في
+  `.venv` (+ requests/bs4/urllib3/charset-normalizer/soupsieve)؛ اختبار live: MyMemory
+  يعمل، Google HTTP يعمل، DT Google بيرجّع TooManyRequests (لهذا في throttle). — الملفات:
+  `requirements.txt`.
+- **2026-12-08 — طبقة الترجمة:** `app/free_translate.py` بقى سلسلة layered (HTTP Google →
+  dt MyMemory → HTTP MyMemory → dt Google) + throttle عام 0.22s + import محمي +
+  `health()` بيعرض المزوّدين. اختُبر live en↔ar. — الملفات: `app/free_translate.py`.
+- **2026-12-08 — سحب/معالجة الصور:** `app/link_import.py` أضاف weserv proxy fallback
+  (`_proxy_url`/`_image_proxy`)، معالجة Pillow (`_process_image_bytes`: EXIF، تصغير،
+  تحويل jpg/png، رفض غير الصور)، وإعدادات `LINK_IMAGE_*`. اختُبر live: تنزيل صورة +
+  weserv 200 + المعالجة. — الملفات: `app/link_import.py`، `.env.example`.
+- **2026-12-08 — اختبارات:** إضافة `tests/test_translate_images.py` (11 اختبار: ترجمة
+  layered/cache/fail + معالجة صور + proxy fallback). `pytest -q` → **39 passed**. —
+  الملفات: `tests/test_translate_images.py`.
+- **2026-12-08 — بدء اختبار ميداني:** المستخدم طلب تيست المشروع على ملفات
+  `/home/islam/Documents/test-file-Muraqib` (برة: `Link Import.xlsx`؛ جوه مجلد
+  `Scabali Storeee`: `Scabali Store.xlsx` + مجلد `photo/`). جاري الفحص والتشغيل
+  وإصلاح أي أخطاء. — الملفات: `STATUS.md`.

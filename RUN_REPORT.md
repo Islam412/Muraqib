@@ -177,3 +177,32 @@ calls remain unverified (keys leaked earlier must be rotated).
   `provider=custom` and wrote `name_en`/`desc_ar`/`desc_en` for 3/3 rows, i.e. the
   empty-description symptom is fixed once any AI key or local endpoint is set.
 - Tests: `pytest` 27 passed, 1 skipped; `py_compile app/providers.py` OK.
+
+## Keyless translation + image proxy/processing (2026-12-08)
+
+### Translation (deep-translator)
+- `app/free_translate.py` - translation is now a layered chain: HTTP Google
+  (`clients5`) -> `deep_translator.MyMemoryTranslator` -> HTTP MyMemory ->
+  `deep_translator.GoogleTranslator`. Google calls share a global throttle
+  (`FREE_TRANSLATE_MIN_INTERVAL`, default 0.22s) so parallel Link Import rows do
+  not trip `TooManyRequests`. `deep-translator` is imported behind a guard, so the
+  app keeps working (via the raw HTTP endpoints) if the package is absent.
+  `health()` now reports `deep_translator` + the active provider list.
+- `requirements.txt` - added `deep-translator==1.11.4` and its transitive deps
+  (`requests`, `beautifulsoup4`, `soupsieve`, `charset-normalizer`, `urllib3`).
+
+### Images (script + free proxy)
+- `app/link_import.py` - `download_images` now falls back to `images.weserv.nl`
+  (`_proxy_url`/`_image_proxy`, free + keyless) when a host blocks or times out a
+  direct fetch, and validates/normalises payloads with Pillow
+  (`_process_image_bytes`: EXIF rotate, optional downscale to `LINK_IMAGE_MAX_DIM`
+  default 1600, re-encode JPEG, keep PNG when alpha present, reject non-image
+  bytes). Config: `LINK_IMAGE_PROXY`, `LINK_IMAGE_PROCESS`, `LINK_IMAGE_MAX_DIM`.
+- `.env.example` - documented the new `LINK_IMAGE_*` and `FREE_TRANSLATE_*` keys.
+
+### Tests / verification
+- `tests/test_translate_images.py` - 11 tests (provider fallback order, cache,
+  all-fail, language helpers, health; image downscale/convert, alpha, invalid,
+  disabled, proxy URL, proxy-fallback download). `pytest -q` -> **39 passed**.
+- Live checks from this network: en<->ar translation OK via the chain; a real
+  image downloaded and weserv proxy returned `200 image/png`.
