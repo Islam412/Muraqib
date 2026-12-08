@@ -486,27 +486,44 @@ _VISIONS = {"gemini": _gemini, "anthropic": _anthropic, "openai": _openai, "cust
 
 
 def llm_json(system: str, payload: dict[str, Any], image_path: str | None = None, purpose: str = "text") -> dict[str, Any]:
-    """Try providers in order. Technical failures never become product issues."""
-    chain = VISION_CHAIN if image_path else TEXT_CHAIN
-    funcs = _VISIONS if image_path else _TEXTS
+    """Try providers in order. Technical failures never become product issues.
+
+    When an image is present we try the vision chain first, then fall back to the
+    text-only chain with the image removed. Without that fallback a job where
+    vision providers are exhausted (quota/auth) would skip perfectly good text
+    providers such as Groq/OpenRouter and leave names/descriptions empty.
+    """
+    plans: list[tuple[tuple[str, ...], dict[str, Any], str | None]] = []
+    if image_path:
+        plans.append((VISION_CHAIN, _VISIONS, image_path))
+        plans.append((TEXT_CHAIN, _TEXTS, None))
+    else:
+        plans.append((TEXT_CHAIN, _TEXTS, None))
+
     errors: list[dict[str, str]] = []
     skipped = True
-    for provider in chain:
-        if not _configured(provider):
-            continue
-        skipped = False
-        if not _can_use(provider):
-            errors.append({"provider": provider, "kind": "disabled", "code": "circuit_open"})
-            continue
-        try:
-            res = funcs[provider](system, payload, image_path=image_path)
-            if res.get("ai") == "skipped":
+    attempted: set[str] = set()
+    for chain, funcs, img in plans:
+        for provider in chain:
+            if provider in attempted:
                 continue
-            return res
-        except ProviderError as e:
-            errors.append({"provider": e.provider, "kind": e.kind, "code": e.code})
-        except Exception as e:  # never expose key/raw internals
-            errors.append({"provider": provider, "kind": "error", "code": type(e).__name__})
+            if not _configured(provider):
+                continue
+            skipped = False
+            if not _can_use(provider):
+                errors.append({"provider": provider, "kind": "disabled", "code": "circuit_open"})
+                attempted.add(provider)
+                continue
+            attempted.add(provider)
+            try:
+                res = funcs[provider](system, payload, image_path=img)
+                if res.get("ai") == "skipped":
+                    continue
+                return res
+            except ProviderError as e:
+                errors.append({"provider": e.provider, "kind": e.kind, "code": e.code})
+            except Exception as e:  # never expose key/raw internals
+                errors.append({"provider": provider, "kind": "error", "code": type(e).__name__})
     if skipped:
         return {"ai": "skipped", "issues": []}
     return {"ai": "error", "issues": [], "errors": errors}

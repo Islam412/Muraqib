@@ -1,5 +1,10 @@
 # AGENTS
 
+**READ `STATUS.md` FIRST — before doing anything in this project.** It is the living
+status log (done / remaining / known limits / changelog). Update `STATUS.md` after every
+step: append what changed to its "سجل التغييرات (Changelog)" section and refresh
+"اللي فاضل", or you are not allowed to move on to the next step.
+
 This project's instructions live in `CLAUDE.md` (product brief, roadmap, non-negotiables).
 For the current execution plan read `PROMPT.md` and the working notes:
 

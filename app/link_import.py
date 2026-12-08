@@ -832,6 +832,18 @@ def _process_link_row(
             desc_ar = _clean_text(source_desc) if _looks_arabic(source_desc) else None
             desc_en = _clean_text(source_desc) if (source_desc and not _looks_arabic(source_desc)) else None
 
+        # Keyless translation fallback: when every LLM is unavailable, at least
+        # fill the other-language name instead of leaving the row half-empty.
+        if not name_en or not name_ar:
+            try:
+                guess = _translate_name(name_ar or source_name or name_en)
+            except Exception:
+                guess = {}
+            if guess.get("name_en") and not name_en:
+                name_en = _clean_free_name(guess["name_en"])
+            if guess.get("name_ar") and not name_ar:
+                name_ar = _clean_free_name(guess["name_ar"])
+
         notes = ai_out.get("notes")
         warnings: list[str] = []
         if ai_needed and ai_out.get("ai") == "skipped":
@@ -845,6 +857,9 @@ def _process_link_row(
             warnings.append(f"scrape_warning:{scraped.get('error')}")
         if scraped_images and not downloaded:
             warnings.append("image_download_failed")
+        missing = [k for k, v in (("name_en", name_en), ("desc_ar", desc_ar), ("desc_en", desc_en)) if not v]
+        if missing:
+            warnings.append("missing:" + ",".join(missing))
         if warnings:
             notes = (str(notes) + " | " if notes else "") + " | ".join(warnings)
 
