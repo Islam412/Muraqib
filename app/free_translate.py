@@ -262,6 +262,66 @@ def translate_text(text: str, source: str, target: str, timeout: float | None = 
 _CLEAN = re.compile(r"\s*-\s*Image\s*\d+\s*$", re.I)
 
 
+def _chunks(text: str, max_chars: int) -> list[str]:
+    """Split text on sentence/line boundaries, then hard-split very long pieces."""
+    if max_chars <= 0:
+        max_chars = 450
+    parts = re.split(r"(?<=[.!?؟])\s+|\n+", text)
+    chunks: list[str] = []
+    current = ""
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if len(part) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            for i in range(0, len(part), max_chars):
+                chunks.append(part[i:i + max_chars])
+            continue
+        if current and len(current) + 1 + len(part) > max_chars:
+            chunks.append(current)
+            current = part
+        else:
+            current = f"{current} {part}".strip()
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def translate_long_text(
+    text: str,
+    source: str,
+    target: str,
+    max_chars: int = 450,
+    timeout: float | None = None,
+) -> str | None:
+    """Translate long text by splitting it into small, safe chunks.
+
+    MyMemory rejects long queries and some providers cap GET URL length, so
+    long product descriptions are translated piece by piece. Returns ``None`` if
+    any chunk cannot be translated, letting the caller fall back to an LLM.
+    """
+    if not _enabled():
+        return None
+    text = (text or "").strip()
+    if not text:
+        return None
+    if len(text) <= max_chars:
+        return translate_text(text, source, target, timeout)
+    pieces = _chunks(text, max_chars)
+    if not pieces:
+        return None
+    out: list[str] = []
+    for piece in pieces:
+        translated = translate_text(piece, source, target, timeout)
+        if not translated:
+            return None
+        out.append(translated)
+    return "\n".join(out)
+
+
 def clean_name(text: str | None) -> str:
     """Strip marketplace suffixes such as ``- Image 1`` before translating."""
     value = re.sub(r"\s+", " ", (text or "").strip())

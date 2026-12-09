@@ -157,6 +157,54 @@ def _safe_name(value: str) -> str:
     return v[:120] or "item"
 
 
+def build_images_zip(job_id: int) -> Path:
+    """Build a ZIP of downloaded images named by SKU.
+
+    Naming: <SKU>.<ext>; when a SKU has multiple images: <SKU>_1.<ext>, <SKU>_2...
+    This keeps the downloaded files easy to match back to the Excel rows.
+    """
+    import zipfile
+
+    job = get_link_job(job_id)
+    if not job:
+        raise ValueError("Link job not found")
+    rows = job.get("rows") or []
+    out = _job_dir(int(job_id)) / f"link_import_{int(job_id)}_images.zip"
+    used: dict[str, int] = {}
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for row in rows:
+            result = row.get("result") or {}
+            sku = _safe_name(str(row.get("sku") or result.get("sku") or f"row_{row.get('row_index') or ''}"))
+            images = result.get("downloaded_images") or []
+            if not isinstance(images, list):
+                continue
+            # normalize to local paths (supports list[str] or list[{path,...}])
+            paths: list[Path] = []
+            for item in images:
+                raw = item.get("path") if isinstance(item, dict) else item
+                if not raw:
+                    continue
+                p = Path(str(raw))
+                if p.exists() and p.is_file():
+                    paths.append(p)
+            total = len(paths)
+            for seq, p in enumerate(paths, start=1):
+                ext = p.suffix.lower() or ".jpg"
+                if ext not in IMG_EXTS:
+                    ext = ".jpg"
+                base = sku if total == 1 else f"{sku}_{seq}"
+                name = f"{base}{ext}"
+                # guard against duplicate SKUs / collisions
+                key = name.lower()
+                n = used.get(key, 0)
+                if n:
+                    stem = Path(name).stem
+                    name = f"{stem}__{n + 1}{ext}"
+                used[key] = n + 1
+                zf.write(p, arcname=name)
+    return out
+
+
 def _url_kind(url: str) -> str:
     u = (url or "").strip().lower()
     if not u:
@@ -290,6 +338,154 @@ def _fetch(url: str, timeout: float | None = None) -> httpx.Response:
     resp = _get_client().get(url, timeout=t)
     resp.raise_for_status()
     return resp
+
+
+_NOON_HOSTS = ("noon.com", "www.noon.com")
+
+
+# The catalog endpoint is served through Envoy and drops requests that do not
+# look like browser CORS calls (plain JSON Accept alone times out/blackholes),
+# so send the same fetch metadata a real browser sends.
+_NOON_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+    "Referer": "https://www.noon.com/",
+    "Origin": "https://www.noon.com",
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "same-origin",
+}
+
+
+def _is_noon_url(url: str) -> bool:
+    host = _domain(url)
+    return host == "noon.com" or host.endswith(".noon.com")
+
+
+def _noon_sku_from_url(url: str) -> str | None:
+    # /egypt-en/<slug>/N12345A/p/  or  /p/N12345A  or bare SKU
+    u = url or ""
+    m = re.search(r"/([A-Z][A-Z0-9]{5,})/p(?:/|$|[?#])", u, re.I)
+    if m:
+        return m.group(1).upper()
+    m = re.search(r"/p/([A-Z0-9]{5,})(?:/|$|[?#])", u, re.I)
+    if m:
+        return m.group(1).upper()
+    m = re.search(r"[?&]sku=([A-Z0-9]{5,})", u, re.I)
+    if m:
+        return m.group(1).upper()
+    return _product_id_from_url(u)
+
+
+def _strip_html(text: Any) -> str | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    # cheap tag strip; good enough for catalog descriptions
+    s = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = unescape(s)
+    s = re.sub(r"[ \t\r\f\v]+", " ", s)
+    s = re.sub(r"[ \t]+\n", "\n", s)
+    s = re.sub(r"\n\s*\n+", "\n", s).strip()
+    return s or None
+
+
+def _noon_specs_text(specs: Any) -> str | None:
+    if not isinstance(specs, list):
+        return None
+    parts: list[str] = []
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        name = _clean_text(spec.get("name") or spec.get("code"))
+        value = _clean_text(spec.get("value"))
+        if name and value and len(value) <= 120:
+            parts.append(f"{name}: {value}")
+        if len(parts) >= 8:
+            break
+    return "; ".join(parts) if parts else None
+
+
+def _scrape_noon_api(url: str) -> dict[str, Any] | None:
+    """Free, keyless Noon catalog JSON (works when HTML page times out)."""
+    if not _is_noon_url(url):
+        return None
+    sku = _noon_sku_from_url(url)
+    if not sku:
+        return None
+    api = f"https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v1/u/{sku}/p"
+    try:
+        resp = _get_client().get(api, headers={**HEADERS, **_NOON_HEADERS}, timeout=_http_timeout())
+    except Exception:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    product = data.get("product") if isinstance(data, dict) else None
+    if not isinstance(product, dict):
+        return None
+
+    name = _clean_text(product.get("product_title") or product.get("name"))
+    brand = product.get("brand")
+    if isinstance(brand, dict):
+        brand = brand.get("name") or brand.get("code")
+    brand = _clean_text(brand)
+
+    images = product.get("image_urls") or product.get("imageKeys") or []
+    flat_images: list[str] = []
+    for img in images if isinstance(images, list) else []:
+        if isinstance(img, str) and img.startswith("http"):
+            flat_images.append(img)
+        elif isinstance(img, str) and len(img) > 10:
+            flat_images.append("https://f.nooncdn.com/" + img.lstrip("/"))
+
+    # price from first variant/offer
+    price = None
+    currency = None
+    variants = product.get("variants") or []
+    for v in variants if isinstance(variants, list) else []:
+        offers = (v or {}).get("offers") or []
+        for offer in offers if isinstance(offers, list) else []:
+            if not isinstance(offer, dict):
+                continue
+            p = offer.get("sale_price") if offer.get("sale_price") is not None else offer.get("price")
+            if p is None:
+                continue
+            try:
+                price = float(p)
+                if price <= 0:
+                    price = None
+                    continue
+            except Exception:
+                price = parse_price(p)
+            currency = offer.get("currency") or ("EGP" if "egypt" in url.lower() else "AED")
+            break
+        if price is not None:
+            break
+
+    desc = _strip_html(product.get("long_description") or product.get("description"))
+    specs = _noon_specs_text(product.get("specifications"))
+    if specs and desc:
+        # keep desc compact; specs are factual
+        desc = (desc + "\n" + specs).strip()
+    elif specs and not desc:
+        desc = specs
+
+    if not (name or flat_images or desc or price):
+        return None
+    return {
+        "name": name,
+        "description": desc,
+        "images": flat_images[: _max_images()],
+        "price": price,
+        "currency": currency,
+        "brand": brand,
+        "product_id": sku,
+        "extraction_source": "noon_api",
+    }
 
 
 def _extract_jsonld(html: str) -> list[dict[str, Any]]:
@@ -460,6 +656,25 @@ def scrape_product_page(url: str) -> dict[str, Any]:
     if cached:
         cached["cache"] = "hit"
         return cached
+
+    # Noon public JSON API: keyless, fast, and works when the HTML page times out.
+    noon = _scrape_noon_api(url)
+    if noon:
+        result.update({
+            "scraped_name": noon.get("name"),
+            "scraped_description": noon.get("description"),
+            "scraped_images": noon.get("images") or [],
+            "scraped_price": noon.get("price"),
+            "currency": noon.get("currency"),
+            "brand": noon.get("brand"),
+            "product_id": noon.get("product_id") or result.get("product_id"),
+            "extraction_source": noon.get("extraction_source") or "noon_api",
+        })
+        conn = get_conn()
+        cache_set(conn, cache_key, result, ttl_seconds=7 * 24 * 3600)
+        conn.close()
+        return result
+
     host = result.get("domain") or _host_of(url)
     if _host_is_blocked(host):
         result["error"] = "host_blocked"
@@ -627,7 +842,12 @@ def download_images(urls: list[str], dest_dir: Path, sku: str, max_images: int |
     return out
 
 
-def _ai_extract_or_translate(row: dict[str, Any], scraped: dict[str, Any], image_path: str | None) -> dict[str, Any]:
+def _ai_extract_or_translate(
+    row: dict[str, Any],
+    scraped: dict[str, Any],
+    image_path: str | None,
+    include_image: bool = True,
+) -> dict[str, Any]:
     source_name = (row.get("source_name") or scraped.get("scraped_name") or "").strip()
     source_desc = (scraped.get("scraped_description") or "").strip()
     price = row.get("source_price") if row.get("source_price") is not None else scraped.get("scraped_price")
@@ -663,7 +883,8 @@ def _ai_extract_or_translate(row: dict[str, Any], scraped: dict[str, Any], image
         "Analyze the provided product data and image (if present). "
         "Return ONLY a JSON object matching output_schema. No markdown."
     )
-    res = llm_generate(system, payload, image_path=image_path if (image_path and has_vision_llm()) else None, purpose="text")
+    send_image = image_path if (include_image and image_path and has_vision_llm()) else None
+    res = llm_generate(system, payload, image_path=send_image, purpose="text")
     if not isinstance(res, dict):
         return {"ai": "error"}
     out = {
@@ -880,6 +1101,22 @@ def _process_link_row(
                 "scraped_images": [image_url],
                 "extraction_source": "source_row",
             }
+            # Noon has a free, keyless JSON catalog endpoint that is much faster
+            # than HTML and adds description/specs/extra images. Use it even in
+            # the fast path (no AI, no paid calls).
+            if source_url and _is_noon_url(source_url):
+                noon = _scrape_noon_api(source_url)
+                if noon:
+                    scraped.update({
+                        "scraped_name": noon.get("name"),
+                        "scraped_description": noon.get("description"),
+                        "scraped_images": noon.get("images") or scraped["scraped_images"],
+                        "scraped_price": noon.get("price"),
+                        "currency": noon.get("currency"),
+                        "brand": noon.get("brand"),
+                        "product_id": noon.get("product_id") or scraped.get("product_id"),
+                        "extraction_source": noon.get("extraction_source") or "noon_api",
+                    })
         else:
             scrape_target = source_url or image_url
             scraped = scrape_product_page(scrape_target) if scrape_target else {"url_type": "empty", "error": "missing_url"}
@@ -897,32 +1134,62 @@ def _process_link_row(
         source_name = row.get("source_name") or scraped.get("scraped_name")
         source_desc = scraped.get("scraped_description")
         is_image_case = _url_kind(source_url or "") == "image_url" or _url_kind(image_url or "") == "image_url"
-        ai_needed = bool(use_ai and _needs_ai(source_name, source_desc, is_image_case))
-        if ai_needed:
-            if has_llm() or (local_image and has_vision_llm()):
-                ai_out = _ai_extract_or_translate(row, scraped, local_image)
-            else:
-                ai_out = {"ai": "skipped"}
 
-        name_ar = ai_out.get("name_ar") or _clean_text(source_name)
-        name_en = ai_out.get("name_en")
-        desc_ar = ai_out.get("desc_ar") or (_clean_text(source_desc) if _looks_arabic(source_desc) else None)
-        desc_en = ai_out.get("desc_en") or (_clean_text(source_desc) if source_desc and not _looks_arabic(source_desc) else None)
-        if not desc_ar and not desc_en:
-            desc_ar = _clean_text(source_desc) if _looks_arabic(source_desc) else None
-            desc_en = _clean_text(source_desc) if (source_desc and not _looks_arabic(source_desc)) else None
+        clean_source_name = _clean_text(source_name)
+        clean_source_desc = _clean_text(source_desc)
+        name_ar = clean_source_name if _looks_arabic(clean_source_name) else None
+        name_en = clean_source_name if (clean_source_name and not _looks_arabic(clean_source_name)) else None
+        desc_ar = clean_source_desc if _looks_arabic(clean_source_desc) else None
+        desc_en = clean_source_desc if (clean_source_desc and not _looks_arabic(clean_source_desc)) else None
 
-        # Keyless translation fallback: when every LLM is unavailable, at least
-        # fill the other-language name instead of leaving the row half-empty.
+        # --- Free-first fill (no DeepSeek/LLM) to minimize paid usage ---
         if not name_en or not name_ar:
             try:
-                guess = _translate_name(name_ar or source_name or name_en)
+                guess = _translate_name(name_ar or clean_source_name or name_en)
             except Exception:
                 guess = {}
             if guess.get("name_en") and not name_en:
                 name_en = _clean_free_name(guess["name_en"])
             if guess.get("name_ar") and not name_ar:
                 name_ar = _clean_free_name(guess["name_ar"])
+        # Translate existing description only (never invent). Saves DeepSeek tokens.
+        if (not desc_ar or not desc_en) and (desc_ar or desc_en):
+            try:
+                from .free_translate import translate_long_text as _translate_long
+                if desc_en and not desc_ar:
+                    ar = _translate_long(desc_en[:4000], "en", "ar")
+                    if ar:
+                        desc_ar = ar
+                elif desc_ar and not desc_en:
+                    en = _translate_long(desc_ar[:4000], "ar", "en")
+                    if en:
+                        desc_en = en
+            except Exception:
+                pass
+
+        # Call LLM only for what free extraction/translation could not fill.
+        missing_desc = not (desc_ar or desc_en)
+        missing_name = not (name_ar or name_en)
+        missing_name_pair = bool((name_ar and not name_en) or (name_en and not name_ar))
+        ai_needed = bool(use_ai and (is_image_case or missing_desc or missing_name or (missing_name_pair and not (name_ar and name_en))))
+        # If the only gap is a missing translation and free translate already tried,
+        # still allow LLM as fallback (it may do better) — but only when configured.
+        if (not ai_needed) and use_ai and missing_name_pair:
+            ai_needed = True
+        if ai_needed:
+            if has_llm() or (local_image and has_vision_llm()):
+                # Only attach the image when text alone cannot identify the product
+                # (image-only rows). This saves vision tokens on text rows.
+                include_image = bool(is_image_case and not (name_ar or name_en))
+                ai_out = _ai_extract_or_translate(row, scraped, local_image, include_image=include_image)
+            else:
+                ai_out = {"ai": "skipped"}
+
+        # AI fills gaps; it never overwrites a real source value.
+        name_ar = ai_out.get("name_ar") or name_ar or clean_source_name
+        name_en = ai_out.get("name_en") or name_en
+        desc_ar = ai_out.get("desc_ar") or desc_ar
+        desc_en = ai_out.get("desc_en") or desc_en
 
         notes = ai_out.get("notes")
         warnings: list[str] = []

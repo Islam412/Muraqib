@@ -812,11 +812,16 @@ function setLinkProcessProgress(pct, label) {
 
 async function downloadLinkJobFile(kind) {
   if (!state.linkJobId) return;
-  const url = kind === 'log' ? `/api/link-jobs/${state.linkJobId}/log` : `/api/link-jobs/${state.linkJobId}/export`;
-  const btn = kind === 'log' ? $("linkLogBtn") : $("linkExportBtn");
+  const map = {
+    log:    { url: `/api/link-jobs/${state.linkJobId}/log`,    btn: $("linkLogBtn"),    fallback: `link_import_${state.linkJobId}_log.csv` },
+    images: { url: `/api/link-jobs/${state.linkJobId}/images`, btn: $("linkImagesBtn"), fallback: `link_import_${state.linkJobId}_images.zip` },
+    excel:  { url: `/api/link-jobs/${state.linkJobId}/export`, btn: $("linkExportBtn"), fallback: `link_import_${state.linkJobId}.xlsx` },
+  };
+  const cfg = map[kind] || map.excel;
+  const btn = cfg.btn;
   if (btn) btn.disabled = true;
   try {
-    const res = await fetch(url);
+    const res = await fetch(cfg.url);
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.detail || 'Download failed');
@@ -824,8 +829,7 @@ async function downloadLinkJobFile(kind) {
     const blob = await res.blob();
     const cd = res.headers.get('content-disposition') || '';
     const m = cd.match(/filename="?([^";]+)"?/i);
-    const fallback = kind === 'log' ? `link_import_${state.linkJobId}_log.csv` : `link_import_${state.linkJobId}.xlsx`;
-    const name = m ? m[1] : fallback;
+    const name = m ? m[1] : cfg.fallback;
     const a = document.createElement('a');
     const obj = URL.createObjectURL(blob);
     a.href = obj;
@@ -901,6 +905,7 @@ async function startLinkJob() {
   setLinkProcessProgress(0, 'Processing: 0%');
   $("linkJobMeta").textContent = '';
   $("linkExportBtn").classList.add("hidden");
+  $("linkImagesBtn").classList.add("hidden");
   $("linkLogBtn").classList.add("hidden");
   try {
     const limit = Number(($("linkLimit") && $("linkLimit").value) || 0);
@@ -963,8 +968,10 @@ async function pollLinkJob() {
       setLinkRunning(false);
       setLinkProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
       $("linkExportBtn").classList.remove("hidden");
+      $("linkImagesBtn").classList.remove("hidden");
       $("linkLogBtn").classList.remove("hidden");
       $("linkExportBtn").onclick = () => downloadLinkJobFile('excel');
+      $("linkImagesBtn").onclick = () => downloadLinkJobFile('images');
       $("linkLogBtn").onclick = () => downloadLinkJobFile('log');
       if (data.status === "cancelled") {
         setStatus(t("linkCancelled"));

@@ -16,8 +16,11 @@ import httpx
 # Provider registry / resilience
 # ---------------------------------------------------------------------------
 
-TEXT_CHAIN = ("gemini", "groq", "openrouter", "custom")
-VISION_CHAIN = ("gemini", "anthropic", "openai", "custom")
+# DeepSeek is OpenAI-compatible and supports vision on `deepseek-flash`
+# (DeepSeek-V4.1-Flash). We keep it opt-in by key; free translation/fill runs
+# before any LLM call so DeepSeek is only used for missing descriptions/vision.
+TEXT_CHAIN = ("deepseek", "gemini", "groq", "openrouter", "custom")
+VISION_CHAIN = ("deepseek", "gemini", "anthropic", "openai", "custom")
 SEARCH_CHAIN = ("serper", "tavily", "serpapi")
 
 CIRCUIT_THRESHOLD = 3
@@ -74,6 +77,7 @@ def has_search() -> bool:
 
 def _key_for(provider: str) -> str:
     return {
+        "deepseek": _env("DEEPSEEK_API_KEY"),
         "gemini": _env("GEMINI_API_KEY"),
         "groq": _env("GROQ_API_KEY"),
         "openrouter": _env("OPENROUTER_API_KEY"),
@@ -99,6 +103,11 @@ def _custom_base_url() -> str:
     return _env("CUSTOM_LLM_BASE_URL").rstrip("/")
 
 
+def _deepseek_base_url() -> str:
+    """DeepSeek is OpenAI-compatible. Overridable for proxies/local fakes."""
+    return (_env("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/")
+
+
 def _configured(provider: str) -> bool:
     """A provider is usable when it has a key; the custom endpoint only needs a
     base URL (local Ollama/LM Studio accept any or no key)."""
@@ -115,8 +124,22 @@ def _vision_configured(provider: str) -> bool:
     return _configured(provider)
 
 
+_DEEPSEEK_MODEL_ALIASES = {
+    "deepseek-flash-v1": "deepseek-flash",
+    "flash-v1": "deepseek-flash",
+    "deepseek-v1-flash": "deepseek-flash",
+    "deepseek-chat": "deepseek-flash",      # retired alias, still routed server-side
+    "deepseek-reasoner": "deepseek-flash",  # retired alias
+    "deepseek-v4-flash": "deepseek-flash",
+    "deepseek-v4-flash-vision-exp": "deepseek-flash",
+}
+
+
 def _default_model(provider: str) -> str:
-    return {
+    model = {
+        # DeepSeek's current model id is `deepseek-flash` (V4.1-Flash, vision+text).
+        # Legacy names like deepseek-v4-flash are still accepted by the API.
+        "deepseek": _env("DEEPSEEK_MODEL") or "deepseek-flash",
         "gemini": _env("GEMINI_MODEL") or "gemini-2.0-flash",
         "groq": _env("GROQ_MODEL") or "llama-3.3-70b-versatile",
         "openrouter": _env("OPENROUTER_MODEL") or "meta-llama/llama-3.3-70b-instruct:free",
@@ -124,6 +147,9 @@ def _default_model(provider: str) -> str:
         "openai": _env("OPENAI_VISION_MODEL") or _env("OPENAI_MODEL") or "gpt-4o-mini",
         "custom": _env("CUSTOM_LLM_MODEL") or "llama3.2",
     }.get(provider, "")
+    if provider == "deepseek":
+        model = _DEEPSEEK_MODEL_ALIASES.get(model.strip().lower(), model)
+    return model
 
 
 def _circuit(provider: str) -> dict[str, float]:
@@ -266,6 +292,7 @@ def _models_url(provider: str, api_key: str) -> str:
     if provider == "custom":
         return _custom_base_url() + "/models"
     return {
+        "deepseek": _deepseek_base_url() + "/models",
         "gemini": "https://generativelanguage.googleapis.com/v1beta/models",
         "groq": "https://api.groq.com/openai/v1/models",
         "openrouter": "https://openrouter.ai/api/v1/models",
@@ -410,6 +437,11 @@ def _openai_compatible(system: str, payload: dict[str, Any], image_path: str | N
     # Some local servers reject response_format; allow opting out.
     if provider != "custom" or _env_bool("CUSTOM_LLM_JSON_MODE", True):
         body["response_format"] = {"type": "json_object"}
+    # DeepSeek-flash defaults to thinking mode; disable it for cheap/fast JSON extraction.
+    if provider == "deepseek" and _env_bool("DEEPSEEK_THINKING", False):
+        body["thinking"] = {"type": "enabled"}
+    elif provider == "deepseek":
+        body["thinking"] = {"type": "disabled"}
     headers: dict[str, str] = {}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -448,6 +480,11 @@ def _openai(system: str, payload: dict[str, Any], image_path: str | None = None)
     return _openai_compatible(system, payload, image_path, "openai", "https://api.openai.com/v1/chat/completions")
 
 
+def _deepseek(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
+    # OpenAI-compatible; vision supported on deepseek-flash.
+    return _openai_compatible(system, payload, image_path, "deepseek", _deepseek_base_url() + "/chat/completions")
+
+
 def _custom(system: str, payload: dict[str, Any], image_path: str | None = None) -> dict[str, Any]:
     base = _custom_base_url()
     if not base:
@@ -481,8 +518,8 @@ def _anthropic(system: str, payload: dict[str, Any], image_path: str | None = No
     return out
 
 
-_TEXTS = {"gemini": _gemini, "groq": _groq, "openrouter": _openrouter, "custom": _custom}
-_VISIONS = {"gemini": _gemini, "anthropic": _anthropic, "openai": _openai, "custom": _custom}
+_TEXTS = {"deepseek": _deepseek, "gemini": _gemini, "groq": _groq, "openrouter": _openrouter, "custom": _custom}
+_VISIONS = {"deepseek": _deepseek, "gemini": _gemini, "anthropic": _anthropic, "openai": _openai, "custom": _custom}
 
 
 def llm_json(system: str, payload: dict[str, Any], image_path: str | None = None, purpose: str = "text") -> dict[str, Any]:

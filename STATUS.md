@@ -6,7 +6,7 @@
 > «سجل التغييرات» بالتاريخ والملفات المتأثرة، ويُحدَّث قسم «اللي فاضل».
 > لا تبدأ خطوة جديدة قبل تحديث الحالة بعد الخطوة السابقة.
 
-آخر تحديث: 2026-12-08
+آخر تحديث: 2026-12-09
 
 ---
 
@@ -51,7 +51,11 @@
 ---
 
 ## التحقق الحالي (Verification)
-- `pytest -q` → **39 passed** (آخر تشغيل 2026-12-08، بعد إضافة `deep-translator` + الصور).
+- `pytest -q` → **52 passed, 1 skipped** (آخر تشغيل 2026-12-09، بعد اختبارات DeepSeek/Noon/الترجمة الطويلة).
+- Link Import smoke (5 صفوف، `use_ai=false`، عبر سيرفر 8010): **5/5 ok في 12.35s**،
+  `extraction_source=noon_api`، 5 صور/صف، أسماء AR/EN + وصف AR/EN كامل،
+  `ai_provider=None` (صفر نداءات DeepSeek).
+- Noon JSON API live: 5 SKUs في 0.16–0.75s لكل منتج (بعد ضبط headers).
 - `python -m app.selftest` → كان `22/22 PASS` + `ACCEPTANCE CHECKLIST: PASS`.
 - Scabali: 28 منتج، 28 اسم عربي، 23 صورة، 5 بدون، 0 orphans، أسعار رقمية.
 - Golden Scabali: recall 1.0، precision ~0.35 (tp/fp/fn = 23/42/0).
@@ -64,6 +68,9 @@
 ## اللي فاضل ⏳
 1. **مفاتيح API:** عمل rotate للمفاتيح المسرّبة + ضبط `.env` + تشغيل live حقيقي لمسارات
    AI/vision/market + إعادة Evaluate (دلوقتي متحقق فقط من سلوك `Not checked` بدون مفاتيح).
+   - **DeepSeek:** الكود جاهز (provider + model alias + thinking off + tests)، لكن
+     `DEEPSEEK_API_KEY` في `.env` لسه فاضي — محتاج لصق المفتاح وإعادة تشغيل السيرفر
+     ثم smoke test على `data/samples/alaa_sample_5.xlsx`.
 2. **ضبط Precision:** recall ممتاز لكن ~0.35 — كثير من findings الزائدة من قواعد
    الإملاء/السعر تحتاج ضبط (اختياري لكن مستحسن).
 3. **اختبار الـ custom provider لايف:** متحقق منه فقط على fake endpoint، لسه على
@@ -141,3 +148,49 @@
   `/home/islam/Documents/test-file-Muraqib` (برة: `Link Import.xlsx`؛ جوه مجلد
   `Scabali Storeee`: `Scabali Store.xlsx` + مجلد `photo/`). جاري الفحص والتشغيل
   وإصلاح أي أخطاء. — الملفات: `STATUS.md`.
+- **2026-12-09 — دعم DeepSeek Flash:** إضافة provider `deepseek` (OpenAI-compatible،
+  `deepseek-flash` = V4.1-Flash، يدعم vision) في مقدمة سلاسل text/vision؛ تطبيع
+  الأسماء القديمة (`deepseek-flash-v1`, `deepseek-chat`, …) إلى `deepseek-flash`؛
+  تعطيل thinking افتراضيًا لتقليل التكلفة/الزمن (`DEEPSEEK_THINKING=0`)؛
+  `DEEPSEEK_BASE_URL` اختياري للـ proxy/testing. أضيفت `tests/test_provider_deepseek.py`
+  (4 اختبارات على fake server: key/endpoint/model/thinking/alias). — الملفات:
+  `app/providers.py`، `.env.example`، `tests/conftest.py`، `tests/test_provider_deepseek.py`.
+- **2026-12-09 — تقليل الاعتماد على DeepSeek:** إعادة ترتيب صف Link Import بحيث
+  التعبئة المجانية (ترجمة الاسم بالـ keyless translator + ترجمة الوصف الموجود) تتم
+  **قبل** أي نداء LLM؛ الـ AI يُستدعى فقط للنقص الحقيقي (وصف مفقود / صورة فقط /
+  فشل ترجمة الاسم). الـ AI يملأ الفراغات فقط ولا يستبدل قيمة أصلية. — الملفات:
+  `app/link_import.py`.
+- **2026-12-09 — Noon JSON API:** استخراج مجاني بدون مفتاح عبر
+  `https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v1/u/{sku}/p` قبل HTML scrape
+  (بيشتغل لما صفحة HTML بتعمل timeout) ويرجّع name/description/specs/images/price/brand
+  في ~0.7–1.0s. أضيف `_is_noon_url`/`_noon_sku_from_url`/`_strip_html`/`_noon_specs_text`/
+  `_scrape_noon_api` + `tests/test_noon_api.py` (4 اختبارات). — الملفات:
+  `app/link_import.py`، `tests/test_noon_api.py`.
+- **2026-12-09 — `.env`:** تعطيل Ollama المحلي (غير مثبت على الجهاز) وتعليف
+  `CUSTOM_LLM_*`، وإضافة بلوك DeepSeek مع `DEEPSEEK_API_KEY=` فاضي بانتظار المفتاح. — الملفات:
+  `.env`.
+- **2026-12-09 — تحقق:** `pytest -q` → **46 passed, 1 skipped** بعد إضافة اختبارات
+  DeepSeek/Noon. (كان 38 passed قبل إضافتهم.) — الملفات: `tests/*`.
+- **2026-12-09 — إصلاح Noon + الترجمة الطويلة (بعد smoke حقيقي):** الـ Noon API كان
+  بيرجع `None` فورًا بسبب اسم دالة غلط (`_client`/`http_timeout` بدل `_get_client`/
+  `_http_timeout`)؛ اتصلح. كمان الـ endpoint بيرفض الطلبات اللي مش شبه المتصفح، فأضفنا
+  `_NOON_HEADERS` (Origin/Referer/sec-fetch-*) — النتيجة live: 5 SKUs في 0.16–0.75s.
+  أضفنا `translate_long_text` (تقسيم الوصف ≤450 حرف/قطعة) لتقليل فشل الترجمة المجانية
+  وبالتالي تقليل اللجوء لـ DeepSeek. الـ fast path (بدون AI) بقى يجرّب Noon API كمان
+  فيجيب الوصف/الصور الإضافية بدون أي تكلفة. — الملفات: `app/link_import.py`،
+  `app/free_translate.py`، `tests/test_noon_api.py`، `tests/test_translate_images.py`.
+- **2026-12-09 — نتيجة smoke (5 صفوف، بدون AI):** 5/5 ok في **12.35s**، 5 صور/صف،
+  أسماء AR/EN + وصف AR/EN، `extraction_source=noon_api`، `ai_provider=None`.
+  `pytest -q` → **52 passed, 1 skipped**. — الملفات: `STATUS.md`.
+- **2026-12-09 — توفير إضافي في DeepSeek:** صورة المنتج ما تتبعتش للـ LLM إلا لو
+  الصف "صورة فقط" (مفيش اسم)، لتوفير vision tokens على الصفوف النصية. — الملفات:
+  `app/link_import.py`، `tests/test_noon_api.py`.
+- **2026-12-09 — تحقق نهائي:** `py_compile OK` + `pytest -q` → **53 passed, 1 skipped**.
+  السيرفر شغّال على 8010 بآخر كود. — الملفات: `STATUS.md`.
+- **2026-12-09 — زر تحميل الصور (ZIP باسم SKU):** إضافة endpoint
+  `GET /api/link-jobs/{job_id}/images` يبني ZIP للصور المحمّلة بأسماء `<SKU>.<ext>`
+  (ولو فيه أكتر من صورة: `<SKU>_1`, `<SKU>_2` ...). زر جديد في صفحة Link Import
+  (`Download images (ZIP, SKU names)` / `تحميل الصور (ZIP باسم SKU)`) يظهر بعد اكتمال
+  الـ job. متحقق على job 14: ZIP رجّع 200 وبداخله 24 ملف بأسماء SKU. — الملفات:
+  `app/link_import.py`, `app/main.py`, `app/static/index.html`, `app/static/app.js`,
+  `app/static/i18n.js`, `STATUS.md`.

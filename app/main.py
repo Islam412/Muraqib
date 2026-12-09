@@ -43,7 +43,7 @@ from .findings import TAXONOMY
 from .db import get_conn, init_db, q, q1
 from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
-from .link_import import cancel_link_job, create_link_job, get_link_job, run_link_job
+from .link_import import build_images_zip, cancel_link_job, create_link_job, get_link_job, run_link_job
 from .service import (
     UPLOADS,
     add_manual_finding,
@@ -522,3 +522,15 @@ def export_link_job_log(job_id: int) -> FileResponse:
         out = _write_outputs(job_id)
         path = Path(out["log"])
     return FileResponse(path, filename=path.name, media_type="text/csv")
+
+
+@app.get("/api/link-jobs/{job_id}/images")
+def export_link_job_images(job_id: int) -> FileResponse:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    try:
+        path = build_images_zip(job_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    return FileResponse(path, filename=path.name, media_type="application/zip")

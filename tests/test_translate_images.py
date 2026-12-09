@@ -61,6 +61,42 @@ def test_health_reports_deep_translator():
     assert "providers" in h and h["providers"]
 
 
+def test_long_text_chunks_respect_size_and_boundaries():
+    text = ("First sentence is here. " * 30) + "\n\n" + ("Sentence two. " * 30)
+    chunks = ft._chunks(text, 120)
+    assert chunks
+    assert all(len(c) <= 120 for c in chunks)
+    assert "First sentence is here." in chunks[0]
+
+    oversized = "x" * 300
+    hard = ft._chunks(oversized, 100)
+    assert [len(c) for c in hard] == [100, 100, 100]
+
+
+def test_translate_long_text_joins_chunks(monkeypatch):
+    calls: list[str] = []
+
+    def fake(text: str, source: str, target: str, timeout=None):
+        calls.append(text)
+        return "AR:" + text
+
+    monkeypatch.setattr(ft, "translate_text", fake)
+    text = "One sentence. " * 60
+    out = ft.translate_long_text(text, "en", "ar", max_chars=120)
+    assert out is not None
+    assert out.count("AR:") == len(calls) > 1
+
+
+def test_translate_long_text_fails_when_a_chunk_fails(monkeypatch):
+    monkeypatch.setattr(ft, "translate_text", lambda *a, **k: None)
+    assert ft.translate_long_text("Some. " * 100, "en", "ar", max_chars=80) is None
+
+
+def test_translate_short_text_uses_single_call(monkeypatch):
+    monkeypatch.setattr(ft, "translate_text", lambda text, *a, **k: "OK:" + text)
+    assert ft.translate_long_text("tiny", "en", "ar", max_chars=450) == "OK:tiny"
+
+
 # --------------------------------------------------------------------------- #
 # Images: weserv proxy fallback + Pillow processing
 # --------------------------------------------------------------------------- #

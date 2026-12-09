@@ -6,6 +6,8 @@ __pycache__/
 data/db/*.sqlite
 data/db/*.db
 data/uploads/
+data/link_jobs/
+data/samples/
 *.log
 
 data/exports/
