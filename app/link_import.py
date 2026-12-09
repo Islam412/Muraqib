@@ -60,6 +60,11 @@ def _row_concurrency() -> int:
     return int(_cfg_num("LINK_CONCURRENCY", 6, 1))
 
 
+def _ai_batch_size() -> int:
+    # Default 10 rows/request; clamp 1-20 to control prompt size/cost.
+    return max(1, min(20, int(_cfg_num("LINK_AI_BATCH_SIZE", 10, 1))))
+
+
 def _host_failure_limit() -> int:
     return int(_cfg_num("LINK_HOST_FAILURES", 2, 1))
 
@@ -171,6 +176,7 @@ def build_images_zip(job_id: int) -> Path:
     rows = job.get("rows") or []
     out = _job_dir(int(job_id)) / f"link_import_{int(job_id)}_images.zip"
     used: dict[str, int] = {}
+    added = 0
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for row in rows:
             result = row.get("result") or {}
@@ -202,6 +208,13 @@ def build_images_zip(job_id: int) -> Path:
                     name = f"{stem}__{n + 1}{ext}"
                 used[key] = n + 1
                 zf.write(p, arcname=name)
+                added += 1
+    if added == 0:
+        try:
+            out.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise ValueError("No downloaded images found for this job")
     return out
 
 
@@ -842,6 +855,51 @@ def download_images(urls: list[str], dest_dir: Path, sku: str, max_images: int |
     return out
 
 
+def _normalize_usage(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    def _i(v):
+        try:
+            n = int(v)
+            return n if n >= 0 else None
+        except Exception:
+            return None
+    pt = _i(raw.get("prompt_tokens"))
+    ct = _i(raw.get("completion_tokens"))
+    tt = _i(raw.get("total_tokens"))
+    if tt is None and pt is not None and ct is not None:
+        tt = pt + ct
+    if all(v is None for v in (pt, ct, tt)):
+        return None
+    return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
+
+
+def _split_usage(usage: dict[str, int] | None, n: int) -> dict[str, int] | None:
+    """Split batch usage across n rows (best-effort approximation)."""
+    if not usage or n <= 0:
+        return None
+    out: dict[str, int] = {}
+    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        v = usage.get(k)
+        if isinstance(v, int):
+            # give remainder to first rows by flooring; keep sum close
+            out[k] = max(0, v // n)
+    if not out:
+        return None
+    # attach metadata for transparency
+    out["batch_size"] = n
+    return out
+
+
+def _usage_add(state: dict[str, Any], usage: dict[str, int] | None) -> None:
+    if not usage:
+        return
+    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        v = usage.get(k)
+        if isinstance(v, int):
+            state[k] = int(state.get(k) or 0) + v
+
+
 def _ai_extract_or_translate(
     row: dict[str, Any],
     scraped: dict[str, Any],
@@ -899,6 +957,7 @@ def _ai_extract_or_translate(
         "ai": res.get("ai"),
         "provider": res.get("provider"),
         "errors": res.get("errors"),
+        "usage": _normalize_usage(res.get("usage")),
     }
     try:
         if out["confidence"] is not None:
@@ -906,6 +965,95 @@ def _ai_extract_or_translate(
     except Exception:
         out["confidence"] = None
     return out
+
+
+def _ai_extract_batch(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """One AI request for multiple rows. Returns {results:{row_index: {...}}, ai/provider/errors}."""
+    clean_items = []
+    for it in items:
+        clean_items.append({
+            "row_index": it.get("row_index"),
+            "sku": it.get("sku"),
+            "source_name": (it.get("source_name") or "")[:300],
+            "source_description": (it.get("source_description") or "")[:1200],
+            "price": it.get("price"),
+            "brand": it.get("brand"),
+            "domain": it.get("domain"),
+        })
+    payload = {
+        "task": "Fill missing/translate product catalog fields for EACH item. Return strict JSON only.",
+        "rules": [
+            "Do not invent specs, materials, sizes, compatibility, or claims not visible or stated.",
+            "If info is missing keep null.",
+            "Keep brand/model tokens as-is; do not mistranslate brands.",
+            "desc_ar and desc_en should be clean catalog descriptions (2-4 short sentences max).",
+            "name_ar/name_en should be clear product names.",
+            "Return one result per input row_index.",
+        ],
+        "items": clean_items,
+        "output_schema": {
+            "results": [
+                {
+                    "row_index": "number",
+                    "name_ar": "string|null",
+                    "name_en": "string|null",
+                    "desc_ar": "string|null",
+                    "desc_en": "string|null",
+                    "brand_guess": "string|null",
+                    "confidence": "number 0..1",
+                    "notes": "string|null"
+                }
+            ]
+        },
+    }
+    system = (
+        "You are a product catalog assistant. "
+        "Process the items array and return ONLY JSON: {\"results\":[...]}. No markdown."
+    )
+    res = llm_generate(system, payload, image_path=None, purpose="text")
+    if not isinstance(res, dict):
+        return {"ai": "error", "results": {}}
+    raw_results = res.get("results")
+    if not isinstance(raw_results, list):
+        # tolerate single-object response
+        if any(k in res for k in ("name_ar", "name_en", "desc_ar", "desc_en")) and len(items) == 1:
+            raw_results = [{"row_index": items[0].get("row_index"), **res}]
+        else:
+            raw_results = []
+    usage = _normalize_usage(res.get("usage"))
+    mapped: dict[int, dict[str, Any]] = {}
+    for item in raw_results:
+        if not isinstance(item, dict):
+            continue
+        ri = item.get("row_index")
+        try:
+            ri_int = int(ri)
+        except Exception:
+            continue
+        mapped[ri_int] = {
+            "name_ar": _clean_text(item.get("name_ar")),
+            "name_en": _clean_text(item.get("name_en")),
+            "desc_ar": _clean_text(item.get("desc_ar")),
+            "desc_en": _clean_text(item.get("desc_en")),
+            "brand_guess": _clean_text(item.get("brand_guess")),
+            "confidence": item.get("confidence"),
+            "notes": _clean_text(item.get("notes")),
+            "ai": res.get("ai"),
+            "provider": res.get("provider"),
+            "errors": res.get("errors"),
+        }
+        try:
+            if mapped[ri_int]["confidence"] is not None:
+                mapped[ri_int]["confidence"] = max(0.0, min(1.0, float(mapped[ri_int]["confidence"])))
+        except Exception:
+            mapped[ri_int]["confidence"] = None
+    # Attach per-row usage approximation (batch total split evenly) for reporting.
+    if usage and mapped:
+        per = _split_usage(usage, len(mapped))
+        for v in mapped.values():
+            v["usage"] = per
+            v["usage_total"] = usage
+    return {"ai": res.get("ai"), "provider": res.get("provider"), "errors": res.get("errors"), "usage": usage, "results": mapped}
 
 
 def _job_dir_name(job_id: int) -> str:
@@ -1071,26 +1219,14 @@ def _needs_ai(source_name: str | None, source_desc: str | None, is_image_case: b
     return not (has_ar and has_en)
 
 
-def _process_link_row(
-    job_id: int,
-    job_dir: Path,
-    row: dict[str, Any],
-    use_ai: bool,
-    total: int,
-    state: dict[str, Any],
-    state_lock: threading.Lock,
-    progress_cb=None,
-) -> None:
-    if _is_cancelled(job_id):
-        return
+
+def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool) -> dict[str, Any]:
+    """Phase 1 (parallel, no LLM): scrape/download/free-fill. Returns a prep dict."""
     started = time.perf_counter()
     row_index = int(row.get("row_index") or 0)
     sku = str(row.get("sku") or f"ROW_{row_index}")
     source_url = row.get("source_url")
     image_url = row.get("image_url")
-    status = "error"
-    error: str | None = None
-    result: dict[str, Any] = {}
     try:
         # Fast path: source row already carries name/price/image -> no page fetch.
         if (not use_ai) and image_url and (row.get("source_name") or row.get("source_price") is not None):
@@ -1130,7 +1266,6 @@ def _process_link_row(
         downloaded = download_images(scraped_images, img_dir, sku)
         local_image = downloaded[0]["path"] if downloaded else None
 
-        ai_out: dict[str, Any] = {}
         source_name = row.get("source_name") or scraped.get("scraped_name")
         source_desc = scraped.get("scraped_description")
         is_image_case = _url_kind(source_url or "") == "image_url" or _url_kind(image_url or "") == "image_url"
@@ -1173,121 +1308,198 @@ def _process_link_row(
         missing_name_pair = bool((name_ar and not name_en) or (name_en and not name_ar))
         ai_needed = bool(use_ai and (is_image_case or missing_desc or missing_name or (missing_name_pair and not (name_ar and name_en))))
         # If the only gap is a missing translation and free translate already tried,
-        # still allow LLM as fallback (it may do better) — but only when configured.
+        # still allow LLM as fallback (it may do better) – but only when configured.
         if (not ai_needed) and use_ai and missing_name_pair:
             ai_needed = True
-        if ai_needed:
-            if has_llm() or (local_image and has_vision_llm()):
-                # Only attach the image when text alone cannot identify the product
-                # (image-only rows). This saves vision tokens on text rows.
-                include_image = bool(is_image_case and not (name_ar or name_en))
-                ai_out = _ai_extract_or_translate(row, scraped, local_image, include_image=include_image)
-            else:
-                ai_out = {"ai": "skipped"}
 
-        # AI fills gaps; it never overwrites a real source value.
-        name_ar = ai_out.get("name_ar") or name_ar or clean_source_name
-        name_en = ai_out.get("name_en") or name_en
-        desc_ar = ai_out.get("desc_ar") or desc_ar
-        desc_en = ai_out.get("desc_en") or desc_en
+        # Only attach the image when text alone cannot identify the product
+        # (image-only rows). This saves vision tokens on text rows.
+        include_image = bool(is_image_case and not (name_ar or name_en) and local_image)
+        ai_batchable = bool(ai_needed and not include_image)
 
-        notes = ai_out.get("notes")
-        warnings: list[str] = []
-        if ai_needed and ai_out.get("ai") == "skipped":
-            warnings.append("ai_skipped:no_provider_key")
-        elif ai_needed and ai_out.get("ai") == "error":
-            codes = sorted(
-                {f"{e.get('provider')}:{e.get('kind')}" for e in (ai_out.get("errors") or []) if isinstance(e, dict)}
-            )
-            warnings.append("ai_error" + (":" + ",".join(codes) if codes else ""))
-        if scraped.get("error") and (downloaded or name_ar or name_en):
-            warnings.append(f"scrape_warning:{scraped.get('error')}")
-        if scraped_images and not downloaded:
-            warnings.append("image_download_failed")
-        missing = [k for k, v in (("name_en", name_en), ("desc_ar", desc_ar), ("desc_en", desc_en)) if not v]
-        if missing:
-            warnings.append("missing:" + ",".join(missing))
-        if warnings:
-            notes = (str(notes) + " | " if notes else "") + " | ".join(warnings)
-
-        price = row.get("source_price") if row.get("source_price") is not None else scraped.get("scraped_price")
-        currency = scraped.get("currency") or ("EGP" if price is not None else None)
-        brand = scraped.get("brand") or ai_out.get("brand_guess")
-
-        status = "ok"
-        error = None
-        if scraped.get("error") and not downloaded and not name_ar and not name_en:
-            status = "error"
-            error = scraped.get("error")
-        elif scraped.get("error") and not (name_ar or name_en):
-            status = "partial_error"
-            error = scraped.get("error")
-
-        result = {
-            "row_index": row.get("row_index"),
+        return {
+            "ok": True,
+            "row_index": row_index,
             "sku": sku,
             "source_url": source_url,
             "image_url": image_url,
-            "url_type": scraped.get("url_type") or _url_kind(source_url or image_url or ""),
-            "domain": scraped.get("domain") or _domain(source_url or image_url or ""),
-            "product_id": scraped.get("product_id") or _product_id_from_url(source_url or ""),
             "source_name": row.get("source_name"),
             "source_price": row.get("source_price"),
-            "scraped_name": scraped.get("scraped_name"),
-            "scraped_description": scraped.get("scraped_description"),
+            "scraped": scraped,
             "scraped_images": scraped_images,
+            "downloaded": downloaded,
+            "local_image": local_image,
             "name_ar": name_ar,
             "name_en": name_en,
             "desc_ar": desc_ar,
             "desc_en": desc_en,
-            "price": price,
-            "currency": currency,
-            "brand": brand,
-            "downloaded_images": downloaded,
-            "images_failed": max(0, len(scraped_images) - len(downloaded)),
-            "extraction_source": ("ai+" if ai_out.get("ai") == "ok" else "") + (scraped.get("extraction_source") or ("image" if image_url else "source")),
-            "ai_provider": ai_out.get("provider"),
-            "ai": ai_out.get("ai"),
-            "confidence": ai_out.get("confidence"),
-            "notes": notes,
+            "clean_source_name": clean_source_name,
+            "ai_needed": ai_needed,
+            "ai_batchable": ai_batchable,
+            "include_image": include_image,
+            "duration_prep_ms": int((time.perf_counter() - started) * 1000),
         }
-    except Exception as e:  # never let one row kill the job
+    except Exception as e:
+        return {
+            "ok": False,
+            "row_index": row_index,
+            "sku": sku,
+            "source_url": source_url,
+            "image_url": image_url,
+            "source_name": row.get("source_name"),
+            "source_price": row.get("source_price"),
+            "scraped": {},
+            "scraped_images": [],
+            "downloaded": [],
+            "local_image": None,
+            "name_ar": None,
+            "name_en": None,
+            "desc_ar": None,
+            "desc_en": None,
+            "clean_source_name": None,
+            "ai_needed": False,
+            "ai_batchable": False,
+            "include_image": False,
+            "duration_prep_ms": int((time.perf_counter() - started) * 1000),
+            "error": str(e),
+        }
+
+
+def _finalize_link_row(prep: dict[str, Any], ai_out: dict[str, Any] | None) -> tuple[dict[str, Any], str, str | None]:
+    """Phase 3: merge AI + compute final result/status."""
+    ai_out = ai_out or {}
+    if not prep.get("ok"):
+        result = {"row_index": prep.get("row_index"), "sku": prep.get("sku"), "source_url": prep.get("source_url"), "image_url": prep.get("image_url"), "error": prep.get("error")}
+        result["duration_ms"] = int(prep.get("duration_prep_ms") or 0)
+        return result, "error", str(prep.get("error") or "prepare_failed")
+
+    scraped = prep.get("scraped") or {}
+    downloaded = prep.get("downloaded") or []
+    scraped_images = prep.get("scraped_images") or []
+    source_url = prep.get("source_url")
+    image_url = prep.get("image_url")
+    sku = prep.get("sku")
+    ai_needed = bool(prep.get("ai_needed"))
+
+    name_ar = ai_out.get("name_ar") or prep.get("name_ar") or prep.get("clean_source_name")
+    name_en = ai_out.get("name_en") or prep.get("name_en")
+    desc_ar = ai_out.get("desc_ar") or prep.get("desc_ar")
+    desc_en = ai_out.get("desc_en") or prep.get("desc_en")
+
+    notes = ai_out.get("notes")
+    warnings: list[str] = []
+    if ai_needed and ai_out.get("ai") == "skipped":
+        warnings.append("ai_skipped:no_provider_key")
+    elif ai_needed and ai_out.get("ai") == "error":
+        codes = sorted(
+            {f"{e.get('provider')}:{e.get('kind')}" for e in (ai_out.get("errors") or []) if isinstance(e, dict)}
+        )
+        warnings.append("ai_error" + (":" + ",".join(codes) if codes else ""))
+    if scraped.get("error") and (downloaded or name_ar or name_en):
+        warnings.append(f"scrape_warning:{scraped.get('error')}")
+    if scraped_images and not downloaded:
+        warnings.append("image_download_failed")
+    missing = [k for k, v in (("name_en", name_en), ("desc_ar", desc_ar), ("desc_en", desc_en)) if not v]
+    if missing:
+        warnings.append("missing:" + ",".join(missing))
+    if warnings:
+        notes = (str(notes) + " | " if notes else "") + " | ".join(warnings)
+
+    price = prep.get("source_price") if prep.get("source_price") is not None else scraped.get("scraped_price")
+    currency = scraped.get("currency") or ("EGP" if price is not None else None)
+    brand = scraped.get("brand") or ai_out.get("brand_guess")
+
+    status = "ok"
+    error = None
+    if scraped.get("error") and not downloaded and not name_ar and not name_en:
         status = "error"
-        error = str(e)
-        result = {"error": str(e)}
+        error = scraped.get("error")
+    elif scraped.get("error") and not (name_ar or name_en):
+        status = "partial_error"
+        error = scraped.get("error")
 
-    result["duration_ms"] = int((time.perf_counter() - started) * 1000)
+    result = {
+        "row_index": prep.get("row_index"),
+        "sku": sku,
+        "source_url": source_url,
+        "image_url": image_url,
+        "url_type": scraped.get("url_type") or _url_kind(source_url or image_url or ""),
+        "domain": scraped.get("domain") or _domain(source_url or image_url or ""),
+        "product_id": scraped.get("product_id") or _product_id_from_url(source_url or ""),
+        "source_name": prep.get("source_name"),
+        "source_price": prep.get("source_price"),
+        "scraped_name": scraped.get("scraped_name"),
+        "scraped_description": scraped.get("scraped_description"),
+        "scraped_images": scraped_images,
+        "name_ar": name_ar,
+        "name_en": name_en,
+        "desc_ar": desc_ar,
+        "desc_en": desc_en,
+        "price": price,
+        "currency": currency,
+        "brand": brand,
+        "downloaded_images": downloaded,
+        "images_failed": max(0, len(scraped_images) - len(downloaded)),
+        "extraction_source": ("ai+" if ai_out.get("ai") == "ok" else "") + (scraped.get("extraction_source") or ("image" if image_url else "source")),
+        "ai_provider": ai_out.get("provider"),
+        "ai": ai_out.get("ai"),
+        "confidence": ai_out.get("confidence"),
+        "usage": _normalize_usage(ai_out.get("usage")),
+        "notes": notes,
+        "duration_ms": int(prep.get("duration_prep_ms") or 0),
+    }
+    return result, status, error
 
-    with state_lock:
-        conn = get_conn()
+
+def _save_row_progress(
+    conn,
+    job_id: int,
+    prep: dict[str, Any],
+    result: dict[str, Any],
+    row_status: str,
+    row_error: str | None,
+    state: dict[str, Any],
+    total: int,
+    progress_cb=None,
+) -> None:
+    row_index = int(prep.get("row_index") or 0)
+    sku = str(prep.get("sku") or f"ROW_{row_index}")
+    source_url = prep.get("source_url")
+    image_url = prep.get("image_url")
+    link_row_upsert(conn, job_id, row_index, sku or None, source_url, image_url, result, row_status, row_error)
+    state["processed"] += 1
+    if row_status == "ok":
+        state["ok"] += 1
+    else:
+        state["errors"] += 1
+    state["durations"].append(int(result.get("duration_ms") or 0))
+    # usage: prefer per-row approx; fall back to request-total only when single-row request
+    usage = _normalize_usage((result or {}).get("usage"))
+    if usage:
+        _usage_add(state, usage)
+    link_job_update(
+        conn,
+        job_id,
+        status="running",
+        summary={
+            "total_rows": total,
+            "processed": state["processed"],
+            "ok": state["ok"],
+            "errors": state["errors"],
+            "last_ms": int(result.get("duration_ms") or 0),
+            "ai_requests": int(state.get("ai_requests") or 0),
+            "ai_rows": int(state.get("ai_rows") or 0),
+            "prompt_tokens": int(state.get("prompt_tokens") or 0),
+            "completion_tokens": int(state.get("completion_tokens") or 0),
+            "total_tokens": int(state.get("total_tokens") or 0),
+        },
+    )
+    conn.commit()
+    if progress_cb:
         try:
-            link_row_upsert(conn, job_id, row_index, sku or None, source_url, image_url, result, status, error)
-            state["processed"] += 1
-            if status == "ok":
-                state["ok"] += 1
-            else:
-                state["errors"] += 1
-            state["durations"].append(result["duration_ms"])
-            link_job_update(
-                conn,
-                job_id,
-                status="running",
-                summary={
-                    "total_rows": total,
-                    "processed": state["processed"],
-                    "ok": state["ok"],
-                    "errors": state["errors"],
-                    "last_ms": result["duration_ms"],
-                },
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        if progress_cb:
-            try:
-                progress_cb(int(state["processed"] * 100 / max(1, total)), f"Processing {state['processed']}/{total}")
-            except Exception:
-                pass
+            progress_cb(int(state["processed"] * 100 / max(1, total)), f"Processing {state['processed']}/{total}")
+        except Exception:
+            pass
 
 
 def run_link_job(
@@ -1302,7 +1514,7 @@ def run_link_job(
     if not job:
         raise ValueError("job not found")
 
-    state: dict[str, Any] = {"processed": 0, "ok": 0, "errors": 0, "durations": []}
+    state: dict[str, Any] = {"processed": 0, "ok": 0, "errors": 0, "durations": [], "ai_requests": 0, "ai_rows": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "deduped": 0}
     try:
         source_path = Path(job.get("input_path") or "")
         if not source_path.exists():
@@ -1316,57 +1528,165 @@ def run_link_job(
         job_dir = _job_dir(job_id)
 
         conn = get_conn()
-        link_job_update(
-            conn,
-            job_id,
-            status="running",
-            summary={
-                "total_rows": total,
-                "started_at": utc_now(),
-                "processed": 0,
-                "ok": 0,
-                "errors": 0,
-                "use_ai": use_ai,
-                "limit": limit,
-                "concurrency": workers,
-            },
-        )
+        link_job_update(conn, job_id, status="running", summary={
+            "total_rows": total, "started_at": utc_now(), "processed": 0, "ok": 0, "errors": 0,
+            "use_ai": use_ai, "limit": limit, "concurrency": workers,
+        })
         conn.commit()
         conn.close()
 
-        state_lock = threading.Lock()
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = [
-                ex.submit(_process_link_row, job_id, job_dir, row, use_ai, total, state, state_lock, progress_cb)
-                for row in items
-            ]
-            for f in futures:
-                f.result()
+        # Dedup: same URL/SKU -> process once, copy result to duplicates.
+        def _dedup_key(row: dict[str, Any]) -> str:
+            url = str(row.get("source_url") or row.get("image_url") or "").strip().lower()
+            sku = str(row.get("sku") or "").strip().lower()
+            if url:
+                return "url:" + url
+            if sku:
+                return "sku:" + sku
+            return "row:" + str(row.get("row_index") or "")
+
+        primary_by_key: dict[str, int] = {}
+        unique_items: list[dict[str, Any]] = []
+        dup_of: dict[int, int] = {}  # row_index -> primary row_index
+        for row in items:
+            ri = int(row.get("row_index") or 0)
+            k = _dedup_key(row)
+            if k in primary_by_key:
+                dup_of[ri] = primary_by_key[k]
+                state["deduped"] += 1
+            else:
+                primary_by_key[k] = ri
+                unique_items.append(row)
+
+        # Phase 1: scrape/download/free-fill in parallel (no LLM calls) for UNIQUE rows only.
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(unique_items) or 1))) as ex:
+            prepared_unique = list(ex.map(lambda row: _prepare_link_row(job_dir, row, use_ai), unique_items))
+        prepared_by_ri = {int(p.get("row_index") or 0): p for p in prepared_unique}
+
+        # Phase 2: batch AI for text-only rows (no image). Image-only/vision rows stay per-row.
+        batch_map: dict[int, dict[str, Any]] = {}
+        batch_size = _ai_batch_size()
+        text_batch: list[dict[str, Any]] = []
+
+        def _flush_text_batch() -> None:
+            nonlocal text_batch
+            if not text_batch:
+                return
+            if has_llm():
+                resp = _ai_extract_batch(text_batch)
+                state["ai_requests"] += 1
+                state["ai_rows"] += len(text_batch)
+                results = resp.get("results") or {}
+                usage = _normalize_usage(resp.get("usage"))
+                per = _split_usage(usage, len(text_batch)) if usage else None
+                for it in text_batch:
+                    ri = int(it.get("row_index") or 0)
+                    got = results.get(ri)
+                    if got is None:
+                        got = {"ai": resp.get("ai"), "provider": resp.get("provider"), "errors": resp.get("errors"), "usage": per}
+                    elif per and not got.get("usage"):
+                        got["usage"] = per
+                    batch_map[ri] = got
+            else:
+                for it in text_batch:
+                    batch_map[int(it.get("row_index") or 0)] = {"ai": "skipped"}
+            text_batch = []
+
+        for prep in prepared_unique:
+            if not prep.get("ai_needed") or not prep.get("ai_batchable"):
+                continue
+            scraped = prep.get("scraped") or {}
+            text_batch.append({
+                "row_index": prep.get("row_index"),
+                "sku": prep.get("sku"),
+                "source_name": (prep.get("source_name") or scraped.get("scraped_name") or "")[:300],
+                "source_description": (scraped.get("scraped_description") or "")[:1200],
+                "price": prep.get("source_price") if prep.get("source_price") is not None else scraped.get("scraped_price"),
+                "brand": scraped.get("brand"),
+                "domain": scraped.get("domain"),
+            })
+            if len(text_batch) >= batch_size:
+                _flush_text_batch()
+        _flush_text_batch()
+
+        # Phase 3: finalize + persist (vision rows get per-row AI here), then copy to duplicates.
+        conn = get_conn()
+        finalized_by_ri: dict[int, tuple[dict[str, Any], str, str | None]] = {}
+        for prep in prepared_unique:
+            ai_out: dict[str, Any] = {}
+            if prep.get("ai_needed"):
+                ri = int(prep.get("row_index") or 0)
+                if prep.get("ai_batchable"):
+                    ai_out = batch_map.get(ri) or {"ai": "error", "errors": [{"provider": "batch", "kind": "parse", "code": "missing_row"}]}
+                else:
+                    # Per-row: image-only/vision or other non-batchable AI case.
+                    if has_llm() or (prep.get("local_image") and has_vision_llm()):
+                        row = next((r for r in items if int(r.get("row_index") or 0) == ri), {"row_index": ri, "sku": prep.get("sku"), "source_url": prep.get("source_url"), "image_url": prep.get("image_url"), "source_name": prep.get("source_name"), "source_price": prep.get("source_price")})
+                        ai_out = _ai_extract_or_translate(row, prep.get("scraped") or {}, prep.get("local_image"), include_image=bool(prep.get("include_image")))
+                        state["ai_requests"] += 1
+                        state["ai_rows"] += 1
+                    else:
+                        ai_out = {"ai": "skipped"}
+            result, row_status, row_error = _finalize_link_row(prep, ai_out)
+            _save_row_progress(conn, job_id, prep, result, row_status, row_error, state, total, progress_cb)
+            finalized_by_ri[int(prep.get("row_index") or 0)] = (result, row_status, row_error)
+
+        # Copy results to duplicate rows (no extra scrape/AI).
+        for row in items:
+            ri = int(row.get("row_index") or 0)
+            primary = dup_of.get(ri)
+            if primary is None:
+                continue
+            base = finalized_by_ri.get(primary)
+            if not base:
+                # should not happen; mark as error
+                fake_prep = {"row_index": ri, "sku": row.get("sku"), "source_url": row.get("source_url"), "image_url": row.get("image_url")}
+                err_res = {"row_index": ri, "sku": row.get("sku"), "source_url": row.get("source_url"), "error": "dedup_primary_missing"}
+                _save_row_progress(conn, job_id, fake_prep, err_res, "error", "dedup_primary_missing", state, total, progress_cb)
+                continue
+            base_res, base_status, base_err = base
+            copied = dict(base_res)
+            copied["row_index"] = ri
+            copied["sku"] = row.get("sku") or copied.get("sku")
+            copied["source_url"] = row.get("source_url") or copied.get("source_url")
+            copied["image_url"] = row.get("image_url") or copied.get("image_url")
+            copied["dedup_of_row_index"] = primary
+            # do not double-count usage; mark as copied
+            copied["usage"] = None
+            notes = str(copied.get("notes") or "")
+            copied["notes"] = (notes + " | " if notes else "") + f"dedup:copied_from_row:{primary}"
+            fake_prep = {"row_index": ri, "sku": copied.get("sku"), "source_url": copied.get("source_url"), "image_url": copied.get("image_url")}
+            _save_row_progress(conn, job_id, fake_prep, copied, base_status, base_err, state, total, progress_cb)
+        conn.close()
 
         cancelled = _is_cancelled(job_id)
         outputs = _write_outputs(job_id)
         durations = state["durations"]
         status = "cancelled" if cancelled else "done"
         conn = get_conn()
-        link_job_update(
-            conn,
-            job_id,
-            status=status,
-            summary={
-                "total_rows": total,
-                "processed": state["processed"],
-                "ok": state["ok"],
-                "errors": state["errors"],
-                "finished_at": utc_now(),
-                "output_xlsx": outputs["xlsx"],
-                "output_log": outputs["log"],
-                "use_ai": use_ai,
-                "limit": limit,
-                "concurrency": workers,
-                "avg_ms": int(sum(durations) / len(durations)) if durations else None,
-                "total_ms": int(sum(durations)),
-            },
-        )
+        summary = {
+            "total_rows": total,
+            "processed": state["processed"],
+            "ok": state["ok"],
+            "errors": state["errors"],
+            "finished_at": utc_now(),
+            "output_xlsx": outputs["xlsx"],
+            "output_log": outputs["log"],
+            "use_ai": use_ai,
+            "limit": limit,
+            "concurrency": workers,
+            "ai_batch_size": batch_size,
+            "ai_requests": int(state.get("ai_requests") or 0),
+            "ai_rows": int(state.get("ai_rows") or 0),
+            "deduped": int(state.get("deduped") or 0),
+            "unique_rows": max(0, total - int(state.get("deduped") or 0)),
+            "prompt_tokens": int(state.get("prompt_tokens") or 0),
+            "completion_tokens": int(state.get("completion_tokens") or 0),
+            "total_tokens": int(state.get("total_tokens") or 0),
+            "avg_ms": int(sum(durations) / len(durations)) if durations else None,
+            "total_ms": int(sum(durations)),
+        }
+        link_job_update(conn, job_id, status=status, summary=summary)
         conn.commit()
         conn.close()
         if progress_cb:
@@ -1380,6 +1700,13 @@ def run_link_job(
             "processed": state["processed"],
             "ok": state["ok"],
             "errors": state["errors"],
+            "ai_requests": int(state.get("ai_requests") or 0),
+            "ai_rows": int(state.get("ai_rows") or 0),
+            "ai_batch_size": batch_size,
+            "deduped": int(state.get("deduped") or 0),
+            "prompt_tokens": int(state.get("prompt_tokens") or 0),
+            "completion_tokens": int(state.get("completion_tokens") or 0),
+            "total_tokens": int(state.get("total_tokens") or 0),
             **outputs,
         }
     except Exception as e:

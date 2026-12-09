@@ -412,7 +412,22 @@ def _gemini(system: str, payload: dict[str, Any], image_path: str | None = None)
         raise
     text = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text", "")
     out = _parse_json(text)
+    usage_raw = data.get("usageMetadata") or {}
+    usage = None
+    if isinstance(usage_raw, dict) and usage_raw:
+        def _i(v):
+            try:
+                return int(v)
+            except Exception:
+                return None
+        pt = _i(usage_raw.get("promptTokenCount"))
+        ct = _i(usage_raw.get("candidatesTokenCount"))
+        tt = _i(usage_raw.get("totalTokenCount"))
+        if any(v is not None for v in (pt, ct, tt)):
+            usage = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
     out.update({"ai": "ok", "provider": "gemini"})
+    if usage:
+        out["usage"] = usage
     return out
 
 
@@ -457,7 +472,24 @@ def _openai_compatible(system: str, payload: dict[str, Any], image_path: str | N
         raise
     text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
     out = _parse_json(text)
+    usage_raw = data.get("usage") or {}
+    usage = None
+    if isinstance(usage_raw, dict) and usage_raw:
+        def _i(v):
+            try:
+                return int(v)
+            except Exception:
+                return None
+        pt = _i(usage_raw.get("prompt_tokens"))
+        ct = _i(usage_raw.get("completion_tokens"))
+        tt = _i(usage_raw.get("total_tokens"))
+        if tt is None and pt is not None and ct is not None:
+            tt = pt + ct
+        if any(v is not None for v in (pt, ct, tt)):
+            usage = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
     out.update({"ai": "ok", "provider": provider})
+    if usage:
+        out["usage"] = usage
     return out
 
 

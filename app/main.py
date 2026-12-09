@@ -461,6 +461,9 @@ def cancel_link_job_api(job_id: int) -> dict[str, Any]:
     return {"id": job_id, "status": "cancelling"}
 
 
+
+
+
 @app.get("/api/link-jobs/{job_id}")
 def get_link_job_api(job_id: int) -> dict[str, Any]:
     job = get_link_job(job_id)
@@ -471,13 +474,27 @@ def get_link_job_api(job_id: int) -> dict[str, Any]:
 
 
 @app.get("/api/link-jobs/{job_id}/rows")
-def get_link_job_rows(job_id: int) -> dict[str, Any]:
+def get_link_job_rows(job_id: int, offset: int = 0, limit: int = 50) -> dict[str, Any]:
     job = get_link_job(job_id)
     if not job:
         raise HTTPException(404, "Link job not found")
+    all_rows = job.get("rows") or []
+    total = len(all_rows)
+    off = max(0, int(offset))
+    lim = max(1, min(int(limit), 200))
+    page_rows = all_rows[off: off + lim]
     rows = []
-    for r in (job.get("rows") or []):
+    for r in page_rows:
         res = r.get("result") or {}
+        imgs = res.get("downloaded_images") or []
+        # expose a safe image URL for the first local image
+        first_img = None
+        for it in imgs:
+            p = (it.get("path") if isinstance(it, dict) else it)
+            if p:
+                name = Path(str(p)).name
+                first_img = f"/api/link-jobs/{job_id}/image?name={name}"
+                break
         rows.append({
             "row_index": r.get("row_index"),
             "sku": r.get("sku"),
@@ -486,14 +503,17 @@ def get_link_job_rows(job_id: int) -> dict[str, Any]:
             "error": r.get("error"),
             "name_ar": res.get("name_ar"),
             "name_en": res.get("name_en"),
+            "desc_ar": res.get("desc_ar"),
+            "desc_en": res.get("desc_en"),
             "price": res.get("price"),
-            "downloaded_images": res.get("downloaded_images") or [],
+            "image_url": first_img,
+            "image_count": len(imgs),
             "extraction_source": res.get("extraction_source"),
             "confidence": res.get("confidence"),
             "notes": res.get("notes"),
             "duration_ms": res.get("duration_ms"),
         })
-    return {"rows": rows}
+    return {"rows": rows, "total": total, "offset": off, "limit": lim}
 
 
 @app.get("/api/link-jobs/{job_id}/export")
@@ -534,3 +554,23 @@ def export_link_job_images(job_id: int) -> FileResponse:
     except ValueError as e:
         raise HTTPException(404, str(e))
     return FileResponse(path, filename=path.name, media_type="application/zip")
+
+
+@app.get("/api/link-jobs/{job_id}/image")
+def get_link_job_image(job_id: int, name: str) -> FileResponse:
+    """Serve a downloaded image by file name (for table preview)."""
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    safe = Path(name).name
+    # search inside job images dir
+    from .link_import import _job_dir
+    base = _job_dir(job_id) / "images"
+    if not base.exists():
+        raise HTTPException(404, "Image not found")
+    # find the file (may be in sku subfolder)
+    matches = list(base.rglob(safe))
+    if not matches:
+        raise HTTPException(404, "Image not found")
+    p = matches[0]
+    return FileResponse(p, filename=p.name)

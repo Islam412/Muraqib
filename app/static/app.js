@@ -793,6 +793,7 @@ function showPage(page) {
   if (page === "evaluate") loadGoldenList();
   if (page === "settings") loadSettings();
   if (page === "upload") loadRecent();
+  if (page === "link-import") { if (state.linkJobId) { loadLinkRows().catch(()=>{}); pollLinkJob().catch(()=>{}); } }
 }
 
 
@@ -811,7 +812,7 @@ function setLinkProcessProgress(pct, label) {
 }
 
 async function downloadLinkJobFile(kind) {
-  if (!state.linkJobId) return;
+  if (!state.linkJobId) { toast(t('noData') || 'No link job selected', 'error'); return; }
   const map = {
     log:    { url: `/api/link-jobs/${state.linkJobId}/log`,    btn: $("linkLogBtn"),    fallback: `link_import_${state.linkJobId}_log.csv` },
     images: { url: `/api/link-jobs/${state.linkJobId}/images`, btn: $("linkImagesBtn"), fallback: `link_import_${state.linkJobId}_images.zip` },
@@ -914,6 +915,11 @@ async function startLinkJob() {
     const data = await uploadLinkJobFile(file, limit, useAi);
     setLinkUploadProgress(100, 'Upload: 100%');
     state.linkJobId = data.job_id;
+    try { localStorage.setItem('muraqib_link_job_id', String(data.job_id)); } catch {}
+    state.linkRowsOffset = 0;
+    state.linkRowsLimit = 20;
+    state.linkRowsTotal = 0;
+    const lrb = $("linkRowsBody"); if (lrb) lrb.innerHTML = `<tr><td colspan="7" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
     $("linkJobStatus").textContent = `Job #${data.job_id} queued`;
     $("linkJobMeta").textContent = `Rows: ${data.total_rows || 0} (limit=${data.limit ?? 'all'}, ai=${data.use_ai ? 'on' : 'off'})`;
     if (state.linkJobPoll) clearInterval(state.linkJobPoll);
@@ -934,6 +940,73 @@ function fmtDuration(sec) {
   return `${m}m ${s}s`;
 }
 
+
+function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
+
+async function loadLinkRows() {
+  if (!state.linkJobId) return;
+  state._linkRowsLastFetch = Date.now();
+  const offset = state.linkRowsOffset || 0;
+  const limit = state.linkRowsLimit || 20;
+  let res, data;
+  try {
+    res = await fetch(`/api/link-jobs/${state.linkJobId}/rows?offset=${offset}&limit=${limit}`);
+    data = await res.json().catch(() => ({}));
+  } catch (e) {
+    const body = $("linkRowsBody");
+    if (body) body.innerHTML = `<tr><td colspan="7" class="empty">Failed to load rows (is server running?)</td></tr>`;
+    return;
+  }
+  if (!res.ok) {
+    const body = $("linkRowsBody");
+    if (body) body.innerHTML = `<tr><td colspan="7" class="empty">${esc(data.detail || 'Failed to load rows')}</td></tr>`;
+    return;
+  }
+  const allRows = data.rows || [];
+  // backward-compat: old API had no pagination fields
+  const total = Number(data.total != null ? data.total : allRows.length);
+  const rows = (data.total != null) ? allRows : allRows.slice(offset, offset + limit);
+  state.linkRowsTotal = total;
+  const body = $("linkRowsBody");
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="7" class="empty">${esc(t("noData"))}</td></tr>`;
+  } else {
+    body.innerHTML = rows.map(r => {
+      let imgUrl = r.image_url || '';
+      if (!imgUrl && Array.isArray(r.downloaded_images) && r.downloaded_images.length) {
+        const first = r.downloaded_images[0];
+        const name = (first && typeof first === 'object') ? (first.name || (first.path || '').split(/[\\/]/).pop()) : String(first || '').split(/[\\/]/).pop();
+        if (name) imgUrl = `/api/link-jobs/${state.linkJobId}/image?name=${encodeURIComponent(name)}`;
+      }
+      const img = imgUrl ? `<img src="${esc(imgUrl)}" alt="" style="width:48px;height:48px;object-fit:cover;border-radius:6px;border:1px solid #ddd;background:#f7f7f7" loading="lazy" onerror="this.style.display='none'" />` : `<span class="muted small">-</span>`;
+      const nameAr = esc(r.name_ar || '');
+      const nameEn = esc(r.name_en || '');
+      const descAr = esc((r.desc_ar || '').slice(0, 140));
+      const descEn = esc((r.desc_en || '').slice(0, 140));
+      const status = esc(r.status || '');
+      const sku = esc(r.sku || '');
+      return `<tr>
+        <td>${img}</td>
+        <td>${sku}</td>
+        <td title="${nameAr}">${nameAr || '<span class="muted">-</span>'}</td>
+        <td title="${nameEn}">${nameEn || '<span class="muted">-</span>'}</td>
+        <td title="${esc(r.desc_ar || '')}" style="max-width:260px;white-space:normal">${descAr || '<span class="muted">-</span>'}</td>
+        <td title="${esc(r.desc_en || '')}" style="max-width:260px;white-space:normal">${descEn || '<span class="muted">-</span>'}</td>
+        <td>${status}</td>
+      </tr>`;
+    }).join('');
+  }
+  const meta = $("linkRowsMeta");
+  const pageInfo = $("linkPageInfo");
+  const from = total ? offset + 1 : 0;
+  const to = Math.min(offset + rows.length, total);
+  if (meta) meta.textContent = total ? `${from}-${to} / ${total}` : '';
+  if (pageInfo) pageInfo.textContent = total ? `${Math.floor(offset/limit)+1} / ${Math.max(1, Math.ceil(total/limit))}` : '';
+  const prev = $("linkPrevBtn"); const next = $("linkNextBtn");
+  if (prev) prev.disabled = offset <= 0;
+  if (next) next.disabled = (offset + limit) >= total;
+}
+
 async function pollLinkJob() {
   if (!state.linkJobId) return;
   try {
@@ -950,6 +1023,9 @@ async function pollLinkJob() {
     const parts = [`ok: ${summary.ok ?? 0}`, `errors: ${summary.errors ?? 0}`];
     if (summary.avg_ms) parts.push(`avg ${Math.round(summary.avg_ms)}ms/row`);
     if (summary.concurrency) parts.push(`${summary.concurrency} workers`);
+    if (summary.deduped) parts.push(`dedup: ${summary.deduped}`);
+    if (summary.ai_requests != null) parts.push(`AI req: ${summary.ai_requests} (${summary.ai_rows ?? 0} rows, batch ${summary.ai_batch_size ?? '-'})`);
+    if (summary.total_tokens) parts.push(`tokens: ${summary.total_tokens} (p${summary.prompt_tokens ?? 0}/c${summary.completion_tokens ?? 0})`);
     if (summary.output_xlsx) parts.push("Excel ready");
 
     // ETA from the observed throughput of this job.
@@ -963,16 +1039,26 @@ async function pollLinkJob() {
     }
     $("linkJobMeta").textContent = parts.join(" | ") + eta;
 
-    if (data.status === "done" || data.status === "cancelled") {
-      if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
-      setLinkRunning(false);
-      setLinkProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
+    // refresh rows table while running/done
+    if (!state._linkRowsLastFetch || (Date.now() - state._linkRowsLastFetch) > 2000 || data.status === "done" || data.status === "cancelled") {
+      loadLinkRows().catch(()=>{});
+    }
+
+    // show download buttons whenever rows exist (even during running)
+    if (state.linkJobId && (processed > 0 || data.status === "done" || data.status === "cancelled")) {
       $("linkExportBtn").classList.remove("hidden");
       $("linkImagesBtn").classList.remove("hidden");
       $("linkLogBtn").classList.remove("hidden");
       $("linkExportBtn").onclick = () => downloadLinkJobFile('excel');
       $("linkImagesBtn").onclick = () => downloadLinkJobFile('images');
       $("linkLogBtn").onclick = () => downloadLinkJobFile('log');
+    }
+
+    if (data.status === "done" || data.status === "cancelled") {
+      if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+      setLinkRunning(false);
+      setLinkProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
+      loadLinkRows().catch(()=>{});
       if (data.status === "cancelled") {
         setStatus(t("linkCancelled"));
         toast(t("linkCancelled"), "info");
@@ -1008,6 +1094,7 @@ async function cancelLinkJob() {
     if (btn) btn.disabled = false;
   }
 }
+
 function wire() {
   $("langBtn").addEventListener("click", () => { state.lang = state.lang === "ar" ? "en" : "ar"; applyI18n(); });
   $("themeBtn").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; applyI18n(); });
@@ -1039,6 +1126,9 @@ function wire() {
   if (linkBtn) linkBtn.addEventListener("click", startLinkJob);
   const linkCancelBtn = $("linkCancelBtn");
   if (linkCancelBtn) linkCancelBtn.addEventListener("click", cancelLinkJob);
+  const lp = $("linkPrevBtn"); if (lp) lp.addEventListener("click", () => { state.linkRowsOffset = Math.max(0, (state.linkRowsOffset||0) - (state.linkRowsLimit||20)); loadLinkRows().catch(()=>{}); });
+  const ln = $("linkNextBtn"); if (ln) ln.addEventListener("click", () => { const total=state.linkRowsTotal||0; const lim=state.linkRowsLimit||20; const next=(state.linkRowsOffset||0)+lim; if (next < total) { state.linkRowsOffset = next; loadLinkRows().catch(()=>{}); } });
+
   $("confirmMappingBtn").addEventListener("click", confirmMapping);
   $("exportBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/export`));
   $("exportAllProductsBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/products/export`));
@@ -1105,10 +1195,18 @@ function wire() {
 const typesReady = loadTypes();
 wire();
 typesReady.then(populateMissedTypes);
+try { const saved = Number(localStorage.getItem('muraqib_link_job_id') || 0); if (saved > 0) state.linkJobId = saved; } catch {}
 applyI18n();
 const initialPage = (location.hash || '').replace('#','');
 if (initialPage && document.getElementById('page-' + initialPage)) showPage(initialPage);
 loadRecent();
+if (state.linkJobId) {
+  // validate saved job exists on this server/db
+  fetch(`/api/link-jobs/${state.linkJobId}`).then(r => {
+    if (!r.ok) throw new Error('missing');
+    pollLinkJob().catch(()=>{}); loadLinkRows().catch(()=>{});
+  }).catch(() => { state.linkJobId = null; try { localStorage.removeItem('muraqib_link_job_id'); } catch {} });
+}
 
 fetch("/api/health")
   .then((r) => r.json())

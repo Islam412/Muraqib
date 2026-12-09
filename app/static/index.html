@@ -203,6 +203,36 @@
               <div class="progress-track" style="margin-top:4px"><div id="linkJobBar" class="progress-fill" style="width:0%"></div></div>
             </div>
             <div class="small muted" id="linkJobMeta" style="margin-top:8px"></div>
+
+              <div class="table-card" style="margin-top:14px">
+                <div class="table-head">
+                  <div>
+                    <h3 data-i18n="linkResultsTitle">Results</h3>
+                    <span class="muted small" id="linkRowsMeta"></span>
+                  </div>
+                  <div class="filters">
+                    <button id="linkPrevBtn" class="pill" type="button" data-i18n="prev">Prev</button>
+                    <span class="muted small" id="linkPageInfo"></span>
+                    <button id="linkNextBtn" class="pill" type="button" data-i18n="next">Next</button>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table class="results">
+                    <thead><tr>
+                      <th data-i18n="thImage">Image</th>
+                      <th data-i18n="thSku">SKU</th>
+                      <th data-i18n="linkNameAr">Name (AR)</th>
+                      <th data-i18n="linkNameEn">Name (EN)</th>
+                      <th data-i18n="linkDescAr">Description (AR)</th>
+                      <th data-i18n="linkDescEn">Description (EN)</th>
+                      <th data-i18n="thStatus">Status</th>
+                    </tr></thead>
+                    <tbody id="linkRowsBody">
+                      <tr><td colspan="7" class="empty" data-i18n="noData">No data yet.</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
           </div>
         </section>
 
@@ -396,5 +426,6 @@
   </div>
   <script src="/static/i18n.js"></script>
   <script src="/static/app.js"></script>
+
 </body>
 </html>

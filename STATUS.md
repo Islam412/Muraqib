@@ -194,3 +194,23 @@
   الـ job. متحقق على job 14: ZIP رجّع 200 وبداخله 24 ملف بأسماء SKU. — الملفات:
   `app/link_import.py`, `app/main.py`, `app/static/index.html`, `app/static/app.js`,
   `app/static/i18n.js`, `STATUS.md`.
+
+- **2026-12-09 — Batching لطلبات AI في Link Import:** دمج صفوف الـ AI النصية في طلب واحد
+  (افتراضي 10 صفوف/طلب، `LINK_AI_BATCH_SIZE` قابل للضبط 1-20) بدل طلب لكل صف. التنفيذ:
+  phase 1 scrape/download/free-fill بالتوازي (بدون LLM) → phase 2 batching للصفوف
+  النصية المحتاجة AI عبر `_ai_extract_batch()` → phase 3 finalize+persist؛ صفوف الصورة-فقط
+  (vision) تظل طلب/صف. ملخص الـ job يرجع `ai_requests/ai_rows/ai_batch_size`. smoke وهمي
+  (25 صف، batch=10): 3 طلبات AI بأحجام 10/10/5. — الملفات: `app/link_import.py`,
+  `.env.example`, `STATUS.md`.
+
+- **2026-12-09 — Dedup + قياس توكنز Link Import:** (1) Dedup قبل المعالجة: نفس
+  `source_url`/`image_url` (أو SKU) يتعالج مرة واحدة وتُنسخ النتيجة للصفوف المكررة
+  (`dedup_of_row_index`) بدون scrape/AI إضافي. (2) تسجيل usage من رد DeepSeek/المزوّد
+  (`prompt_tokens/completion_tokens/total_tokens`)؛ للدفعات يتم تقسيمها تقريبًا على
+  عدد الصفوف في الدفعة، ويتجمع الإجمالي في ملخص الـ job ويُعرض في UI. smoke وهمي (6 صفوف
+  منهم 2 مكرر): `ai_requests=1, ai_rows=4, deduped=2, total_tokens=480`. — الملفات:
+  `app/providers.py`, `app/link_import.py`, `app/static/app.js`, `STATUS.md`.
+
+- **2026-12-09 ? Link Import: results table + image preview + pagination + import/export:** Added a results table in the Link Import page showing image thumbnail, SKU, Name (AR/EN), Description (AR/EN), and status, with Prev/Next pagination (`GET /api/link-jobs/{id}/rows?offset&limit`). Added `GET /api/link-jobs/{id}/image?name=...` for row image preview. Import/Export buttons confirmed: upload+Start (import) and Download result Excel / Download images ZIP (SKU names) / Download log CSV (export). Files: `app/main.py`, `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `STATUS.md`.
+
+- **2026-12-09 ? Rollback:** Reverted the last UI-only cost-saving popup questionnaire (user clarified they wanted questions for them, not a UI popup). Link Import table/image/ZIP fixes remain. ? files: `app/static/index.html`, `app/static/app.js`, `app/static/styles.css`, `app/static/i18n.js`, `STATUS.md`.
