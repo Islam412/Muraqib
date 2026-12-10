@@ -6,7 +6,7 @@
 > «سجل التغييرات» بالتاريخ والملفات المتأثرة، ويُحدَّث قسم «اللي فاضل».
 > لا تبدأ خطوة جديدة قبل تحديث الحالة بعد الخطوة السابقة.
 
-آخر تحديث: 2026-12-09
+آخر تحديث: 2026-12-10
 
 ---
 
@@ -210,6 +210,27 @@
   عدد الصفوف في الدفعة، ويتجمع الإجمالي في ملخص الـ job ويُعرض في UI. smoke وهمي (6 صفوف
   منهم 2 مكرر): `ai_requests=1, ai_rows=4, deduped=2, total_tokens=480`. — الملفات:
   `app/providers.py`, `app/link_import.py`, `app/static/app.js`, `STATUS.md`.
+
+- **2026-12-10 — صفحة الاستهلاك + حفظ العمليات + تكلفة تقديرية + فلاتر:** إضافة تبويب/صفحة
+  منفصلة `#usage` لاستهلاك Link Import: جدول بكل العمليات (من DB) مع التاريخ/الملف/الحالة/
+  الصفوف/AI requests/التوكنز/التكلفة التقديرية، إجماليات، وفلاتر (اليوم/آخر 7 أيام/آخر 30 يوم/
+  هذا الشهر/الشهر الماضي/مخصص + حالة). أزرار لكل عملية: فتح + تحميل Excel/صور ZIP/Log في أي وقت.
+  API جديد `GET /api/link-jobs` لقائمة العمليات. التكلفة التقديرية تُحسب من التوكنز عبر
+  `AI_COST_PROMPT_PER_1M_USD` و`AI_COST_COMPLETION_PER_1M_USD` (افتراضي 0). تخزين العمليات
+  موجود في SQLite (`link_jobs/link_rows`) والملفات على القرص تحت `data/link_jobs/`.
+  تحقق: py_compile + pytest 53 passed,1 skipped + node --check. — الملفات:
+  `app/main.py`, `app/link_import.py`, `app/providers.py`, `app/static/index.html`,
+  `app/static/app.js`, `app/static/i18n.js`, `.env.example`, `STATUS.md`.
+
+- **2026-12-10 — تسريع رفع Link Import + إصلاح سلوك الـ progress:** السبب: الـ progress bar كان يقيس بايتس الإرسال فقط (على localhost يقفز 0→100 فورًا) بينما طلب `/api/link-jobs` كان ينتظر نسخ الملف + قراءة/parse الإكسيل (`create_link_job/read_link_rows`) قبل الرد. الإصلاح: `create_link_job` بقى إنشاء job سريع فقط؛ قراءة الإكسيل انتقلت للخلفية داخل `run_link_job` (phase=parsing ثم processing) مع تحديث `total_rows` بعد الـ parse؛ و`read_link_rows` بقى `openpyxl read_only+data_only` مع streaming. الـ UI يعرض "Processing: preparing file..." لحد ما يظهر total_rows. تحقق: pytest 53 passed,1 skipped + node --check. — الملفات: `app/main.py`, `app/link_import.py`, `app/static/app.js`, `STATUS.md`.
+
+- **2026-12-10 — تسريع معالجة Link Import (pipelined + parallel AI batches):** تنفيذ طلب "ماشي" لتحسين السرعة: (1) pipeline المعالجة بدل 3 مراحل متسلسلة كاملة — تجهيز الصفوف بالتوازي ويبدأ الـ AI فور جهوز دفعة نصية، مع حفظ فوري لكل صف جاهز؛ (2) تشغيل دفعات AI النصية بالتوازي (`LINK_AI_CONCURRENCY` افتراضي 3، 1-8) مع قفل state؛ (3) تخطي scrape لصفحة المنتج عندما صف المصدر يحتوي بيانات كافية (اسم/سعر + صورة) أو الرابط صورة مباشرة (مع الإبقاء على Noon API المجاني كـ fast path). صفوف image-only/vision تظل طلب/صف. أمان: استثناءات دفعة الـ AI لا تُسقط الصفوف. تحقق: py_compile + pytest 53 passed,1 skipped + smoke وهمي (6 صفوف، 1 مكرر، وصف ناقص): 1 AI request / 5 صفوف / deduped=1 / 750 tokens / 2.44s. uvicorn أُعيد تشغيله على 8000. — الملفات: `app/link_import.py`, `.env.example`, `STATUS.md`.
+
+- **2026-12-10 — ضبط بطء الـ bulk:** ملاحظة المستخدم إن bulk batching بطّأ المعالجة. السبب المحتمل: batch=10 بيكوّن prompt كبير فيستغرق الـ LLM وقت أطول. تعديل افتراضي آمن: `LINK_AI_BATCH_SIZE` من 10→5 (توازن سرعة/تكلفة) مع الإبقاء على التوازي `LINK_AI_CONCURRENCY=3`؛ القيم قابلة للضبط من `.env`. تحقق: py_compile. — الملفات: `app/link_import.py`, `.env.example`, `STATUS.md`.
+
+- **2026-12-10 — ضبط المستخدم للتجربة:** بناءً على طلب المستخدم، تم ضبط `LINK_AI_BATCH_SIZE=1` في `.env` المحلي لتجربة أسرع (طلبات AI أصغر/متوازية) مع الإبقاء على `LINK_AI_CONCURRENCY=3`؛ أُعيد تشغيل uvicorn على 8000 لالتقاط الإعداد. — الملفات: `.env` (محلي)، `STATUS.md`.
+
+- **2026-12-10 — إصلاح صفحة Usage (التحميل + التاريخ):** المستخدم أبلغ أن روابط التحميل في Usage لا تعمل وطلب إضافة التاريخ. تم (1) جعل تحميل Excel/ZIP/Log من Usage/Link Import عبر رابط مباشر (`<a download>` + fallback) بدل fetch->blob الذي كان قد يفشل صامتًا في بعض المتصفحات؛ (2) إظهار تاريخ الإنشاء + تاريخ الانتهاء في جدول Usage وتوضيح عنوان العمود؛ (3) إصلاح مفاتيح i18n العربية/الإنجليزية للتاريخ/العنوان. التحقق: node --check. — الملفات: `app/static/app.js`, `app/static/index.html`, `app/static/i18n.js`, `STATUS.md`.
 
 - **2026-12-09 ? Link Import: results table + image preview + pagination + import/export:** Added a results table in the Link Import page showing image thumbnail, SKU, Name (AR/EN), Description (AR/EN), and status, with Prev/Next pagination (`GET /api/link-jobs/{id}/rows?offset&limit`). Added `GET /api/link-jobs/{id}/image?name=...` for row image preview. Import/Export buttons confirmed: upload+Start (import) and Download result Excel / Download images ZIP (SKU names) / Download log CSV (export). Files: `app/main.py`, `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `STATUS.md`.
 

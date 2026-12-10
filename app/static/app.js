@@ -765,8 +765,8 @@ function updateTopbar() {
   const title = $("pageTitle");
   const eyebrow = $("pageEyebrow");
   const subtitle = $("pageSubtitle");
-  const pageKey = { upload: "navUpload", "link-import": "navLinkImport", progress: "navProgress", results: "navResults", review: "navReview", evaluate: "navEvaluate", settings: "navSettings" }[state.page] || "navUpload";
-  const subKey = { upload: "heroBody", "link-import": "linkImportHint", progress: "progressHint", results: "insightsHint", review: "reviewHint", evaluate: "evaluateHint", settings: "settingsHint" }[state.page] || "heroBody";
+  const pageKey = { upload: "navUpload", "link-import": "navLinkImport", usage: "navUsage", progress: "navProgress", results: "navResults", review: "navReview", evaluate: "navEvaluate", settings: "navSettings" }[state.page] || "navUpload";
+  const subKey = { upload: "heroBody", "link-import": "linkImportHint", usage: "usageHint", progress: "progressHint", results: "insightsHint", review: "reviewHint", evaluate: "evaluateHint", settings: "settingsHint" }[state.page] || "heroBody";
   if (title) title.textContent = t(pageKey);
   if (eyebrow) eyebrow.textContent = t("eyebrow");
   if (subtitle) subtitle.textContent = t(subKey);
@@ -794,6 +794,7 @@ function showPage(page) {
   if (page === "settings") loadSettings();
   if (page === "upload") loadRecent();
   if (page === "link-import") { if (state.linkJobId) { loadLinkRows().catch(()=>{}); pollLinkJob().catch(()=>{}); } }
+  if (page === "usage") loadUsage().catch(() => {});
 }
 
 
@@ -811,35 +812,28 @@ function setLinkProcessProgress(pct, label) {
   if (txt) txt.textContent = label || `Processing: ${Math.round(pct)}%`;
 }
 
-async function downloadLinkJobFile(kind) {
-  if (!state.linkJobId) { toast(t('noData') || 'No link job selected', 'error'); return; }
+async function downloadLinkJobFile(kind, jobId = null) {
+  const jid = jobId ?? state.linkJobId;
+  if (!jid) { toast(t('noData') || 'No link job selected', 'error'); return; }
   const map = {
-    log:    { url: `/api/link-jobs/${state.linkJobId}/log`,    btn: $("linkLogBtn"),    fallback: `link_import_${state.linkJobId}_log.csv` },
-    images: { url: `/api/link-jobs/${state.linkJobId}/images`, btn: $("linkImagesBtn"), fallback: `link_import_${state.linkJobId}_images.zip` },
-    excel:  { url: `/api/link-jobs/${state.linkJobId}/export`, btn: $("linkExportBtn"), fallback: `link_import_${state.linkJobId}.xlsx` },
+    log:    { url: `/api/link-jobs/${jid}/log`,    btn: jobId ? null : $("linkLogBtn"),    fallback: `link_import_${jid}_log.csv` },
+    images: { url: `/api/link-jobs/${jid}/images`, btn: jobId ? null : $("linkImagesBtn"), fallback: `link_import_${jid}_images.zip` },
+    excel:  { url: `/api/link-jobs/${jid}/export`, btn: jobId ? null : $("linkExportBtn"), fallback: `link_import_${jid}.xlsx` },
   };
   const cfg = map[kind] || map.excel;
   const btn = cfg.btn;
   if (btn) btn.disabled = true;
   try {
-    const res = await fetch(cfg.url);
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(data.detail || 'Download failed');
-    }
-    const blob = await res.blob();
-    const cd = res.headers.get('content-disposition') || '';
-    const m = cd.match(/filename="?([^";]+)"?/i);
-    const name = m ? m[1] : cfg.fallback;
+    // Direct navigation is the most reliable way to trigger browser download.
     const a = document.createElement('a');
-    const obj = URL.createObjectURL(blob);
-    a.href = obj;
-    a.download = name;
+    a.href = cfg.url;
+    a.download = cfg.fallback;
+    a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(obj), 1000);
   } catch (err) {
+    try { window.open(cfg.url, '_blank'); } catch {}
     toast(err.message || 'Download failed', 'error');
   } finally {
     if (btn) btn.disabled = false;
@@ -914,6 +908,7 @@ async function startLinkJob() {
     if (useAi && !(await aiProviderReady())) toast(t("aiNotConfigured"), "error");
     const data = await uploadLinkJobFile(file, limit, useAi);
     setLinkUploadProgress(100, 'Upload: 100%');
+    setLinkProcessProgress(0, 'Processing: preparing file...');
     state.linkJobId = data.job_id;
     try { localStorage.setItem('muraqib_link_job_id', String(data.job_id)); } catch {}
     state.linkRowsOffset = 0;
@@ -921,7 +916,8 @@ async function startLinkJob() {
     state.linkRowsTotal = 0;
     const lrb = $("linkRowsBody"); if (lrb) lrb.innerHTML = `<tr><td colspan="7" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
     $("linkJobStatus").textContent = `Job #${data.job_id} queued`;
-    $("linkJobMeta").textContent = `Rows: ${data.total_rows || 0} (limit=${data.limit ?? 'all'}, ai=${data.use_ai ? 'on' : 'off'})`;
+    const rowsLabel = (data.total_rows == null) ? '...' : data.total_rows;
+    $("linkJobMeta").textContent = `Rows: ${rowsLabel} (limit=${data.limit ?? 'all'}, ai=${data.use_ai ? 'on' : 'off'})`;
     if (state.linkJobPoll) clearInterval(state.linkJobPoll);
     await pollLinkJob();
     state.linkJobPoll = setInterval(pollLinkJob, 1500);
@@ -1007,6 +1003,153 @@ async function loadLinkRows() {
   if (next) next.disabled = (offset + limit) >= total;
 }
 
+let _usageCache = [];
+
+function _usageDateOf(job){ return job.created_at || (job.summary && job.summary.finished_at) || ''; }
+
+function _usageRangeBounds(){
+  const v = $("usageRange")?.value || 'all';
+  const now = new Date();
+  const startOfDay = (d)=> new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0,0,0,0);
+  const endOfDay = (d)=> new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23,59,59,999);
+  let from=null, to=null;
+  if (v==='today'){ from=startOfDay(now); to=endOfDay(now); }
+  else if (v==='7d'){ to=endOfDay(now); from=new Date(startOfDay(now).getTime()-6*86400000); }
+  else if (v==='30d'){ to=endOfDay(now); from=new Date(startOfDay(now).getTime()-29*86400000); }
+  else if (v==='this_month'){ from=new Date(now.getFullYear(), now.getMonth(), 1,0,0,0,0); to=endOfDay(new Date(now.getFullYear(), now.getMonth()+1, 0)); }
+  else if (v==='last_month'){ from=new Date(now.getFullYear(), now.getMonth()-1, 1,0,0,0,0); to=endOfDay(new Date(now.getFullYear(), now.getMonth(), 0)); }
+  else if (v==='custom'){
+    const f=$("usageFrom")?.value; const tv=$("usageTo")?.value;
+    if (f) from=new Date(f+'T00:00:00');
+    if (tv) to=new Date(tv+'T23:59:59');
+  }
+  return {from,to};
+}
+
+function _syncUsageRangeInputs(){
+  const v = $("usageRange")?.value || 'all';
+  const custom = v === 'custom';
+  ["usageFrom","usageTo"].forEach(id=>{ const el=$(id); if (el) { el.disabled = !custom; el.style.opacity = custom ? '1' : '0.6'; } });
+}
+
+function renderUsage(){
+  const tbody = $("usageTbody"); if (!tbody) return;
+  const statusF = $("usageStatus")?.value || 'all';
+  const {from,to} = _usageRangeBounds();
+  const rows = (_usageCache||[]).filter(j=>{
+    if (statusF !== 'all' && (j.status||'') !== statusF) return false;
+    if (from || to){
+      const ds = _usageDateOf(j);
+      const d = ds ? new Date(ds) : null;
+      if (!d || isNaN(d.getTime())) return false;
+      if (from && d < from) return false;
+      if (to && d > to) return false;
+    }
+    return true;
+  });
+
+  let totalRows=0, pt=0, ct=0, ttok=0, cost=0;
+  for (const j of rows){
+    const s=j.summary||{};
+    totalRows += Number(s.total_rows||0);
+    pt += Number(s.prompt_tokens||0);
+    ct += Number(s.completion_tokens||0);
+    ttok += Number(s.total_tokens||0);
+    cost += Number(s.estimated_cost_usd||0);
+  }
+  const set = (id,val)=>{ const el=$(id); if(el) el.textContent=val; };
+  set("usageJobsCount", String(rows.length));
+  set("usageRowsCount", String(totalRows));
+  set("usageTokensTotal", String(ttok));
+  set("usageCostTotal", `$${cost.toFixed(6)}`);
+  set("usageMeta", `prompt: ${pt} | completion: ${ct} | total: ${ttok} | ${rows.length} job(s)`);
+
+  if (!rows.length){
+    tbody.innerHTML = `<tr><td colspan="9" class="muted">${esc(t('noData'))}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows.map(j=>{
+    const s=j.summary||{};
+    const fmtD = (v)=> (v||'').replace('T',' ').replace('Z','').slice(0,19);
+    const created = fmtD(j.created_at||'');
+    const finished = fmtD(s.finished_at||'');
+    const dateHtml = `${esc(created)}${finished ? `<div class="muted small" title="finished">→ ${esc(finished)}</div>` : ''}`;
+    const rowsTxt = `${s.processed ?? 0}/${s.total_rows ?? 0} (ok ${s.ok ?? 0} / err ${s.errors ?? 0} / dup ${s.deduped ?? 0})`;
+    const aiTxt = `${s.ai_requests ?? 0} / ${s.ai_rows ?? 0} / ${s.ai_batch_size ?? '-'}`;
+    const tokTxt = `${s.prompt_tokens ?? 0} / ${s.completion_tokens ?? 0} / ${s.total_tokens ?? 0}`;
+    const costTxt = `$${Number(s.estimated_cost_usd||0).toFixed(6)}`;
+    const hasOut = !!s.output_xlsx;
+    return `<tr>
+      <td>#${j.id}</td>
+      <td style="white-space:nowrap">${dateHtml}</td>
+      <td title="${esc(j.input_name||'')}">${esc((j.input_name||'').slice(0,42))}</td>
+      <td>${esc(j.status||'')}</td>
+      <td>${esc(rowsTxt)}</td>
+      <td>${esc(aiTxt)}</td>
+      <td>${esc(tokTxt)}</td>
+      <td>${esc(costTxt)}</td>
+      <td style="white-space:nowrap">
+        <button class="btn-secondary small" data-uj="open" data-id="${j.id}">${esc(t('open'))}</button>
+        <button class="btn-secondary small" data-uj="excel" data-id="${j.id}" ${hasOut?'':'disabled'}>Excel</button>
+        <button class="btn-secondary small" data-uj="images" data-id="${j.id}">ZIP</button>
+        <button class="btn-secondary small" data-uj="log" data-id="${j.id}">Log</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function loadUsage(){
+  try {
+    const res = await fetch('/api/link-jobs?limit=1000');
+    const data = await res.json().catch(()=>({}));
+    if (!res.ok) throw new Error(data.detail || 'Failed to load jobs');
+    _usageCache = data.jobs || [];
+    renderUsage();
+  } catch (e) {
+    console.error(e);
+    const tbody = $("usageTbody");
+    if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="muted">${esc(e.message || 'Failed')}</td></tr>`;
+  }
+}
+
+function bindUsageActions(){
+  const tbody = $("usageTbody");
+  if (tbody && !tbody.dataset.bound) {
+    tbody.dataset.bound = '1';
+    tbody.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-uj]');
+      if (!btn) return;
+      const id = Number(btn.dataset.id);
+      const action = btn.dataset.uj;
+      if (!id) return;
+      if (action === 'open') {
+        state.linkJobId = id;
+        localStorage.setItem('muraqib_link_job_id', String(id));
+        showPage('link-import');
+        await loadLinkRows().catch(()=>{});
+        await pollLinkJob().catch(()=>{});
+        return;
+      }
+      if (action === 'excel' || action === 'images' || action === 'log') {
+        await downloadLinkJobFile(action, id);
+      }
+    });
+  }
+  $("usageRefreshBtn")?.addEventListener('click', () => loadUsage());
+  $("usageApplyBtn")?.addEventListener('click', () => renderUsage());
+  $("usageResetBtn")?.addEventListener('click', () => {
+    if ($("usageRange")) $("usageRange").value = 'all';
+    if ($("usageStatus")) $("usageStatus").value = 'all';
+    if ($("usageFrom")) $("usageFrom").value = '';
+    if ($("usageTo")) $("usageTo").value = '';
+    _syncUsageRangeInputs();
+    renderUsage();
+  });
+  $("usageRange")?.addEventListener('change', () => { _syncUsageRangeInputs(); if ($("usageRange").value !== 'custom') renderUsage(); });
+  $("usageStatus")?.addEventListener('change', () => renderUsage());
+  _syncUsageRangeInputs();
+}
+
 async function pollLinkJob() {
   if (!state.linkJobId) return;
   try {
@@ -1017,7 +1160,11 @@ async function pollLinkJob() {
     const total = Number(summary.total_rows || data.row_count || 0);
     const processed = Number(summary.processed || 0);
     const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (data.status === "done" ? 100 : 0);
-    setLinkProcessProgress(pct, `Processing: ${pct}% (${processed}/${total || '?'})`);
+    const phase = summary.phase;
+    const procLabel = (total > 0)
+      ? `Processing: ${pct}% (${processed}/${total})`
+      : ((phase === 'parsing' || phase === 'uploaded' || phase === 'queued_parse') ? 'Processing: preparing file...' : `Processing: ${pct}% (${processed}/${total || '?'})`);
+    setLinkProcessProgress(pct, procLabel);
     $("linkJobStatus").textContent = `Job #${data.id} - ${data.status} (${processed}/${total})`;
 
     const parts = [`ok: ${summary.ok ?? 0}`, `errors: ${summary.errors ?? 0}`];
@@ -1026,6 +1173,7 @@ async function pollLinkJob() {
     if (summary.deduped) parts.push(`dedup: ${summary.deduped}`);
     if (summary.ai_requests != null) parts.push(`AI req: ${summary.ai_requests} (${summary.ai_rows ?? 0} rows, batch ${summary.ai_batch_size ?? '-'})`);
     if (summary.total_tokens) parts.push(`tokens: ${summary.total_tokens} (p${summary.prompt_tokens ?? 0}/c${summary.completion_tokens ?? 0})`);
+    if (summary.estimated_cost_usd) parts.push(`cost: $${Number(summary.estimated_cost_usd).toFixed(6)}`);
     if (summary.output_xlsx) parts.push("Excel ready");
 
     // ETA from the observed throughput of this job.
@@ -1129,25 +1277,26 @@ function wire() {
   const lp = $("linkPrevBtn"); if (lp) lp.addEventListener("click", () => { state.linkRowsOffset = Math.max(0, (state.linkRowsOffset||0) - (state.linkRowsLimit||20)); loadLinkRows().catch(()=>{}); });
   const ln = $("linkNextBtn"); if (ln) ln.addEventListener("click", () => { const total=state.linkRowsTotal||0; const lim=state.linkRowsLimit||20; const next=(state.linkRowsOffset||0)+lim; if (next < total) { state.linkRowsOffset = next; loadLinkRows().catch(()=>{}); } });
 
-  $("confirmMappingBtn").addEventListener("click", confirmMapping);
-  $("exportBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/export`));
-  $("exportAllProductsBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/products/export`));
-  $("exportErrorsBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/errors.xlsx`));
-  $("csvBtn").addEventListener("click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/findings.csv`));
-  $("goldenBtn").addEventListener("click", saveGolden);
-  $("reviewGoldenBtn").addEventListener("click", saveGolden);
-  $("evaluateBtn").addEventListener("click", runEvaluate);
-  $("closePreview").addEventListener("click", () => { $("previewPanel").hidden = true; });
+  const on = (id, evt, fn) => { const el=$(id); if (el) el.addEventListener(evt, fn); };
+  on("confirmMappingBtn","click", confirmMapping);
+  on("exportBtn","click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/export`));
+  on("exportAllProductsBtn","click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/products/export`));
+  on("exportErrorsBtn","click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/errors.xlsx`));
+  on("csvBtn","click", () => state.batchId && (window.location.href = `/api/batches/${state.batchId}/findings.csv`));
+  on("goldenBtn","click", saveGolden);
+  on("reviewGoldenBtn","click", saveGolden);
+  on("evaluateBtn","click", runEvaluate);
+  on("closePreview","click", () => { const p=$("previewPanel"); if (p) p.hidden = true; });
 
-  ["severityFilter", "typeFilter", "statusFilter", "sortSelect"].forEach((id) => $(id).addEventListener("change", renderResults));
-  $("searchInput").addEventListener("input", renderResults);
+  ["severityFilter", "typeFilter", "statusFilter", "sortSelect"].forEach((id) => on(id,"change", renderResults));
+  on("searchInput","input", renderResults);
 
-  $("resultsBody").addEventListener("click", (e) => {
+  on("resultsBody","click", (e) => {
     const btn = e.target.closest("[data-preview]");
     if (btn) preview(btn.dataset.preview, btn.dataset.finding);
   });
 
-  $("reviewList").addEventListener("click", async (e) => {
+  on("reviewList","click", async (e) => {
     const item = e.target.closest(".review-item");
     if (!item) return;
     const id = item.dataset.id;
@@ -1190,6 +1339,7 @@ function wire() {
   const overlay = $("sidebarOverlay");
   if (overlay) overlay.addEventListener("click", () => setSidebar(false));
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") setSidebar(false); });
+  bindUsageActions();
 }
 
 const typesReady = loadTypes();

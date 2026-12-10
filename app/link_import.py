@@ -7,7 +7,7 @@ import re
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from html import unescape
 from io import BytesIO
 from pathlib import Path
@@ -61,8 +61,14 @@ def _row_concurrency() -> int:
 
 
 def _ai_batch_size() -> int:
-    # Default 10 rows/request; clamp 1-20 to control prompt size/cost.
-    return max(1, min(20, int(_cfg_num("LINK_AI_BATCH_SIZE", 10, 1))))
+    # Default 5 rows/request balances cost (fewer calls) vs latency (smaller prompts).
+    # Clamp 1-20. Increase via LINK_AI_BATCH_SIZE for lower cost; decrease for speed.
+    return max(1, min(20, int(_cfg_num("LINK_AI_BATCH_SIZE", 5, 1))))
+
+
+def _ai_batch_concurrency() -> int:
+    # Parallel AI batch requests (text-only). Keep modest to avoid rate limits.
+    return max(1, min(8, int(_cfg_num("LINK_AI_CONCURRENCY", 3, 1))))
 
 
 def _host_failure_limit() -> int:
@@ -285,65 +291,90 @@ def _detect_columns(headers: list[Any]) -> dict[str, int]:
 
 
 def read_link_rows(excel_path: Path) -> dict[str, Any]:
-    wb = load_workbook(excel_path, data_only=True)
-    ws = wb[wb.sheetnames[0]]
-    rows = list(ws.iter_rows(values_only=True))
-    if not rows:
-        return {"headers": [], "columns": {}, "items": [], "sheet_name": ws.title}
-    header_idx = 0
-    for i, row in enumerate(rows[:30]):
-        non_empty = sum(1 for v in row if v not in (None, ""))
-        if non_empty >= 2:
-            header_idx = i
-            break
-    headers = list(rows[header_idx] or [])
-    columns = _detect_columns(headers)
-    items: list[dict[str, Any]] = []
-    for row_pos, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
-        if not row or all(v in (None, "") for v in row):
-            continue
+    # read_only+data_only makes large files much faster/lighter than full load.
+    wb = load_workbook(excel_path, data_only=True, read_only=True)
+    try:
+        ws = wb[wb.sheetnames[0]]
+        rows_iter = ws.iter_rows(values_only=True)
+        first = next(rows_iter, None)
+        if first is None:
+            return {"headers": [], "columns": {}, "items": [], "sheet_name": ws.title}
 
-        def get(col: str) -> Any:
-            idx = columns.get(col)
-            if idx is None or idx >= len(row):
+        buffer: list[tuple[int, tuple[Any, ...]]] = [(1, tuple(first or ()))]
+        for i, row in enumerate(rows_iter, start=2):
+            buffer.append((i, tuple(row or ())))
+            if len(buffer) >= 30:
+                break
+
+        header_idx = 0
+        header_row: tuple[Any, ...] = tuple(first or ())
+        for idx, row in buffer:
+            non_empty = sum(1 for v in row if v not in (None, ""))
+            if non_empty >= 2:
+                header_idx = idx
+                header_row = row
+                break
+
+        headers = list(header_row or [])
+        columns = _detect_columns(headers)
+
+        def _row_to_item(row_pos: int, row: tuple[Any, ...]) -> dict[str, Any] | None:
+            if not row or all(v in (None, "") for v in row):
                 return None
-            return row[idx]
 
-        source_url = str(get("url") or "").strip() or None
-        image_url = str(get("image") or "").strip() or None
-        if not source_url:
-            for v in row:
-                s = str(v or "").strip()
-                if s.startswith("http") and _url_kind(s) != "image_url":
-                    source_url = s
-                    break
-        if not image_url:
-            for v in row:
-                s = str(v or "").strip()
-                if s.startswith("http") and _url_kind(s) == "image_url":
-                    image_url = s
-                    break
-        sku = normalize_sku(get("sku")) or normalize_sku(_product_id_from_url(source_url or "")) or f"ROW_{row_pos}"
-        name = str(get("name") or "").strip() or None
-        price = parse_price(get("price"))
-        if not source_url and not image_url and not name:
-            continue
-        items.append(
-            {
+            def get(col: str) -> Any:
+                cidx = columns.get(col)
+                if cidx is None or cidx >= len(row):
+                    return None
+                return row[cidx]
+
+            source_url = str(get("url") or "").strip() or None
+            image_url = str(get("image") or "").strip() or None
+            if not source_url:
+                for v in row:
+                    s = str(v or "").strip()
+                    if s.startswith("http") and _url_kind(s) != "image_url":
+                        source_url = s
+                        break
+            if not image_url:
+                for v in row:
+                    s = str(v or "").strip()
+                    if s.startswith("http") and _url_kind(s) == "image_url":
+                        image_url = s
+                        break
+            sku = normalize_sku(get("sku")) or normalize_sku(_product_id_from_url(source_url or "")) or f"ROW_{row_pos}"
+            name = str(get("name") or "").strip() or None
+            price = parse_price(get("price"))
+            if not source_url and not image_url and not name:
+                return None
+            return {
                 "row_index": row_pos,
                 "sku": sku,
-                "source_url": source_url,
-                "image_url": image_url,
                 "source_name": name,
                 "source_price": price,
+                "source_url": source_url,
+                "image_url": image_url,
             }
-        )
-    return {
-        "headers": ["" if h is None else str(h) for h in headers],
-        "columns": columns,
-        "items": items,
-        "sheet_name": ws.title,
-    }
+
+        items: list[dict[str, Any]] = []
+        # rows already buffered after the header
+        for row_pos, row in buffer:
+            if row_pos <= header_idx:
+                continue
+            item = _row_to_item(row_pos, row)
+            if item:
+                items.append(item)
+        # stream the rest (no full materialization)
+        for row_pos, row in enumerate(rows_iter, start=len(buffer) + 1):
+            item = _row_to_item(row_pos, tuple(row or ()))
+            if item:
+                items.append(item)
+        return {"headers": [str(h) if h is not None else "" for h in headers], "columns": columns, "items": items, "sheet_name": ws.title}
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
 
 
 def _fetch(url: str, timeout: float | None = None) -> httpx.Response:
@@ -891,6 +922,21 @@ def _split_usage(usage: dict[str, int] | None, n: int) -> dict[str, int] | None:
     return out
 
 
+def _cost_rates() -> tuple[float, float]:
+    def _f(name: str) -> float:
+        try:
+            return max(0.0, float(os.environ.get(name, "0") or 0))
+        except Exception:
+            return 0.0
+    return _f("AI_COST_PROMPT_PER_1M_USD"), _f("AI_COST_COMPLETION_PER_1M_USD")
+
+
+def _estimated_cost_usd(prompt_tokens: int, completion_tokens: int) -> float:
+    pr, cr = _cost_rates()
+    cost = (max(0, int(prompt_tokens)) / 1_000_000) * pr + (max(0, int(completion_tokens)) / 1_000_000) * cr
+    return round(cost, 6)
+
+
 def _usage_add(state: dict[str, Any], usage: dict[str, int] | None) -> None:
     if not usage:
         return
@@ -1089,27 +1135,51 @@ def _job_dir(job_id: int) -> Path:
 
 
 def create_link_job(excel_path: Path) -> dict[str, Any]:
+    """Fast create: store the uploaded file and return immediately.
+
+    The Excel is parsed later by run_link_job (background), so the upload
+    endpoint does not block on parsing large files.
+    """
     init_db()
-    parsed = read_link_rows(excel_path)
-    items = parsed["items"]
     conn = get_conn()
     job_id = link_job_create(
         conn,
         excel_path.name,
         str(excel_path),
-        {
-            "sheet_name": parsed.get("sheet_name"),
-            "columns": parsed.get("columns"),
-            "headers": parsed.get("headers"),
-            "total_rows": len(items),
-        },
+        {"phase": "uploaded", "total_rows": None},
     )
     conn.commit()
     dir_name = _allocate_job_dir(int(job_id))
-    link_job_update(conn, int(job_id), summary={"dir": dir_name})
+    link_job_update(conn, int(job_id), summary={"dir": dir_name, "phase": "uploaded"})
     conn.commit()
     conn.close()
-    return {"job_id": job_id, "total_rows": len(items), "columns": parsed.get("columns"), "headers": parsed.get("headers"), "sheet_name": parsed.get("sheet_name"), "dir": dir_name}
+    return {"job_id": job_id, "status": "pending", "total_rows": None, "dir": dir_name}
+
+
+def list_link_jobs(limit: int = 200) -> list[dict[str, Any]]:
+    init_db()
+    conn = get_conn()
+    rows = q(conn, "SELECT * FROM link_jobs ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 2000)),))
+    conn.close()
+
+    def _j(v):
+        try:
+            return json.loads(v) if isinstance(v, str) else (v or {})
+        except Exception:
+            return {}
+
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        job = dict(r)
+        summary = _j(job.get("summary_json"))
+        out.append({
+            "id": job.get("id"),
+            "status": job.get("status"),
+            "input_name": job.get("input_name"),
+            "created_at": job.get("created_at"),
+            "summary": summary,
+        })
+    return out
 
 
 def get_link_job(job_id: int) -> dict[str, Any] | None:
@@ -1228,13 +1298,17 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool) -> dict[
     source_url = row.get("source_url")
     image_url = row.get("image_url")
     try:
-        # Fast path: source row already carries name/price/image -> no page fetch.
-        if (not use_ai) and image_url and (row.get("source_name") or row.get("source_price") is not None):
+        # Fast path: skip page scrape when there is no product page to scrape,
+        # or when source row already carries enough data (saves time/cost).
+        source_has_basics = bool(image_url and (row.get("source_name") or row.get("source_price") is not None))
+        url_is_direct_image = _url_kind(source_url or "") == "image_url"
+        no_product_page = (not source_url) or url_is_direct_image or (source_url == image_url)
+        if (not use_ai and source_has_basics) or (no_product_page and image_url):
             scraped = {
                 "url_type": _url_kind(source_url or image_url or ""),
                 "domain": _domain(source_url or image_url or ""),
                 "product_id": _product_id_from_url(source_url or ""),
-                "scraped_images": [image_url],
+                "scraped_images": [image_url] if image_url else [],
                 "extraction_source": "source_row",
             }
             # Noon has a free, keyless JSON catalog endpoint that is much faster
@@ -1477,6 +1551,9 @@ def _save_row_progress(
     usage = _normalize_usage((result or {}).get("usage"))
     if usage:
         _usage_add(state, usage)
+    pt = int(state.get("prompt_tokens") or 0)
+    ct = int(state.get("completion_tokens") or 0)
+    tt = int(state.get("total_tokens") or 0)
     link_job_update(
         conn,
         job_id,
@@ -1489,9 +1566,11 @@ def _save_row_progress(
             "last_ms": int(result.get("duration_ms") or 0),
             "ai_requests": int(state.get("ai_requests") or 0),
             "ai_rows": int(state.get("ai_rows") or 0),
-            "prompt_tokens": int(state.get("prompt_tokens") or 0),
-            "completion_tokens": int(state.get("completion_tokens") or 0),
-            "total_tokens": int(state.get("total_tokens") or 0),
+            "deduped": int(state.get("deduped") or 0),
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": tt,
+            "estimated_cost_usd": _estimated_cost_usd(pt, ct),
         },
     )
     conn.commit()
@@ -1519,6 +1598,18 @@ def run_link_job(
         source_path = Path(job.get("input_path") or "")
         if not source_path.exists():
             raise ValueError("source excel not found")
+
+        # Parse Excel in background (keeps upload response fast).
+        conn = get_conn()
+        link_job_update(conn, job_id, status="running", summary={"phase": "parsing", "started_at": utc_now()})
+        conn.commit()
+        conn.close()
+        if progress_cb:
+            try:
+                progress_cb(0, "Preparing file...")
+            except Exception:
+                pass
+
         parsed = read_link_rows(source_path)
         items = parsed.get("items", [])
         if limit is not None:
@@ -1531,6 +1622,10 @@ def run_link_job(
         link_job_update(conn, job_id, status="running", summary={
             "total_rows": total, "started_at": utc_now(), "processed": 0, "ok": 0, "errors": 0,
             "use_ai": use_ai, "limit": limit, "concurrency": workers,
+            "phase": "processing",
+            "sheet_name": parsed.get("sheet_name"),
+            "columns": parsed.get("columns"),
+            "headers": parsed.get("headers"),
         })
         conn.commit()
         conn.close()
@@ -1558,78 +1653,125 @@ def run_link_job(
                 primary_by_key[k] = ri
                 unique_items.append(row)
 
-        # Phase 1: scrape/download/free-fill in parallel (no LLM calls) for UNIQUE rows only.
-        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(unique_items) or 1))) as ex:
-            prepared_unique = list(ex.map(lambda row: _prepare_link_row(job_dir, row, use_ai), unique_items))
-        prepared_by_ri = {int(p.get("row_index") or 0): p for p in prepared_unique}
-
-        # Phase 2: batch AI for text-only rows (no image). Image-only/vision rows stay per-row.
-        batch_map: dict[int, dict[str, Any]] = {}
+        # Pipeline (fast): prepare rows in parallel; as each row is ready, run AI
+        # (batched for text-only rows, per-row for image/vision) and persist immediately.
+        # This avoids waiting for the whole batch to finish scraping before AI starts.
         batch_size = _ai_batch_size()
+        ai_workers = _ai_batch_concurrency()
+        conn = get_conn()
+        finalized_by_ri: dict[int, tuple[dict[str, Any], str, str | None]] = {}
         text_batch: list[dict[str, Any]] = []
+        inflight = set()
+        state_lock = threading.Lock()
 
-        def _flush_text_batch() -> None:
-            nonlocal text_batch
-            if not text_batch:
-                return
+        def _finalize_and_persist(prep: dict[str, Any], ai_out: dict[str, Any]) -> None:
+            result, row_status, row_error = _finalize_link_row(prep, ai_out)
+            _save_row_progress(conn, job_id, prep, result, row_status, row_error, state, total, progress_cb)
+            finalized_by_ri[int(prep.get("row_index") or 0)] = (result, row_status, row_error)
+
+        def _run_text_batch(batch: list[dict[str, Any]], preps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+            if not batch:
+                return preps, {}
             if has_llm():
-                resp = _ai_extract_batch(text_batch)
-                state["ai_requests"] += 1
-                state["ai_rows"] += len(text_batch)
+                try:
+                    resp = _ai_extract_batch(batch)
+                except Exception as e:
+                    with state_lock:
+                        state["ai_requests"] += 1
+                        state["ai_rows"] += len(batch)
+                    return preps, {str(int(it.get("row_index") or 0)): {"ai": "error", "errors": [{"provider": "batch", "kind": "exception", "code": str(e)[:200]}]} for it in batch}
+                with state_lock:
+                    state["ai_requests"] += 1
+                    state["ai_rows"] += len(batch)
                 results = resp.get("results") or {}
                 usage = _normalize_usage(resp.get("usage"))
-                per = _split_usage(usage, len(text_batch)) if usage else None
-                for it in text_batch:
+                per = _split_usage(usage, len(batch)) if usage else None
+                out: dict[str, dict[str, Any]] = {}
+                for it in batch:
                     ri = int(it.get("row_index") or 0)
                     got = results.get(ri)
                     if got is None:
                         got = {"ai": resp.get("ai"), "provider": resp.get("provider"), "errors": resp.get("errors"), "usage": per}
                     elif per and not got.get("usage"):
                         got["usage"] = per
-                    batch_map[ri] = got
-            else:
-                for it in text_batch:
-                    batch_map[int(it.get("row_index") or 0)] = {"ai": "skipped"}
-            text_batch = []
+                    out[str(ri)] = got
+                return preps, out
+            return preps, {str(int(it.get("row_index") or 0)): {"ai": "skipped"} for it in batch}
 
-        for prep in prepared_unique:
-            if not prep.get("ai_needed") or not prep.get("ai_batchable"):
-                continue
-            scraped = prep.get("scraped") or {}
-            text_batch.append({
-                "row_index": prep.get("row_index"),
-                "sku": prep.get("sku"),
-                "source_name": (prep.get("source_name") or scraped.get("scraped_name") or "")[:300],
-                "source_description": (scraped.get("scraped_description") or "")[:1200],
-                "price": prep.get("source_price") if prep.get("source_price") is not None else scraped.get("scraped_price"),
-                "brand": scraped.get("brand"),
-                "domain": scraped.get("domain"),
-            })
-            if len(text_batch) >= batch_size:
-                _flush_text_batch()
-        _flush_text_batch()
+        def _drain_done(block: bool = False) -> None:
+            if not inflight:
+                return
+            done, _pending = wait(inflight, timeout=None if block else 0, return_when=FIRST_COMPLETED)
+            for fut in done:
+                inflight.discard(fut)
+                try:
+                    batch, res_map = fut.result()
+                except Exception as e:
+                    # Should not happen (_run_text_batch catches), but never lose rows.
+                    batch, res_map = [], {}
+                for prep in batch:
+                    ri = str(int(prep.get("row_index") or 0))
+                    ai_out = res_map.get(ri) or {"ai": "error", "errors": [{"provider": "batch", "kind": "parse", "code": "missing_row"}]}
+                    _finalize_and_persist(prep, ai_out)
 
-        # Phase 3: finalize + persist (vision rows get per-row AI here), then copy to duplicates.
-        conn = get_conn()
-        finalized_by_ri: dict[int, tuple[dict[str, Any], str, str | None]] = {}
-        for prep in prepared_unique:
-            ai_out: dict[str, Any] = {}
-            if prep.get("ai_needed"):
-                ri = int(prep.get("row_index") or 0)
-                if prep.get("ai_batchable"):
-                    ai_out = batch_map.get(ri) or {"ai": "error", "errors": [{"provider": "batch", "kind": "parse", "code": "missing_row"}]}
-                else:
-                    # Per-row: image-only/vision or other non-batchable AI case.
+        def _submit_text_batch(batch_items: list[dict[str, Any]], preps: list[dict[str, Any]], ai_ex: ThreadPoolExecutor) -> None:
+            payload = [{k: v for k, v in it.items() if k != "_prep"} for it in batch_items]
+            inflight.add(ai_ex.submit(_run_text_batch, payload, preps))
+            while len(inflight) >= ai_workers:
+                _drain_done(block=True)
+
+        with ThreadPoolExecutor(max_workers=ai_workers) as ai_ex:
+            with ThreadPoolExecutor(max_workers=max(1, min(workers, len(unique_items) or 1))) as ex:
+                futs = [ex.submit(_prepare_link_row, job_dir, row, use_ai) for row in unique_items]
+                for fut in as_completed(futs):
+                    prep = fut.result()
+                    if not prep.get("ai_needed"):
+                        _finalize_and_persist(prep, {})
+                        _drain_done(block=False)
+                        continue
+
+                    if prep.get("ai_batchable"):
+                        scraped = prep.get("scraped") or {}
+                        text_batch.append({
+                            "row_index": prep.get("row_index"),
+                            "sku": prep.get("sku"),
+                            "source_name": (prep.get("source_name") or scraped.get("scraped_name") or "")[:300],
+                            "source_description": (scraped.get("scraped_description") or "")[:1200],
+                            "price": prep.get("source_price") if prep.get("source_price") is not None else scraped.get("scraped_price"),
+                            "brand": scraped.get("brand"),
+                            "domain": scraped.get("domain"),
+                            "_prep": prep,
+                        })
+                        if len(text_batch) >= batch_size:
+                            batch = list(text_batch)
+                            text_batch = []
+                            preps = [b.pop("_prep") for b in batch]
+                            _submit_text_batch(batch, preps, ai_ex)
+                        _drain_done(block=False)
+                        continue
+
+                    # Per-row: image-only/vision (needs image) or other non-batchable AI case.
+                    # Drain completed text batches first to keep DB/state updates single-threaded.
+                    _drain_done(block=False)
+                    ri = int(prep.get("row_index") or 0)
                     if has_llm() or (prep.get("local_image") and has_vision_llm()):
                         row = next((r for r in items if int(r.get("row_index") or 0) == ri), {"row_index": ri, "sku": prep.get("sku"), "source_url": prep.get("source_url"), "image_url": prep.get("image_url"), "source_name": prep.get("source_name"), "source_price": prep.get("source_price")})
                         ai_out = _ai_extract_or_translate(row, prep.get("scraped") or {}, prep.get("local_image"), include_image=bool(prep.get("include_image")))
-                        state["ai_requests"] += 1
-                        state["ai_rows"] += 1
+                        with state_lock:
+                            state["ai_requests"] += 1
+                            state["ai_rows"] += 1
                     else:
                         ai_out = {"ai": "skipped"}
-            result, row_status, row_error = _finalize_link_row(prep, ai_out)
-            _save_row_progress(conn, job_id, prep, result, row_status, row_error, state, total, progress_cb)
-            finalized_by_ri[int(prep.get("row_index") or 0)] = (result, row_status, row_error)
+                    _finalize_and_persist(prep, ai_out)
+
+            # flush remaining text batch
+            if text_batch:
+                batch = list(text_batch)
+                text_batch = []
+                preps = [b.pop("_prep") for b in batch]
+                _submit_text_batch(batch, preps, ai_ex)
+            while inflight:
+                _drain_done(block=True)
 
         # Copy results to duplicate rows (no extra scrape/AI).
         for row in items:
@@ -1639,7 +1781,6 @@ def run_link_job(
                 continue
             base = finalized_by_ri.get(primary)
             if not base:
-                # should not happen; mark as error
                 fake_prep = {"row_index": ri, "sku": row.get("sku"), "source_url": row.get("source_url"), "image_url": row.get("image_url")}
                 err_res = {"row_index": ri, "sku": row.get("sku"), "source_url": row.get("source_url"), "error": "dedup_primary_missing"}
                 _save_row_progress(conn, job_id, fake_prep, err_res, "error", "dedup_primary_missing", state, total, progress_cb)
@@ -1651,7 +1792,6 @@ def run_link_job(
             copied["source_url"] = row.get("source_url") or copied.get("source_url")
             copied["image_url"] = row.get("image_url") or copied.get("image_url")
             copied["dedup_of_row_index"] = primary
-            # do not double-count usage; mark as copied
             copied["usage"] = None
             notes = str(copied.get("notes") or "")
             copied["notes"] = (notes + " | " if notes else "") + f"dedup:copied_from_row:{primary}"
@@ -1664,6 +1804,11 @@ def run_link_job(
         durations = state["durations"]
         status = "cancelled" if cancelled else "done"
         conn = get_conn()
+        pt = int(state.get("prompt_tokens") or 0)
+        ct = int(state.get("completion_tokens") or 0)
+        tt = int(state.get("total_tokens") or 0)
+        cost = _estimated_cost_usd(pt, ct)
+        pr, cr = _cost_rates()
         summary = {
             "total_rows": total,
             "processed": state["processed"],
@@ -1680,9 +1825,11 @@ def run_link_job(
             "ai_rows": int(state.get("ai_rows") or 0),
             "deduped": int(state.get("deduped") or 0),
             "unique_rows": max(0, total - int(state.get("deduped") or 0)),
-            "prompt_tokens": int(state.get("prompt_tokens") or 0),
-            "completion_tokens": int(state.get("completion_tokens") or 0),
-            "total_tokens": int(state.get("total_tokens") or 0),
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": tt,
+            "estimated_cost_usd": cost,
+            "cost_rates": {"prompt_per_1m_usd": pr, "completion_per_1m_usd": cr},
             "avg_ms": int(sum(durations) / len(durations)) if durations else None,
             "total_ms": int(sum(durations)),
         }
@@ -1704,9 +1851,10 @@ def run_link_job(
             "ai_rows": int(state.get("ai_rows") or 0),
             "ai_batch_size": batch_size,
             "deduped": int(state.get("deduped") or 0),
-            "prompt_tokens": int(state.get("prompt_tokens") or 0),
-            "completion_tokens": int(state.get("completion_tokens") or 0),
-            "total_tokens": int(state.get("total_tokens") or 0),
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": tt,
+            "estimated_cost_usd": cost,
             **outputs,
         }
     except Exception as e:

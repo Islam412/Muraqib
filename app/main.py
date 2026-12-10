@@ -43,7 +43,7 @@ from .findings import TAXONOMY
 from .db import get_conn, init_db, q, q1
 from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
-from .link_import import build_images_zip, cancel_link_job, create_link_job, get_link_job, run_link_job
+from .link_import import build_images_zip, cancel_link_job, create_link_job, get_link_job, list_link_jobs, run_link_job
 from .service import (
     UPLOADS,
     add_manual_finding,
@@ -444,12 +444,13 @@ async def create_link_job_api(
     job_dir = UPLOADS / "link_jobs" / uuid.uuid4().hex
     job_dir.mkdir(parents=True, exist_ok=True)
     excel_path = job_dir / Path(excel.filename).name
+    # Stream to disk; parsing happens in background so the upload returns fast.
     with excel_path.open("wb") as f:
         shutil.copyfileobj(excel.file, f)
     job = create_link_job(excel_path)
     lim = int(limit) if int(limit) > 0 else None
     background_tasks.add_task(run_link_job, int(job["job_id"]), lim, bool(use_ai), None)
-    return {"job_id": job["job_id"], "status": "queued", "total_rows": job.get("total_rows", 0), "limit": lim, "use_ai": bool(use_ai)}
+    return {"job_id": job["job_id"], "status": "queued", "total_rows": job.get("total_rows"), "limit": lim, "use_ai": bool(use_ai)}
 
 
 @app.post("/api/link-jobs/{job_id}/cancel")
@@ -459,6 +460,12 @@ def cancel_link_job_api(job_id: int) -> dict[str, Any]:
         raise HTTPException(404, "Link job not found")
     cancel_link_job(job_id)
     return {"id": job_id, "status": "cancelling"}
+
+
+@app.get("/api/link-jobs")
+def list_link_jobs_api(limit: int = 200) -> dict[str, Any]:
+    jobs = list_link_jobs(limit=limit)
+    return {"jobs": jobs}
 
 
 
