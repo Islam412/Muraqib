@@ -1,0 +1,80 @@
+# AI (free-first; set any)
+GEMINI_API_KEY=
+GROQ_API_KEY=
+OPENROUTER_API_KEY=
+DEEPSEEK_API_KEY=sk-2c2860c22eaa483f8fc23fb0749dd042
+DEEPSEEK_THINKING=0
+# paid/optional fallbacks
+ANTHROPIC_API_KEY=
+OPENAI_API_KEY=
+
+# Models (optional)
+GEMINI_MODEL=gemini-2.5-flash
+GROQ_MODEL=llama-3.1-8b-instant
+OPENROUTER_MODEL=meta-llama/llama-3.3-70b-instruct:free
+DEEPSEEK_MODEL=deepseek-flash
+OPENAI_MODEL=gpt-4o-mini
+ANTHROPIC_MODEL=claude-haiku-5-5
+
+# Web search (for price lookup) - set any
+SERPER_API_KEY=
+TAVILY_API_KEY=
+SERPAPI_API_KEY=
+
+# App
+APP_HOST=127.0.0.1
+APP_PORT=8000
+
+# --- added settings ---
+SEARCH_PROVIDER=serper
+SEARCH_COUNTRY=eg
+SEARCH_LANG=ar
+PRICE_TOLERANCE_PERCENT=15
+MAX_PRICE_LOOKUPS=30
+ALLOW_HTML_SCRAPING=false
+TEXT_PROVIDER_ORDER=gemini,groq,openrouter,anthropic,openai
+VISION_PROVIDER_ORDER=gemini,anthropic,openai
+MAX_CONCURRENCY=6
+REQUEST_TIMEOUT_SECONDS=30
+MAX_RETRIES=3
+CIRCUIT_BREAKER_FAILURES=3
+CACHE_ENABLED=true
+IMG_MIN_WIDTH=800
+IMG_MIN_HEIGHT=800
+IMG_MAX_FILE_KB=500
+IMG_BLUR_MIN=100
+IMG_ASPECT_TOLERANCE=0.15
+DEFAULT_LANG=ar
+DEFAULT_THEME=system
+
+# --- Custom OpenAI-compatible endpoint (free/local: Mistral, Cerebras, Ollama, LM Studio) ---
+# Any server that speaks POST {BASE_URL}/chat/completions and GET {BASE_URL}/models.
+# Leave BASE_URL empty to disable the provider.
+#   Ollama:    http://localhost:11434/v1        (model: llama3.2)
+#   LM Studio: http://localhost:1234/v1         (model shown in the app)
+#   Mistral:   https://api.mistral.ai/v1        (model: mistral-small-latest)
+#   Cerebras:  https://api.cerebras.ai/v1       (model: llama3.3-70b)
+CUSTOM_LLM_BASE_URL=
+CUSTOM_LLM_API_KEY=
+CUSTOM_LLM_MODEL=llama3.2
+# Set to 0 if the server rejects response_format=json_object.
+CUSTOM_LLM_JSON_MODE=1
+# Set to 1 only when the model can accept images (e.g. llava, qwen2-vl).
+CUSTOM_LLM_VISION=0
+# Per-request timeout for AI calls (seconds). Raise it for slow local/CPU models.
+AI_HTTP_TIMEOUT=60
+
+# --- Link Import performance ---
+# Parallel rows processed at the same time.
+LINK_CONCURRENCY=6
+# Per-request timeouts (seconds). Page scraping vs image download.
+LINK_HTTP_TIMEOUT=10
+LINK_IMAGE_TIMEOUT=10
+# Images downloaded per product.
+LINK_MAX_IMAGES=5
+# Consecutive timeouts before a host is skipped for the rest of the run.
+LINK_HOST_FAILURES=2
+
+# Link Import AI batching
+LINK_AI_BATCH_SIZE=1
+LINK_AI_CONCURRENCY=3
