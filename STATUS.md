@@ -6,7 +6,7 @@
 > «سجل التغييرات» بالتاريخ والملفات المتأثرة، ويُحدَّث قسم «اللي فاضل».
 > لا تبدأ خطوة جديدة قبل تحديث الحالة بعد الخطوة السابقة.
 
-آخر تحديث: 2026-12-10
+آخر تحديث: 2026-12-12
 
 ---
 
@@ -235,3 +235,4 @@
 - **2026-12-09 ? Link Import: results table + image preview + pagination + import/export:** Added a results table in the Link Import page showing image thumbnail, SKU, Name (AR/EN), Description (AR/EN), and status, with Prev/Next pagination (`GET /api/link-jobs/{id}/rows?offset&limit`). Added `GET /api/link-jobs/{id}/image?name=...` for row image preview. Import/Export buttons confirmed: upload+Start (import) and Download result Excel / Download images ZIP (SKU names) / Download log CSV (export). Files: `app/main.py`, `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `STATUS.md`.
 
 - **2026-12-09 ? Rollback:** Reverted the last UI-only cost-saving popup questionnaire (user clarified they wanted questions for them, not a UI popup). Link Import table/image/ZIP fixes remain. ? files: `app/static/index.html`, `app/static/app.js`, `app/static/styles.css`, `app/static/i18n.js`, `STATUS.md`.
+- **2026-12-12 — تحسين ستايل الزراير والـ responsive:** توحيد ستايل كل الزراير/الأزرار (`.primary/.btn-secondary/.pill/.export-mini`) بحالات hover/active/disabled واضحة، وإضافة ستايلات ناقصة (`.hidden`, `.progress-track/.progress-fill`, `.stats-grid`, `.data-table`, `.usage-filters`) وتحسين تنسيق الفورم/الجداول. ضبط responsive لكل الشاشات (980/733/480px): سايدبار off-canvas، لفّ الفلاتر والأكشنز، جداول بتمرير أفقي، وشبكات إحصائيات متجاوبة. — الملفات: `app/static/styles.css`, `STATUS.md`.
