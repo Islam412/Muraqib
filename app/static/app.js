@@ -15,7 +15,9 @@ const state = {
   job: null,
   linkJobId: null,
   linkJobPoll: null,
-  linkRunning: false
+  linkRunning: false,
+  user: null,
+  authReady: false
 };
 
 const $ = (id) => document.getElementById(id);
@@ -46,6 +48,173 @@ function toast(message, kind) {
   el.classList.add("show");
   clearTimeout(toast._timer);
   toast._timer = setTimeout(() => el.classList.remove("show"), 4200);
+}
+
+const _nativeFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const res = await _nativeFetch(...args);
+  try {
+    const url = typeof args[0] === "string" ? args[0] : (args[0] && args[0].url) || "";
+    if (res.status === 401 && url.includes("/api/") && !url.includes("/api/auth/")) {
+      state.user = null;
+      showLogin(t("authRequired"));
+    }
+  } catch {}
+  return res;
+};
+
+function showLogin(message) {
+  state.user = null;
+  state.authReady = true;
+  document.body.classList.add("auth-mode");
+  const lv = $("loginView");
+  const main = $("main");
+  const topbar = document.querySelector(".main-topbar");
+  const sidebar = $("sidebar");
+  if (lv) lv.classList.remove("hidden");
+  if (main) main.classList.add("hidden");
+  if (topbar) topbar.classList.add("hidden");
+  if (sidebar) sidebar.classList.add("hidden");
+  const lo = $("logoutBtn"); if (lo) lo.classList.add("hidden");
+  const su = $("sidebarUser"); if (su) su.textContent = "";
+  const err = $("loginError");
+  if (err) { err.textContent = message || ""; err.classList.toggle("hidden", !message); }
+  syncSidebarStatus(t("authRequired"));
+}
+
+function showApp() {
+  state.authReady = true;
+  document.body.classList.remove("auth-mode");
+  const lv = $("loginView");
+  const main = $("main");
+  const topbar = document.querySelector(".main-topbar");
+  const sidebar = $("sidebar");
+  if (lv) lv.classList.add("hidden");
+  if (main) main.classList.remove("hidden");
+  if (topbar) topbar.classList.remove("hidden");
+  if (sidebar) sidebar.classList.remove("hidden");
+  const lo = $("logoutBtn"); if (lo) lo.classList.toggle("hidden", !state.user);
+  const su = $("sidebarUser"); if (su) su.textContent = state.user ? `${t("signedInAs")} ${state.user.email}${state.user.is_super?" (superuser)":(state.user.is_admin?" (admin)":"")}` : "";
+  applyRoleUi();
+}
+
+async function refreshAuth() {
+  try {
+    const res = await _nativeFetch("/api/auth/me", { credentials: "same-origin" });
+    const data = await res.json().catch(() => ({}));
+    if (data && data.authenticated && data.user) {
+      state.user = data.user;
+      showApp();
+      return true;
+    }
+  } catch {}
+  showLogin();
+  return false;
+}
+
+async function loginSubmit(e) {
+  e.preventDefault();
+  const email = ($("loginEmail")?.value || "").trim();
+  const password = $("loginPassword")?.value || "";
+  const btn = $("loginBtn");
+  const err = $("loginError");
+  if (err) { err.textContent = ""; err.classList.add("hidden"); }
+  if (btn) btn.disabled = true;
+  try {
+    const res = await _nativeFetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ email, password })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("loginError"));
+    state.user = data.user || null;
+    showApp();
+    await bootAfterAuth();
+  } catch (e2) {
+    if (err) { err.textContent = t("loginError"); err.classList.remove("hidden"); }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function logout() {
+  try { await _nativeFetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }); } catch {}
+  state.user = null;
+  showLogin();
+}
+
+function applyRoleUi() {
+  const admin = !!(state.user && (state.user.is_admin || state.user.is_super));
+  const card = $("adminUsersCard");
+  if (card) card.classList.toggle("hidden", !admin);
+}
+
+async function loadUsers() {
+  const body = $("usersBody");
+  if (!body) return;
+  try {
+    const res = await _nativeFetch('/api/admin/users', {credentials:'same-origin'});
+    const data = await res.json().catch(()=>({}));
+    if (!res.ok) throw new Error(data.detail || t('statusError'));
+    const users = data.users || [];
+    body.innerHTML = users.length ? users.map(u => `<tr>
+      <td>${esc(u.name||'')}</td>
+      <td class="mono">${esc(u.email||'')}</td>
+      <td class="mono">${esc(u.phone||'')}</td>
+      <td>${esc(u.role||'')}${u.is_super?' ⭐':''}</td>
+      <td class="small">${esc((u.permissions||[]).join(', '))}</td>
+      <td>${u.is_active ? esc(t('ok')) : esc(t('status'))+': off'}</td>
+    </tr>`).join('') : `<tr><td colspan="6" class="muted">${esc(t('noData'))}</td></tr>`;
+  } catch (e) {
+    body.innerHTML = `<tr><td colspan="6" class="muted">${esc(t('statusError'))}</td></tr>`;
+  }
+}
+
+async function submitCreateUser(e) {
+  e.preventDefault();
+  const msg = $("createUserMsg"); if (msg) msg.textContent = '';
+  const payload = {
+    name: $("newUserName").value.trim(),
+    email: $("newUserEmail").value.trim(),
+    phone: $("newUserPhone").value.trim(),
+    password: $("newUserPassword").value,
+    role: $("newUserRole").value,
+    permissions: $("newUserPerms").value.split(',').map(s=>s.trim()).filter(Boolean),
+    login_url: window.location.origin + window.location.pathname
+  };
+  try {
+    const res = await _nativeFetch('/api/admin/users', {method:'POST', headers:{'Content-Type':'application/json'}, credentials:'same-origin', body: JSON.stringify(payload)});
+    const data = await res.json().catch(()=>({}));
+    if (!res.ok) throw new Error(data.detail || t('statusError'));
+    const n = data.notify || {};
+    const em = n.email && n.email.sent ? `${t('notifyEmail')}: ${t('sent')}` : `${t('notifyEmail')}: ${t('notSent')}${n.email&&n.email.error?` (${n.email.error})`:''}`;
+    const wa = n.whatsapp && n.whatsapp.sent ? `${t('notifyWhatsapp')}: ${t('sent')}` : `${t('notifyWhatsapp')}: ${t('notSent')}${n.whatsapp&&n.whatsapp.error?` (${n.whatsapp.error})`:''}`;
+    if (msg) msg.textContent = `${t('userCreated')} ${em} | ${wa}`;
+    $("createUserForm").reset();
+    await loadUsers();
+  } catch (err) {
+    if (msg) msg.textContent = err.message || t('statusError');
+  }
+}
+
+async function submitChangePassword(e) {
+  e.preventDefault();
+  const msg = $("pwMsg"); if (msg) msg.textContent='';
+  const oldPw = $("curPw").value;
+  const n1 = $("newPw").value;
+  const n2 = $("newPw2").value;
+  if (n1 !== n2) { if (msg) msg.textContent = t('passwordMismatch'); return; }
+  try {
+    const res = await _nativeFetch('/api/auth/change-password', {method:'POST', headers:{'Content-Type':'application/json'}, credentials:'same-origin', body: JSON.stringify({old_password: oldPw, new_password: n1})});
+    const data = await res.json().catch(()=>({}));
+    if (!res.ok) throw new Error(data.detail || t('statusError'));
+    if (msg) msg.textContent = t('passwordChanged');
+    $("changePwForm").reset();
+  } catch (err) {
+    if (msg) msg.textContent = err.message || t('statusError');
+  }
 }
 
 function applyI18n() {
@@ -1246,6 +1415,8 @@ async function cancelLinkJob() {
 function wire() {
   $("langBtn").addEventListener("click", () => { state.lang = state.lang === "ar" ? "en" : "ar"; applyI18n(); });
   $("themeBtn").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; applyI18n(); });
+  const loginForm = $("loginForm"); if (loginForm) loginForm.addEventListener("submit", loginSubmit);
+  const logoutBtn = $("logoutBtn"); if (logoutBtn) logoutBtn.addEventListener("click", logout);
   document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => showPage(b.dataset.page)));
 
   $("excelInput").addEventListener("change", (e) => addFiles(e.target.files));
@@ -1339,27 +1510,32 @@ function wire() {
   const overlay = $("sidebarOverlay");
   if (overlay) overlay.addEventListener("click", () => setSidebar(false));
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") setSidebar(false); });
+  const pw = $("changePwForm"); if (pw) pw.addEventListener("submit", submitChangePassword);
+  const cu = $("createUserForm"); if (cu) cu.addEventListener("submit", submitCreateUser);
+  const ru = $("refreshUsersBtn"); if (ru) ru.addEventListener("click", () => loadUsers().catch(()=>{}));
   bindUsageActions();
 }
 
-const typesReady = loadTypes();
-wire();
-typesReady.then(populateMissedTypes);
-try { const saved = Number(localStorage.getItem('muraqib_link_job_id') || 0); if (saved > 0) state.linkJobId = saved; } catch {}
-applyI18n();
-const initialPage = (location.hash || '').replace('#','');
-if (initialPage && document.getElementById('page-' + initialPage)) showPage(initialPage);
-loadRecent();
-if (state.linkJobId) {
-  // validate saved job exists on this server/db
-  fetch(`/api/link-jobs/${state.linkJobId}`).then(r => {
-    if (!r.ok) throw new Error('missing');
-    pollLinkJob().catch(()=>{}); loadLinkRows().catch(()=>{});
-  }).catch(() => { state.linkJobId = null; try { localStorage.removeItem('muraqib_link_job_id'); } catch {} });
+async function bootAfterAuth() {
+  await typesReady;
+  populateMissedTypes();
+  applyRoleUi();
+  try { const saved = Number(localStorage.getItem('muraqib_link_job_id') || 0); if (saved > 0) state.linkJobId = saved; } catch {}
+  const initialPage = (location.hash || '').replace('#','');
+  if (initialPage && document.getElementById('page-' + initialPage)) showPage(initialPage);
+  loadRecent().catch(() => {});
+  if (state.user && (state.user.is_admin || state.user.is_super)) loadUsers().catch(() => {});
+  if (state.linkJobId) {
+    fetch(`/api/link-jobs/${state.linkJobId}`).then(r => {
+      if (!r.ok) throw new Error('missing');
+      pollLinkJob().catch(()=>{}); loadLinkRows().catch(()=>{});
+    }).catch(() => { state.linkJobId = null; try { localStorage.removeItem('muraqib_link_job_id'); } catch {} });
+  }
+  fetch("/api/health").then((r) => r.json()).then(() => { if (state.user) setStatus(t("statusIdle")); }).catch(() => {});
 }
 
-fetch("/api/health")
-  .then((r) => r.json())
-  .then(() => setStatus(t("statusIdle")))
-  .catch(() => setStatus(t("statusError")));
+const typesReady = loadTypes().catch(() => null);
+wire();
+applyI18n();
+refreshAuth().then((ok) => { if (ok) bootAfterAuth().catch(() => {}); });
 

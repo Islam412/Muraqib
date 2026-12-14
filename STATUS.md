@@ -6,7 +6,7 @@
 > «سجل التغييرات» بالتاريخ والملفات المتأثرة، ويُحدَّث قسم «اللي فاضل».
 > لا تبدأ خطوة جديدة قبل تحديث الحالة بعد الخطوة السابقة.
 
-آخر تحديث: 2026-12-12
+آخر تحديث: 2026-12-12 (جلسة auth/superuser + users)
 
 ---
 
@@ -236,3 +236,8 @@
 
 - **2026-12-09 ? Rollback:** Reverted the last UI-only cost-saving popup questionnaire (user clarified they wanted questions for them, not a UI popup). Link Import table/image/ZIP fixes remain. ? files: `app/static/index.html`, `app/static/app.js`, `app/static/styles.css`, `app/static/i18n.js`, `STATUS.md`.
 - **2026-12-12 — تحسين ستايل الزراير والـ responsive:** توحيد ستايل كل الزراير/الأزرار (`.primary/.btn-secondary/.pill/.export-mini`) بحالات hover/active/disabled واضحة، وإضافة ستايلات ناقصة (`.hidden`, `.progress-track/.progress-fill`, `.stats-grid`, `.data-table`, `.usage-filters`) وتحسين تنسيق الفورم/الجداول. ضبط responsive لكل الشاشات (980/733/480px): سايدبار off-canvas، لفّ الفلاتر والأكشنز، جداول بتمرير أفقي، وشبكات إحصائيات متجاوبة. — الملفات: `app/static/styles.css`, `STATUS.md`.
+- **2026-12-12 — Authentication + admin seed:** إضافة نظام تسجيل دخول أدمن (جلسة cookie + حماية `/api/*` ما عدا health/login/me) مع جداول `users/sessions` في SQLite، هاش كلمات مرور PBKDF2، وseed أدمن عند أول تشغيل من `.env` (`ADMIN_EMAIL/ADMIN_PASSWORD/ADMIN_NAME`) + أمر `python -m app.seed_admin --force`. واجهة تسجيل دخول/خروج + مفاتيح i18n. تم seeding أدمن افتراضي محليًا (`admin@muraqib.local` / `admin1234`) واختبار API (401 بدون دخول، login ok، me ok، batches ok). — الملفات: `app/auth.py`, `app/db.py`, `app/main.py`, `app/seed_admin.py`, `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `app/static/styles.css`, `.env.example`, `STATUS.md`.
+
+- **2026-12-12 — Login sidebar + superuser + إدارة المستخدمين:** إخفاء الـ sidebar/الـ topbar في صفحة تسجيل الدخول (`body.auth-mode` + JS). دعم دور `superuser` (is_super) وترقية admin seed/`seed_admin` لإنشاء superuser. إضافة endpoints: تغيير كلمة المرور للمستخدم (`POST /api/auth/change-password`)، وإدارة المستخدمين للأدمن (`GET/POST /api/admin/users`, `PATCH /api/admin/users/{id}`) مع صلاحيات (permissions) ودور/هاتف. عند إنشاء حساب: إرسال بيانات الدخول Email (SMTP) وWhatsApp (Twilio) عند توافر الإعدادات. واجهة Settings: قسم "حسابي" لتغيير الباسورد + قسم "Users & access" للأدمن لإنشاء حساب وتحديد صلاحيات. تحديث schema (`users.phone/permissions_json/is_super/must_change_password`) + `.env.example`. — الملفات: `app/db.py`, `app/auth.py`, `app/main.py`, `app/seed_admin.py`, `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `app/static/styles.css`, `.env.example`, `STATUS.md`.
+
+- **2026-12-12 — إنشاء حساب superuser مطلوب:** تم إنشاء/تحديث حساب superuser (admin) بالبريد المطلوب مع كل الصلاحيات (`*`, is_super=1, role=superuser) في قاعدة البيانات المحلية؛ وتم التحقق من تسجيل الدخول برمجيًا. — الملفات: `data/db/muraqib.sqlite` (محلي), `STATUS.md`.

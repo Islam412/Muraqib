@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 import threading
 import uuid
@@ -8,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.formparsers import MultiPartParser
 from starlette.requests import Request as StarletteRequest
@@ -44,6 +45,11 @@ from .db import get_conn, init_db, q, q1
 from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
 from .link_import import build_images_zip, cancel_link_job, create_link_job, get_link_job, list_link_jobs, run_link_job
+from .auth import (
+    authenticate, create_session, delete_session, ensure_admin_seed, get_user_by_session,
+    create_user, list_users, update_user, change_own_password, send_account_credentials_with_phone,
+    get_user_public_by_id,
+)
 from .service import (
     UPLOADS,
     add_manual_finding,
@@ -71,15 +77,173 @@ app = FastAPI(title="Muraqib")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+def _session_token(request: Request) -> str:
+    token = request.cookies.get("muraqib_session") or ""
+    auth = (request.headers.get("authorization") or "").strip()
+    if not token and auth.lower().startswith("bearer "):
+        token = auth.split(" ", 1)[1].strip()
+    return token
+
+
+def _current_user(request: Request) -> dict[str, Any] | None:
+    return get_user_by_session(_session_token(request))
+
+
+def _require_user(request: Request) -> dict[str, Any]:
+    user = _current_user(request)
+    if not user:
+        raise HTTPException(401, "Authentication required")
+    return user
+
+
+def _require_admin(request: Request) -> dict[str, Any]:
+    user = _require_user(request)
+    if not (user.get("is_admin") or user.get("is_super")):
+        raise HTTPException(403, "Admin access required")
+    return user
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    path = request.url.path
+    public = (
+        path == "/"
+        or path.startswith("/static")
+        or path == "/api/health"
+        or path == "/api/auth/login"
+        or path == "/api/auth/me"
+        or path == "/favicon.ico"
+    )
+    if not public and path.startswith("/api"):
+        user = _current_user(request)
+        if not user:
+            return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        request.state.user = user
+    return await call_next(request)
+
+
 @app.on_event("startup")
 def _startup() -> None:
     UPLOADS.mkdir(parents=True, exist_ok=True)
     init_db()
+    seeded = ensure_admin_seed()
+    if seeded.get("created"):
+        print(f"[muraqib] seeded admin: {seeded['email']} (set ADMIN_PASSWORD in .env to override default)", flush=True)
 
 
 @app.get("/api/health")
 def health() -> dict:
     return {"status": "ok", "name": "Muraqib"}
+
+
+@app.post("/api/auth/login")
+def auth_login(body: dict[str, Any] = Body(...)) -> JSONResponse:
+    email = str(body.get("email") or "").strip().lower()
+    password = str(body.get("password") or "")
+    user = authenticate(email, password)
+    if not user:
+        return JSONResponse({"detail": "Invalid email or password"}, status_code=401)
+    token = create_session(user["id"])
+    resp = JSONResponse({"ok": True, "user": user})
+    secure = (os.environ.get("APP_SECURE_COOKIES") or "").strip().lower() in ("1", "true", "yes")
+    resp.set_cookie(
+        "muraqib_session",
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=secure,
+        max_age=60 * 60 * 24 * 14,
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request) -> JSONResponse:
+    delete_session(_session_token(request))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie("muraqib_session", path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request) -> dict[str, Any]:
+    user = _current_user(request)
+    return {"authenticated": bool(user), "user": user}
+
+
+@app.post("/api/auth/change-password")
+def auth_change_password(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    user = _require_user(request)
+    old_password = str(body.get("old_password") or "")
+    new_password = str(body.get("new_password") or "")
+    try:
+        ok = change_own_password(int(user["id"]), old_password, new_password)
+    except ValueError as e:
+        if str(e) == "weak_password":
+            raise HTTPException(400, "Password must be at least 6 characters")
+        raise
+    if not ok:
+        raise HTTPException(400, "Current password is incorrect")
+    return {"ok": True}
+
+
+@app.get("/api/admin/users")
+def admin_list_users(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    return {"users": list_users()}
+
+
+@app.post("/api/admin/users")
+def admin_create_user(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    admin = _require_admin(request)
+    email = str(body.get("email") or "").strip().lower()
+    name = str(body.get("name") or "").strip()
+    phone = str(body.get("phone") or "").strip()
+    password = str(body.get("password") or "")
+    role = str(body.get("role") or "user").strip().lower()
+    permissions = body.get("permissions") or []
+    if not isinstance(permissions, list):
+        permissions = []
+    try:
+        user = create_user(email=email, name=name, password=password, role=role, phone=phone, permissions=permissions)
+    except ValueError as e:
+        msg = str(e)
+        if msg == "email_exists":
+            raise HTTPException(409, "Email already exists")
+        if msg == "weak_password":
+            raise HTTPException(400, "Password must be at least 6 characters")
+        if msg == "invalid_email":
+            raise HTTPException(400, "Invalid email")
+        raise
+    login_url = str(body.get("login_url") or "").strip() or str(request.base_url).rstrip("/")
+    notify = send_account_credentials_with_phone(email=email, password=password, name=name or email, login_url=login_url, phone=phone)
+    return {"ok": True, "user": user, "notify": notify, "created_by": admin.get("email")}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(user_id: int, request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _require_admin(request)
+    perms = body.get("permissions")
+    if perms is not None and not isinstance(perms, list):
+        raise HTTPException(400, "permissions must be a list")
+    try:
+        user = update_user(
+            user_id,
+            name=body.get("name"),
+            role=body.get("role"),
+            is_active=body.get("is_active"),
+            phone=body.get("phone"),
+            permissions=perms,
+            password=body.get("password") or None,
+        )
+    except ValueError as e:
+        if str(e) == "weak_password":
+            raise HTTPException(400, "Password must be at least 6 characters")
+        raise
+    if not user:
+        raise HTTPException(404, "User not found")
+    return {"ok": True, "user": user}
 
 
 def _store_image(src, images_dir: Path, name: str, idx: int) -> Path | None:

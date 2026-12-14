@@ -81,9 +81,11 @@
           <span class="meta-dot" aria-hidden="true"></span>
           <span id="sidebarStatus" class="muted small" data-i18n="statusIdle">Ready</span>
         </div>
+        <div class="sidebar-user muted small" id="sidebarUser" style="padding:0 4px;"></div>
         <div class="sidebar-controls">
           <button id="langBtn" class="pill" type="button" aria-label="Language">EN</button>
           <button id="themeBtn" class="pill" type="button" data-i18n="dark">Dark mode</button>
+          <button id="logoutBtn" class="pill hidden" type="button" data-i18n="logout">Logout</button>
         </div>
       </div>
     </aside>
@@ -91,6 +93,24 @@
     <div class="sidebar-overlay" id="sidebarOverlay" aria-hidden="true"></div>
 
     <div class="main-wrap">
+      <div id="loginView" class="login-view hidden" aria-live="polite">
+        <div class="login-card card">
+          <div class="brand-mark login-mark" aria-hidden="true">م</div>
+          <p class="eyebrow" data-i18n="loginEyebrow">Secure access</p>
+          <h2 data-i18n="loginTitle">Sign in to Muraqib</h2>
+          <p class="muted" data-i18n="loginHint">Use the admin account to access the workspace.</p>
+          <form id="loginForm" class="login-form" novalidate>
+            <label class="field-label" for="loginEmail" data-i18n="email">Email</label>
+            <input id="loginEmail" class="pill input login-input" type="email" autocomplete="username" required />
+            <label class="field-label" for="loginPassword" data-i18n="password">Password</label>
+            <input id="loginPassword" class="pill input login-input" type="password" autocomplete="current-password" required />
+            <div id="loginError" class="form-error hidden" role="alert"></div>
+            <button id="loginBtn" class="primary login-submit" type="submit" data-i18n="loginBtn">Sign in</button>
+          </form>
+          <p class="muted small" data-i18n="loginSeedHint">Default local admin is seeded on first startup (see .env).</p>
+        </div>
+      </div>
+
       <header class="main-topbar">
         <div class="main-topbar-left">
           <button id="menuBtn" class="pill menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="sidebar">
@@ -478,25 +498,89 @@
           </div>
         </section>
 
-        <section id="page-settings" class="page-section">
+                <section id="page-settings" class="page-section">
           <div class="card">
-            <div class="table-head">
+            <div class="card-head">
               <div>
                 <h2 data-i18n="settingsTitle">Settings</h2>
-                <span class="muted" data-i18n="settingsHint">Provider status and thresholds. Keys are always masked.</span>
+                <p class="muted" data-i18n="settingsHint">Provider status and thresholds. Keys are always masked.</p>
               </div>
             </div>
             <div class="settings-grid">
               <div>
                 <h3 data-i18n="providers">Providers</h3>
-                <table class="mini-table"><thead><tr>
-                  <th data-i18n="type">Type</th><th data-i18n="configured">Configured</th><th data-i18n="healthy">Healthy</th><th data-i18n="circuit">Circuit breaker</th>
-                </tr></thead><tbody id="providerRows"></tbody></table>
+                <div class="table-wrap">
+                  <table class="mini-table">
+                    <thead><tr>
+                      <th data-i18n="type">Type</th><th data-i18n="configured">Configured</th>
+                      <th data-i18n="healthy">Healthy</th><th data-i18n="circuit">Circuit</th>
+                    </tr></thead>
+                    <tbody id="providerRows"><tr><td colspan="4" class="muted">-</td></tr></tbody>
+                  </table>
+                </div>
               </div>
               <div>
                 <h3 data-i18n="thresholds">Thresholds</h3>
-                <pre id="thresholdsBox" class="code"></pre>
+                <pre id="thresholdsBox" class="code">-</pre>
               </div>
+            </div>
+          </div>
+
+          <div class="card" id="accountCard">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="accountTitle">My account</h2>
+                <p class="muted" data-i18n="accountHint">Change your own password.</p>
+              </div>
+            </div>
+            <form id="changePwForm" class="form-grid" style="max-width:760px">
+              <label><span data-i18n="currentPassword">Current password</span><input id="curPw" class="pill input" type="password" autocomplete="current-password" required></label>
+              <label><span data-i18n="newPassword">New password</span><input id="newPw" class="pill input" type="password" autocomplete="new-password" minlength="6" required></label>
+              <label><span data-i18n="confirmPassword">Confirm password</span><input id="newPw2" class="pill input" type="password" autocomplete="new-password" minlength="6" required></label>
+              <div style="display:flex;align-items:end"><button class="primary" type="submit" data-i18n="changePasswordBtn">Change password</button></div>
+            </form>
+            <div id="pwMsg" class="muted small" style="margin-top:10px"></div>
+          </div>
+
+          <div class="card hidden" id="adminUsersCard">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="usersTitle">Users & access</h2>
+                <p class="muted" data-i18n="usersHint">Admin can create accounts, set permissions, and send credentials by email/WhatsApp.</p>
+              </div>
+              <button id="refreshUsersBtn" class="btn-secondary" type="button" data-i18n="refresh">Refresh</button>
+            </div>
+
+            <form id="createUserForm" class="form-grid" style="margin-bottom:14px">
+              <label><span data-i18n="name">Name</span><input id="newUserName" class="pill input" type="text"></label>
+              <label><span data-i18n="email">Email</span><input id="newUserEmail" class="pill input" type="email" required></label>
+              <label><span data-i18n="phone">Phone (WhatsApp)</span><input id="newUserPhone" class="pill input" type="text" placeholder="+20..."></label>
+              <label><span data-i18n="password">Password</span><input id="newUserPassword" class="pill input" type="text" minlength="6" required></label>
+              <label><span data-i18n="role">Role</span>
+                <select id="newUserRole" class="pill select">
+                  <option value="user" data-i18n="roleUser">User</option>
+                  <option value="admin" data-i18n="roleAdmin">Admin</option>
+                </select>
+              </label>
+              <label class="wide"><span data-i18n="permissions">Permissions (comma separated)</span><input id="newUserPerms" class="pill input" type="text" placeholder="link_import,review,export"></label>
+              <div style="display:flex;align-items:end;gap:8px">
+                <button class="primary" type="submit" data-i18n="createUserBtn">Create account</button>
+              </div>
+            </form>
+            <div id="createUserMsg" class="muted small" style="margin-bottom:10px"></div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr>
+                  <th data-i18n="name">Name</th>
+                  <th data-i18n="email">Email</th>
+                  <th data-i18n="phone">Phone</th>
+                  <th data-i18n="role">Role</th>
+                  <th data-i18n="permissions">Permissions</th>
+                  <th data-i18n="status">Status</th>
+                </tr></thead>
+                <tbody id="usersBody"><tr><td colspan="6" class="muted">-</td></tr></tbody>
+              </table>
             </div>
           </div>
         </section>
