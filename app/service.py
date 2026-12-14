@@ -1158,45 +1158,90 @@ def export_batch_excel(batch_id: int) -> Path:
     return out
 
 
+def _error_reason_text(findings: list[dict[str, Any]]) -> str:
+    # Clear, human-readable reasons only (no evidence dump / no noisy prefixes).
+    seen: set[str] = set()
+    lines: list[str] = []
+    for f in findings:
+        desc = str(f.get("description") or "").strip()
+        if not desc:
+            continue
+        key = desc.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"- {desc}")
+    return "\n".join(lines)
+
+
 def _product_workbook(product: dict[str, Any], findings: list[dict[str, Any]]) -> Workbook:
     wb = Workbook()
     ws = wb.active
-    ws.title = "Product"
-    ws.append([
-        "Row", "SKU", "Status", "Name EN", "Name AR", "Desc EN", "Desc AR",
-        "Price", "Sale price", "Has sale", "Image file(s)", "Not checked",
-        "Findings", "Suggested fixes",
-    ])
-    fixes: list[str] = []
-    for f in findings:
-        if f.get("suggested_fix") and f["suggested_fix"] not in fixes:
-            fixes.append(f["suggested_fix"])
-    desc = " | ".join(f"[{f.get('type')}] {f.get('description') or ''}" for f in findings)[:2000]
-    ws.append([
-        product.get("row_index"), product.get("sku"), product.get("status"),
-        product.get("name_en"), product.get("name_ar"), product.get("desc_en"), product.get("desc_ar"),
-        product.get("price"), product.get("sale_price"), product.get("has_sale"),
-        ", ".join(product.get("image_files") or []),
-        ", ".join(product.get("not_checked") or []),
-        desc, " | ".join(fixes)[:2000],
-    ])
-    ws.cell(row=2, column=3).fill = _status_fill(str(product.get("status")))
-    _style_report_sheet(ws, {
-        "A": 8, "B": 16, "C": 14, "D": 32, "E": 32, "F": 32, "G": 32,
-        "H": 11, "I": 11, "J": 9, "K": 34, "L": 24, "M": 70, "N": 70,
-    })
-
-    ws_i = wb.create_sheet("Issues")
-    ws_i.append(["SKU", "Field", "Type", "Severity", "Description", "Evidence", "Confidence", "Source", "Status", "Suggested fix"])
-    for f in findings:
-        ws_i.append([
-            f.get("sku") or product.get("sku") or "ALL",
-            FIELD_LABELS.get(f.get("field") or "", f.get("field") or ""),
-            f.get("type"), f.get("severity"), f.get("description"), f.get("evidence"),
-            f.get("confidence"), f.get("source"), f.get("status"), f.get("suggested_fix"),
-        ])
-        ws_i.cell(row=ws_i.max_row, column=4).fill = _sev_fill(str(f.get("severity")))
-    _style_report_sheet(ws_i, {"A": 16, "B": 16, "C": 22, "D": 10, "E": 56, "F": 56, "G": 11, "H": 12, "I": 12, "J": 56})
+    ws.title = "Worksheet"
+    template_headers = [
+        "productid", "sku", "name_en", "name_ar", "name_chin", "description_en", "description_ar", "description_chin",
+        "short_description_en", "short_description_ar", "productavail", "quantity", "price", "sale_price", "has_sale",
+        "barcode", "measurement_unit", "minimumproductquant", "maximumproductquant", "maximumproductquantityperday",
+        "orderedquantity", "productcashbackvalue", "productindex", "deliverydatetext", "quantavailtype",
+        "productshippingfees", "cost_price", "vendorname", "vendorphone", "vendorproviderid", "productcanrate",
+        "isrequiredsubscription", "is_unify_variants_quantity", "prodaffpercentprofit", "lastquantityadded",
+        "tags", "refcollectionid", "collectionname", "MainImageLink", "productsitelink",
+    ]
+    headers = template_headers + ["الخطأ"]
+    ws.append(headers)
+    extra = product.get("extra") or {}
+    row_map = {
+        "productid": extra.get("productid") or product.get("row_index"),
+        "sku": product.get("sku"),
+        "name_en": product.get("name_en"),
+        "name_ar": product.get("name_ar"),
+        "name_chin": product.get("name_chin") or extra.get("name_chin"),
+        "description_en": product.get("desc_en"),
+        "description_ar": product.get("desc_ar"),
+        "description_chin": product.get("description_chin") or extra.get("description_chin"),
+        "short_description_en": product.get("short_description_en") or extra.get("short_description_en"),
+        "short_description_ar": product.get("short_description_ar") or extra.get("short_description_ar"),
+        "productavail": product.get("productavail") or extra.get("productavail"),
+        "quantity": product.get("quantity") if product.get("quantity") is not None else extra.get("quantity"),
+        "price": product.get("price"),
+        "sale_price": product.get("sale_price"),
+        "has_sale": product.get("has_sale"),
+        "barcode": product.get("barcode") or extra.get("barcode"),
+        "measurement_unit": product.get("measurement_unit") or extra.get("measurement_unit"),
+        "minimumproductquant": extra.get("minimumproductquant"),
+        "maximumproductquant": extra.get("maximumproductquant"),
+        "maximumproductquantityperday": extra.get("maximumproductquantityperday"),
+        "orderedquantity": extra.get("orderedquantity"),
+        "productcashbackvalue": extra.get("productcashbackvalue"),
+        "productindex": extra.get("productindex"),
+        "deliverydatetext": extra.get("deliverydatetext"),
+        "quantavailtype": extra.get("quantavailtype"),
+        "productshippingfees": extra.get("productshippingfees"),
+        "cost_price": extra.get("cost_price"),
+        "vendorname": extra.get("vendorname"),
+        "vendorphone": extra.get("vendorphone"),
+        "vendorproviderid": extra.get("vendorproviderid"),
+        "productcanrate": extra.get("productcanrate"),
+        "isrequiredsubscription": extra.get("isrequiredsubscription"),
+        "is_unify_variants_quantity": extra.get("is_unify_variants_quantity"),
+        "prodaffpercentprofit": extra.get("prodaffpercentprofit"),
+        "lastquantityadded": extra.get("lastquantityadded"),
+        "tags": extra.get("tags"),
+        "refcollectionid": extra.get("refcollectionid"),
+        "collectionname": product.get("collectionname") or extra.get("collectionname"),
+        "MainImageLink": extra.get("MainImageLink") or ", ".join(product.get("image_files") or []),
+        "productsitelink": extra.get("productsitelink"),
+        "الخطأ": _error_reason_text(findings),
+    }
+    ws.append([row_map.get(h) for h in headers])
+    _style_report_sheet(ws, {get_column_letter(i + 1): (42 if h == "الخطأ" else 18) for i, h in enumerate(headers)})
+    err_col = len(headers)
+    cell = ws.cell(row=2, column=err_col)
+    cell.alignment = Alignment(vertical="top", wrap_text=True)
+    if str(cell.value or "").strip():
+        cell.fill = PatternFill("solid", fgColor="FFFDECEC")
+        cell.font = Font(color="FF9C0006")
+        ws.row_dimensions[2].height = min(90, 15 * max(1, str(cell.value).count("\n") + 1))
     return wb
 
 
@@ -1226,83 +1271,90 @@ def export_product_excel(batch_id: int, product_id: int) -> Path:
 
 
 def export_all_products_excel(batch_id: int) -> Path:
-    """One Excel with one row per product and every error consolidated beside it."""
+    """One Excel with same layout as import-links template, plus an error column."""
     data = get_batch_summary(batch_id, include_meta=True)
     if not data:
         raise ValueError("batch not found")
     by_pid: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    batch_findings: list[dict[str, Any]] = []
     for f in data["findings"]:
         if f.get("status") == "rejected":
             continue
         if f.get("product_id"):
             by_pid[int(f["product_id"])].append(f)
-        else:
-            batch_findings.append(f)
 
-    def error_text(findings: list[dict[str, Any]]) -> str:
-        lines: list[str] = []
-        for i, f in enumerate(findings, 1):
-            bits = [f"{i}. [{f.get('type') or 'OTHER'}] {f.get('field') or 'product'}: {f.get('description') or ''}"]
-            if f.get("evidence"):
-                bits.append(f"Evidence: {f['evidence']}")
-            if f.get("suggested_fix"):
-                bits.append(f"Fix: {f['suggested_fix']}")
-            lines.append(" | ".join(bits))
-        return "\n".join(lines)
+    template_headers = [
+        "productid", "sku", "name_en", "name_ar", "name_chin", "description_en", "description_ar", "description_chin",
+        "short_description_en", "short_description_ar", "productavail", "quantity", "price", "sale_price", "has_sale",
+        "barcode", "measurement_unit", "minimumproductquant", "maximumproductquant", "maximumproductquantityperday",
+        "orderedquantity", "productcashbackvalue", "productindex", "deliverydatetext", "quantavailtype",
+        "productshippingfees", "cost_price", "vendorname", "vendorphone", "vendorproviderid", "productcanrate",
+        "isrequiredsubscription", "is_unify_variants_quantity", "prodaffpercentprofit", "lastquantityadded",
+        "tags", "refcollectionid", "collectionname", "MainImageLink", "productsitelink",
+    ]
+    headers = template_headers + ["الخطأ"]
 
     wb = Workbook()
     ws = wb.active
-    ws.title = "Products & Errors"
-    ws.append([
-        "Row", "SKU", "Status", "Name EN", "Name AR", "All errors",
-        "Suggested fixes", "Findings", "Price", "Sale price", "Has sale", "Image file(s)",
-    ])
+    ws.title = "Worksheet"
+    ws.append(headers)
+
     for p in data["products"]:
         pfind = by_pid.get(int(p["id"]), [])
-        fixes = list(dict.fromkeys(f["suggested_fix"] for f in pfind if f.get("suggested_fix")))
-        ws.append([
-            p.get("row_index"), p.get("sku"), p.get("status"),
-            p.get("name_en"), p.get("name_ar"), error_text(pfind),
-            "\n".join(fixes), len(pfind),
-            p.get("price"), p.get("sale_price"), p.get("has_sale"),
-            ", ".join(p.get("image_files") or []),
-        ])
-        ws.cell(row=ws.max_row, column=3).fill = _status_fill(str(p.get("status")))
-    _style_report_sheet(ws, {
-        "A": 8, "B": 16, "C": 14, "D": 32, "E": 32, "F": 90,
-        "G": 70, "H": 9, "I": 11, "J": 11, "K": 9, "L": 34,
-    })
+        extra = p.get("extra") or {}
+        row_map = {
+            "productid": extra.get("productid") or p.get("row_index"),
+            "sku": p.get("sku"),
+            "name_en": p.get("name_en"),
+            "name_ar": p.get("name_ar"),
+            "name_chin": p.get("name_chin") or extra.get("name_chin"),
+            "description_en": p.get("desc_en"),
+            "description_ar": p.get("desc_ar"),
+            "description_chin": p.get("description_chin") or extra.get("description_chin"),
+            "short_description_en": p.get("short_description_en") or extra.get("short_description_en"),
+            "short_description_ar": p.get("short_description_ar") or extra.get("short_description_ar"),
+            "productavail": p.get("productavail") or extra.get("productavail"),
+            "quantity": p.get("quantity") if p.get("quantity") is not None else extra.get("quantity"),
+            "price": p.get("price"),
+            "sale_price": p.get("sale_price"),
+            "has_sale": p.get("has_sale"),
+            "barcode": p.get("barcode") or extra.get("barcode"),
+            "measurement_unit": p.get("measurement_unit") or extra.get("measurement_unit"),
+            "minimumproductquant": extra.get("minimumproductquant"),
+            "maximumproductquant": extra.get("maximumproductquant"),
+            "maximumproductquantityperday": extra.get("maximumproductquantityperday"),
+            "orderedquantity": extra.get("orderedquantity"),
+            "productcashbackvalue": extra.get("productcashbackvalue"),
+            "productindex": extra.get("productindex"),
+            "deliverydatetext": extra.get("deliverydatetext"),
+            "quantavailtype": extra.get("quantavailtype"),
+            "productshippingfees": extra.get("productshippingfees"),
+            "cost_price": extra.get("cost_price"),
+            "vendorname": extra.get("vendorname"),
+            "vendorphone": extra.get("vendorphone"),
+            "vendorproviderid": extra.get("vendorproviderid"),
+            "productcanrate": extra.get("productcanrate"),
+            "isrequiredsubscription": extra.get("isrequiredsubscription"),
+            "is_unify_variants_quantity": extra.get("is_unify_variants_quantity"),
+            "prodaffpercentprofit": extra.get("prodaffpercentprofit"),
+            "lastquantityadded": extra.get("lastquantityadded"),
+            "tags": extra.get("tags"),
+            "refcollectionid": extra.get("refcollectionid"),
+            "collectionname": p.get("collectionname") or extra.get("collectionname"),
+            "MainImageLink": extra.get("MainImageLink") or ", ".join(p.get("image_files") or []),
+            "productsitelink": extra.get("productsitelink"),
+            "الخطأ": _error_reason_text(pfind),
+        }
+        ws.append([row_map.get(h) for h in headers])
+
+    _style_report_sheet(ws, {get_column_letter(i + 1): (42 if h == "الخطأ" else 18) for i, h in enumerate(headers)})
+    err_col = len(headers)
     for r in range(2, ws.max_row + 1):
-        for col in (6, 7):
-            ws.cell(row=r, column=col).alignment = Alignment(vertical="top", wrap_text=True)
-        lines = max(1, str(ws.cell(row=r, column=6).value or "").count("\n") + 1)
-        ws.row_dimensions[r].height = min(120, 15 * lines)
-
-    ws_i = wb.create_sheet("Issues")
-    ws_i.append(["SKU", "Field", "Type", "Severity", "Description", "Evidence", "Confidence", "Status", "Suggested fix"])
-    for f in data["findings"]:
-        if f.get("status") == "rejected":
-            continue
-        ws_i.append([
-            f.get("sku") or "ALL",
-            FIELD_LABELS.get(f.get("field") or "", f.get("field") or ""),
-            f.get("type"), f.get("severity"), f.get("description"), f.get("evidence"),
-            f.get("confidence"), f.get("status"), f.get("suggested_fix"),
-        ])
-        ws_i.cell(row=ws_i.max_row, column=4).fill = _sev_fill(str(f.get("severity")))
-    _style_report_sheet(ws_i, {"A": 16, "B": 16, "C": 22, "D": 10, "E": 60, "F": 60, "G": 11, "H": 12, "I": 60})
-
-    if batch_findings:
-        ws_b = wb.create_sheet("Batch Issues")
-        ws_b.append(["SKU", "Field", "Type", "Severity", "Description", "Evidence", "Status", "Suggested fix"])
-        for f in batch_findings:
-            ws_b.append([
-                "ALL", FIELD_LABELS.get(f.get("field") or "", f.get("field") or ""),
-                f.get("type"), f.get("severity"), f.get("description"), f.get("evidence"),
-                f.get("status"), f.get("suggested_fix"),
-            ])
-        _style_report_sheet(ws_b, {"A": 10, "B": 16, "C": 22, "D": 10, "E": 60, "F": 60, "G": 12, "H": 60})
+        cell = ws.cell(row=r, column=err_col)
+        cell.alignment = Alignment(vertical="top", wrap_text=True)
+        if str(cell.value or "").strip():
+            cell.fill = PatternFill("solid", fgColor="FFFDECEC")
+            cell.font = Font(color="FF9C0006")
+            ws.row_dimensions[r].height = min(90, 15 * max(1, str(cell.value).count("\n") + 1))
 
     EXPORTS.mkdir(parents=True, exist_ok=True)
     base = Path(data["batch"].get("excel_name") or f"batch_{batch_id}.xlsx").stem

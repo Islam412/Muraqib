@@ -310,7 +310,14 @@ async def upload_batch(excel: UploadFile = File(...), images: list[UploadFile] =
         if saved:
             image_paths.append(saved)
 
-    batch_id = create_batch(excel_path, image_paths)
+    try:
+        batch_id = create_batch(excel_path, image_paths)
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception:
+        raise HTTPException(400, "Invalid or unreadable Excel file")
     mapping = get_mapping(batch_id) or {}
     conn = get_conn()
     orphan_count = q1(conn, "SELECT COUNT(*) c FROM findings WHERE batch_id=? AND type='IMG_ORPHAN'", (batch_id,))
