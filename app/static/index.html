@@ -100,8 +100,8 @@
           <h2 data-i18n="loginTitle">Sign in to Muraqib</h2>
           <p class="muted" data-i18n="loginHint">Use the admin account to access the workspace.</p>
           <form id="loginForm" class="login-form" novalidate>
-            <label class="field-label" for="loginEmail" data-i18n="email">Email</label>
-            <input id="loginEmail" class="pill input login-input" type="email" autocomplete="username" required />
+            <label class="field-label" for="loginIdentity" data-i18n="loginIdentifier">Username or email</label>
+            <input id="loginIdentity" class="pill input login-input" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required />
             <label class="field-label" for="loginPassword" data-i18n="password">Password</label>
             <input id="loginPassword" class="pill input login-input" type="password" autocomplete="current-password" required />
             <div id="loginError" class="form-error hidden" role="alert"></div>
@@ -252,10 +252,12 @@
                       <th data-i18n="linkNameEn">Name (EN)</th>
                       <th data-i18n="linkDescAr">Description (AR)</th>
                       <th data-i18n="linkDescEn">Description (EN)</th>
+                      <th data-i18n="thPrice">Price</th>
+                      <th data-i18n="thPagePrice">Page price</th>
                       <th data-i18n="thStatus">Status</th>
                     </tr></thead>
                     <tbody id="linkRowsBody">
-                      <tr><td colspan="7" class="empty" data-i18n="noData">No data yet.</td></tr>
+                      <tr><td colspan="9" class="empty" data-i18n="noData">No data yet.</td></tr>
                     </tbody>
                   </table>
                 </div>
@@ -535,8 +537,8 @@
             </div>
             <form id="changePwForm" class="form-grid" style="max-width:760px">
               <label><span data-i18n="currentPassword">Current password</span><input id="curPw" class="pill input" type="password" autocomplete="current-password" required></label>
-              <label><span data-i18n="newPassword">New password</span><input id="newPw" class="pill input" type="password" autocomplete="new-password" minlength="6" required></label>
-              <label><span data-i18n="confirmPassword">Confirm password</span><input id="newPw2" class="pill input" type="password" autocomplete="new-password" minlength="6" required></label>
+              <label><span data-i18n="newPassword">New password</span><input id="newPw" class="pill input" type="password" autocomplete="new-password" minlength="5" required></label>
+              <label><span data-i18n="confirmPassword">Confirm password</span><input id="newPw2" class="pill input" type="password" autocomplete="new-password" minlength="5" required></label>
               <div style="display:flex;align-items:end"><button class="primary" type="submit" data-i18n="changePasswordBtn">Change password</button></div>
             </form>
             <div id="pwMsg" class="muted small" style="margin-top:10px"></div>
@@ -552,10 +554,11 @@
             </div>
 
             <form id="createUserForm" class="form-grid" style="margin-bottom:14px">
+              <label><span data-i18n="username">Username</span><input id="newUserUsername" class="pill input" type="text" autocomplete="off" minlength="2" maxlength="32" required></label>
               <label><span data-i18n="name">Name</span><input id="newUserName" class="pill input" type="text"></label>
               <label><span data-i18n="email">Email</span><input id="newUserEmail" class="pill input" type="email" required></label>
               <label><span data-i18n="phone">Phone (WhatsApp)</span><input id="newUserPhone" class="pill input" type="text" placeholder="+20..."></label>
-              <label><span data-i18n="password">Password</span><input id="newUserPassword" class="pill input" type="text" minlength="6" required></label>
+              <label><span data-i18n="password">Password</span><input id="newUserPassword" class="pill input" type="text" minlength="5" required></label>
               <label><span data-i18n="role">Role</span>
                 <select id="newUserRole" class="pill select">
                   <option value="user" data-i18n="roleUser">User</option>
@@ -572,6 +575,7 @@
             <div class="table-wrap">
               <table class="data-table">
                 <thead><tr>
+                  <th data-i18n="username">Username</th>
                   <th data-i18n="name">Name</th>
                   <th data-i18n="email">Email</th>
                   <th data-i18n="phone">Phone</th>
@@ -579,7 +583,7 @@
                   <th data-i18n="permissions">Permissions</th>
                   <th data-i18n="status">Status</th>
                 </tr></thead>
-                <tbody id="usersBody"><tr><td colspan="6" class="muted">-</td></tr></tbody>
+                <tbody id="usersBody"><tr><td colspan="7" class="muted">-</td></tr></tbody>
               </table>
             </div>
           </div>

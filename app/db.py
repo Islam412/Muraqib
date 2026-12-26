@@ -158,6 +158,7 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             email TEXT NOT NULL UNIQUE,
+            username TEXT,
             name TEXT NOT NULL DEFAULT '',
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL DEFAULT 'admin',
@@ -190,11 +191,31 @@ def init_db() -> None:
     })
 
     _ensure_columns(conn, "users", {
+        "username": "TEXT",
         "phone": "TEXT DEFAULT ''",
         "permissions_json": "TEXT DEFAULT '[]'",
         "is_super": "INTEGER NOT NULL DEFAULT 0",
         "must_change_password": "INTEGER NOT NULL DEFAULT 0",
     })
+    # Backfill usernames for pre-existing accounts (login accepts username or email).
+    existing_users = conn.execute(
+        "SELECT id, email FROM users WHERE username IS NULL OR trim(username)=''"
+    ).fetchall()
+    for u in existing_users:
+        base = (u["email"] or "").split("@")[0].strip().lower() or f"user{u['id']}"
+        candidate = base
+        n = 1
+        while conn.execute(
+            "SELECT 1 FROM users WHERE lower(coalesce(username,''))=lower(?) AND id!=?",
+            (candidate, u["id"]),
+        ).fetchone():
+            n += 1
+            candidate = f"{base}{n}"
+        conn.execute("UPDATE users SET username=? WHERE id=?", (candidate, u["id"]))
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(lower(username)) "
+        "WHERE username IS NOT NULL AND username != ''"
+    )
     conn.commit()
     conn.close()
 

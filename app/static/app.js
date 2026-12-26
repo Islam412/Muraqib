@@ -94,7 +94,7 @@ function showApp() {
   if (topbar) topbar.classList.remove("hidden");
   if (sidebar) sidebar.classList.remove("hidden");
   const lo = $("logoutBtn"); if (lo) lo.classList.toggle("hidden", !state.user);
-  const su = $("sidebarUser"); if (su) su.textContent = state.user ? `${t("signedInAs")} ${state.user.email}${state.user.is_super?" (superuser)":(state.user.is_admin?" (admin)":"")}` : "";
+  const su = $("sidebarUser"); if (su) su.textContent = state.user ? `${t("signedInAs")} ${state.user.username || state.user.email}${state.user.is_super?" (superuser)":(state.user.is_admin?" (admin)":"")}` : "";
   applyRoleUi();
 }
 
@@ -114,7 +114,7 @@ async function refreshAuth() {
 
 async function loginSubmit(e) {
   e.preventDefault();
-  const email = ($("loginEmail")?.value || "").trim();
+  const identifier = ($("loginIdentity")?.value || "").trim();
   const password = $("loginPassword")?.value || "";
   const btn = $("loginBtn");
   const err = $("loginError");
@@ -125,7 +125,7 @@ async function loginSubmit(e) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "same-origin",
-      body: JSON.stringify({ email, password })
+      body: JSON.stringify({ identifier, password })
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || t("loginError"));
@@ -160,15 +160,16 @@ async function loadUsers() {
     if (!res.ok) throw new Error(data.detail || t('statusError'));
     const users = data.users || [];
     body.innerHTML = users.length ? users.map(u => `<tr>
+      <td class="mono">${esc(u.username||'')}</td>
       <td>${esc(u.name||'')}</td>
       <td class="mono">${esc(u.email||'')}</td>
       <td class="mono">${esc(u.phone||'')}</td>
       <td>${esc(u.role||'')}${u.is_super?' ⭐':''}</td>
       <td class="small">${esc((u.permissions||[]).join(', '))}</td>
       <td>${u.is_active ? esc(t('ok')) : esc(t('status'))+': off'}</td>
-    </tr>`).join('') : `<tr><td colspan="6" class="muted">${esc(t('noData'))}</td></tr>`;
+    </tr>`).join('') : `<tr><td colspan="7" class="muted">${esc(t('noData'))}</td></tr>`;
   } catch (e) {
-    body.innerHTML = `<tr><td colspan="6" class="muted">${esc(t('statusError'))}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="muted">${esc(t('statusError'))}</td></tr>`;
   }
 }
 
@@ -176,6 +177,7 @@ async function submitCreateUser(e) {
   e.preventDefault();
   const msg = $("createUserMsg"); if (msg) msg.textContent = '';
   const payload = {
+    username: $("newUserUsername").value.trim().toLowerCase(),
     name: $("newUserName").value.trim(),
     email: $("newUserEmail").value.trim(),
     phone: $("newUserPhone").value.trim(),
@@ -1119,12 +1121,12 @@ async function loadLinkRows() {
     data = await res.json().catch(() => ({}));
   } catch (e) {
     const body = $("linkRowsBody");
-    if (body) body.innerHTML = `<tr><td colspan="7" class="empty">Failed to load rows (is server running?)</td></tr>`;
+    if (body) body.innerHTML = `<tr><td colspan="9" class="empty">Failed to load rows (is server running?)</td></tr>`;
     return;
   }
   if (!res.ok) {
     const body = $("linkRowsBody");
-    if (body) body.innerHTML = `<tr><td colspan="7" class="empty">${esc(data.detail || 'Failed to load rows')}</td></tr>`;
+    if (body) body.innerHTML = `<tr><td colspan="9" class="empty">${esc(data.detail || 'Failed to load rows')}</td></tr>`;
     return;
   }
   const allRows = data.rows || [];
@@ -1134,7 +1136,7 @@ async function loadLinkRows() {
   state.linkRowsTotal = total;
   const body = $("linkRowsBody");
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="7" class="empty">${esc(t("noData"))}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="9" class="empty">${esc(t("noData"))}</td></tr>`;
   } else {
     body.innerHTML = rows.map(r => {
       let imgUrl = r.image_url || '';
@@ -1157,6 +1159,8 @@ async function loadLinkRows() {
         <td title="${nameEn}">${nameEn || '<span class="muted">-</span>'}</td>
         <td title="${esc(r.desc_ar || '')}" style="max-width:260px;white-space:normal">${descAr || '<span class="muted">-</span>'}</td>
         <td title="${esc(r.desc_en || '')}" style="max-width:260px;white-space:normal">${descEn || '<span class="muted">-</span>'}</td>
+        <td>${r.price != null ? esc(r.price) : '<span class="muted">-</span>'}</td>
+        <td>${r.page_price != null ? esc(r.page_price) : '<span class="muted">-</span>'}</td>
         <td>${status}</td>
       </tr>`;
     }).join('');

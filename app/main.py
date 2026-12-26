@@ -46,7 +46,7 @@ from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
 from .link_import import build_images_zip, cancel_link_job, create_link_job, get_link_job, list_link_jobs, run_link_job
 from .auth import (
-    authenticate, create_session, delete_session, ensure_admin_seed, get_user_by_session,
+    MIN_PASSWORD_LENGTH, authenticate, create_session, delete_session, ensure_admin_seed, get_user_by_session,
     create_user, list_users, update_user, change_own_password, send_account_credentials_with_phone,
     get_user_public_by_id,
 )
@@ -138,11 +138,11 @@ def health() -> dict:
 
 @app.post("/api/auth/login")
 def auth_login(body: dict[str, Any] = Body(...)) -> JSONResponse:
-    email = str(body.get("email") or "").strip().lower()
+    identifier = str(body.get("identifier") or body.get("username") or body.get("email") or "").strip()
     password = str(body.get("password") or "")
-    user = authenticate(email, password)
+    user = authenticate(identifier, password)
     if not user:
-        return JSONResponse({"detail": "Invalid email or password"}, status_code=401)
+        return JSONResponse({"detail": "Invalid username or password"}, status_code=401)
     token = create_session(user["id"])
     resp = JSONResponse({"ok": True, "user": user})
     secure = (os.environ.get("APP_SECURE_COOKIES") or "").strip().lower() in ("1", "true", "yes")
@@ -181,7 +181,7 @@ def auth_change_password(request: Request, body: dict[str, Any] = Body(...)) -> 
         ok = change_own_password(int(user["id"]), old_password, new_password)
     except ValueError as e:
         if str(e) == "weak_password":
-            raise HTTPException(400, "Password must be at least 6 characters")
+            raise HTTPException(400, f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
         raise
     if not ok:
         raise HTTPException(400, "Current password is incorrect")
@@ -198,6 +198,7 @@ def admin_list_users(request: Request) -> dict[str, Any]:
 def admin_create_user(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     admin = _require_admin(request)
     email = str(body.get("email") or "").strip().lower()
+    username = str(body.get("username") or "").strip().lower()
     name = str(body.get("name") or "").strip()
     phone = str(body.get("phone") or "").strip()
     password = str(body.get("password") or "")
@@ -206,13 +207,17 @@ def admin_create_user(request: Request, body: dict[str, Any] = Body(...)) -> dic
     if not isinstance(permissions, list):
         permissions = []
     try:
-        user = create_user(email=email, name=name, password=password, role=role, phone=phone, permissions=permissions)
+        user = create_user(email=email, name=name, password=password, role=role, phone=phone, permissions=permissions, username=username)
     except ValueError as e:
         msg = str(e)
         if msg == "email_exists":
             raise HTTPException(409, "Email already exists")
+        if msg == "username_exists":
+            raise HTTPException(409, "Username already exists")
+        if msg == "invalid_username":
+            raise HTTPException(400, "Username must be 2-32 chars: letters, numbers, . _ -")
         if msg == "weak_password":
-            raise HTTPException(400, "Password must be at least 6 characters")
+            raise HTTPException(400, f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
         if msg == "invalid_email":
             raise HTTPException(400, "Invalid email")
         raise
@@ -231,6 +236,7 @@ def admin_update_user(user_id: int, request: Request, body: dict[str, Any] = Bod
         user = update_user(
             user_id,
             name=body.get("name"),
+            username=body.get("username"),
             role=body.get("role"),
             is_active=body.get("is_active"),
             phone=body.get("phone"),
@@ -239,7 +245,11 @@ def admin_update_user(user_id: int, request: Request, body: dict[str, Any] = Bod
         )
     except ValueError as e:
         if str(e) == "weak_password":
-            raise HTTPException(400, "Password must be at least 6 characters")
+            raise HTTPException(400, f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
+        if str(e) == "username_exists":
+            raise HTTPException(409, "Username already exists")
+        if str(e) == "invalid_username":
+            raise HTTPException(400, "Username must be 2-32 chars: letters, numbers, . _ -")
         raise
     if not user:
         raise HTTPException(404, "User not found")
@@ -684,6 +694,7 @@ def get_link_job_rows(job_id: int, offset: int = 0, limit: int = 50) -> dict[str
             "desc_ar": res.get("desc_ar"),
             "desc_en": res.get("desc_en"),
             "price": res.get("price"),
+            "page_price": res.get("page_price"),
             "image_url": first_img,
             "image_count": len(imgs),
             "extraction_source": res.get("extraction_source"),

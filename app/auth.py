@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -11,6 +12,9 @@ import json, smtplib, ssl
 from email.message import EmailMessage
 import httpx
 from .db import get_conn, q, q1, utc_now
+
+MIN_PASSWORD_LENGTH = 5
+_USERNAME_RE = re.compile(r"^[a-z0-9._-]{2,32}$")
 
 
 def _pbkdf2(password: str, salt: bytes, iterations: int = 200_000) -> str:
@@ -90,6 +94,7 @@ def _user_public(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": row["id"],
         "email": row["email"],
+        "username": row.get("username") or "",
         "name": row.get("name") or "",
         "phone": row.get("phone") or "",
         "role": "superuser" if is_super else role,
@@ -136,8 +141,25 @@ def get_user_by_email(email: str) -> dict[str, Any] | None:
     return row
 
 
-def authenticate(email: str, password: str) -> dict[str, Any] | None:
-    user = get_user_by_email(email)
+def get_user_by_login(identifier: str) -> dict[str, Any] | None:
+    ident = (identifier or "").strip().lower()
+    if not ident:
+        return None
+    conn = get_conn()
+    row = q1(
+        conn,
+        """SELECT * FROM users
+           WHERE lower(coalesce(username,''))=? OR lower(email)=?
+           ORDER BY CASE WHEN lower(coalesce(username,''))=? THEN 0 ELSE 1 END
+           LIMIT 1""",
+        (ident, ident, ident),
+    )
+    conn.close()
+    return row
+
+
+def authenticate(identifier: str, password: str) -> dict[str, Any] | None:
+    user = get_user_by_login(identifier)
     if not user or not user.get("is_active"):
         return None
     if not verify_password(password or "", user.get("password_hash") or ""):
@@ -145,25 +167,42 @@ def authenticate(email: str, password: str) -> dict[str, Any] | None:
     return _user_public(user)
 
 
+def _clean_username(username: str) -> str:
+    return (username or "").strip().lower()
+
+
+def _validate_username(username: str) -> str:
+    username = _clean_username(username)
+    if not username:
+        raise ValueError("invalid_username")
+    if not _USERNAME_RE.match(username):
+        raise ValueError("invalid_username")
+    return username
+
+
 def ensure_admin_seed() -> dict[str, Any]:
     """Create default superuser admin if missing. Returns status info."""
     email = (os.environ.get("ADMIN_EMAIL") or "admin@muraqib.local").strip().lower()
     password = os.environ.get("ADMIN_PASSWORD") or "admin1234"
     name = (os.environ.get("ADMIN_NAME") or "Super Admin").strip() or "Super Admin"
+    username = _clean_username(os.environ.get("ADMIN_USERNAME") or "") or email.split("@")[0]
     conn = get_conn()
-    existing = q1(conn, "SELECT id FROM users WHERE lower(email)=lower(?)", (email,))
+    existing = q1(conn, "SELECT * FROM users WHERE lower(email)=lower(?)", (email,))
     if existing:
+        taken = q1(conn, "SELECT id FROM users WHERE lower(coalesce(username,''))=? AND id!=?", (username, existing["id"]))
+        if not existing.get("username") and not taken:
+            conn.execute("UPDATE users SET username=? WHERE id=?", (username, existing["id"]))
         conn.execute("UPDATE users SET role='superuser', is_super=1, is_active=1 WHERE id=?", (existing["id"],))
         conn.commit()
         conn.close()
-        return {"created": False, "email": email}
+        return {"created": False, "email": email, "username": username}
     conn.execute(
-        "INSERT INTO users(email,name,password_hash,role,is_active,is_super,permissions_json,must_change_password,created_at) VALUES(?,?,?,?,1,1,'[]',0,?)",
-        (email, name, hash_password(password), "superuser", utc_now()),
+        "INSERT INTO users(username,email,name,password_hash,role,is_active,is_super,permissions_json,must_change_password,created_at) VALUES(?,?,?,?,?,1,1,'[\"*\"]',0,?)",
+        (username, email, name, hash_password(password), "superuser", utc_now()),
     )
     conn.commit()
     conn.close()
-    return {"created": True, "email": email}
+    return {"created": True, "email": email, "username": username}
 
 
 def _clean_email(email: str) -> str:
@@ -177,12 +216,13 @@ def list_users() -> list[dict[str, Any]]:
     return [_user_public(r) for r in rows]
 
 
-def create_user(email: str, name: str, password: str, role: str = 'user', phone: str = '', permissions: list[str] | None = None) -> dict[str, Any]:
+def create_user(email: str, name: str, password: str, role: str = 'user', phone: str = '', permissions: list[str] | None = None, username: str = '') -> dict[str, Any]:
     email = _clean_email(email)
     if not email or '@' not in email:
         raise ValueError('invalid_email')
-    if not password or len(password) < 6:
+    if not password or len(password) < MIN_PASSWORD_LENGTH:
         raise ValueError('weak_password')
+    username = _validate_username(_clean_username(username) or email.split('@')[0])
     role = 'admin' if role == 'admin' else 'user'
     perms = [str(p) for p in (permissions or []) if str(p).strip()]
     conn = get_conn()
@@ -190,9 +230,13 @@ def create_user(email: str, name: str, password: str, role: str = 'user', phone:
     if exists:
         conn.close()
         raise ValueError('email_exists')
+    username_exists = q1(conn, "SELECT id FROM users WHERE lower(coalesce(username,''))=lower(?)", (username,))
+    if username_exists:
+        conn.close()
+        raise ValueError('username_exists')
     conn.execute(
-        "INSERT INTO users(email,name,phone,password_hash,role,is_active,is_super,permissions_json,must_change_password,created_at) VALUES(?,?,?,?,?,1,0,?,0,?)",
-        (email, (name or '').strip() or email.split('@')[0], (phone or '').strip(), hash_password(password), role, json.dumps(perms, ensure_ascii=False), utc_now()),
+        "INSERT INTO users(username,email,name,phone,password_hash,role,is_active,is_super,permissions_json,must_change_password,created_at) VALUES(?,?,?,?,?,?,1,0,?,0,?)",
+        (username, email, (name or '').strip() or email.split('@')[0], (phone or '').strip(), hash_password(password), role, json.dumps(perms, ensure_ascii=False), utc_now()),
     )
     conn.commit()
     row = q1(conn, "SELECT * FROM users WHERE lower(email)=lower(?)", (email,))
@@ -200,7 +244,7 @@ def create_user(email: str, name: str, password: str, role: str = 'user', phone:
     return _user_public(row)
 
 
-def update_user(user_id: int, *, name: str | None = None, role: str | None = None, is_active: bool | None = None, phone: str | None = None, permissions: list[str] | None = None, password: str | None = None) -> dict[str, Any] | None:
+def update_user(user_id: int, *, name: str | None = None, role: str | None = None, is_active: bool | None = None, phone: str | None = None, permissions: list[str] | None = None, password: str | None = None, username: str | None = None) -> dict[str, Any] | None:
     conn = get_conn()
     row = q1(conn, "SELECT * FROM users WHERE id=?", (user_id,))
     if not row:
@@ -212,6 +256,17 @@ def update_user(user_id: int, *, name: str | None = None, role: str | None = Non
         is_active = True
     sets = []
     args: list[Any] = []
+    if username is not None:
+        try:
+            uname = _validate_username(username)
+        except ValueError:
+            conn.close()
+            raise
+        taken = q1(conn, "SELECT id FROM users WHERE lower(coalesce(username,''))=? AND id!=?", (uname, user_id))
+        if taken:
+            conn.close()
+            raise ValueError('username_exists')
+        sets.append('username=?'); args.append(uname)
     if name is not None:
         sets.append('name=?'); args.append((name or '').strip())
     if phone is not None:
@@ -225,7 +280,7 @@ def update_user(user_id: int, *, name: str | None = None, role: str | None = Non
         perms = [str(p) for p in permissions if str(p).strip()]
         sets.append('permissions_json=?'); args.append(json.dumps(perms, ensure_ascii=False))
     if password:
-        if len(password) < 6:
+        if len(password) < MIN_PASSWORD_LENGTH:
             conn.close(); raise ValueError('weak_password')
         sets.append('password_hash=?'); args.append(hash_password(password))
         sets.append('must_change_password=?'); args.append(0)
@@ -239,7 +294,7 @@ def update_user(user_id: int, *, name: str | None = None, role: str | None = Non
 
 
 def change_own_password(user_id: int, old_password: str, new_password: str) -> bool:
-    if not new_password or len(new_password) < 6:
+    if not new_password or len(new_password) < MIN_PASSWORD_LENGTH:
         raise ValueError('weak_password')
     conn = get_conn()
     row = q1(conn, "SELECT * FROM users WHERE id=?", (user_id,))

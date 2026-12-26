@@ -450,8 +450,24 @@ def _noon_specs_text(specs: Any) -> str | None:
     return "; ".join(parts) if parts else None
 
 
+def _noon_url_currency(url: str) -> str | None:
+    """Currency implied by the Noon storefront locale in the link."""
+    u = (url or "").lower()
+    if "/egypt-" in u or "en-eg" in u or "ar-eg" in u:
+        return "EGP"
+    if "/saudi-" in u or "en-sa" in u or "ar-sa" in u:
+        return "SAR"
+    if "/en-ae" in u or "/ar-ae" in u:
+        return "AED"
+    return None
+
+
 def _scrape_noon_api(url: str) -> dict[str, Any] | None:
-    """Free, keyless Noon catalog JSON (works when HTML page times out)."""
+    """Free, keyless Noon catalog JSON for name/description/images only.
+
+    Prices are NEVER taken from this endpoint: it serves the UAE (AED) catalog
+    even for Egypt storefront links. Prices must come from the product HTML page.
+    """
     if not _is_noon_url(url):
         return None
     sku = _noon_sku_from_url(url)
@@ -486,30 +502,6 @@ def _scrape_noon_api(url: str) -> dict[str, Any] | None:
         elif isinstance(img, str) and len(img) > 10:
             flat_images.append("https://f.nooncdn.com/" + img.lstrip("/"))
 
-    # price from first variant/offer
-    price = None
-    currency = None
-    variants = product.get("variants") or []
-    for v in variants if isinstance(variants, list) else []:
-        offers = (v or {}).get("offers") or []
-        for offer in offers if isinstance(offers, list) else []:
-            if not isinstance(offer, dict):
-                continue
-            p = offer.get("sale_price") if offer.get("sale_price") is not None else offer.get("price")
-            if p is None:
-                continue
-            try:
-                price = float(p)
-                if price <= 0:
-                    price = None
-                    continue
-            except Exception:
-                price = parse_price(p)
-            currency = offer.get("currency") or ("EGP" if "egypt" in url.lower() else "AED")
-            break
-        if price is not None:
-            break
-
     desc = _strip_html(product.get("long_description") or product.get("description"))
     specs = _noon_specs_text(product.get("specifications"))
     if specs and desc:
@@ -518,14 +510,14 @@ def _scrape_noon_api(url: str) -> dict[str, Any] | None:
     elif specs and not desc:
         desc = specs
 
-    if not (name or flat_images or desc or price):
+    if not (name or flat_images or desc):
         return None
     return {
         "name": name,
         "description": desc,
         "images": flat_images[: _max_images()],
-        "price": price,
-        "currency": currency,
+        "price": None,
+        "currency": None,
         "brand": brand,
         "product_id": sku,
         "extraction_source": "noon_api",
@@ -678,59 +670,230 @@ def _next_data_product(html: str) -> dict[str, Any]:
     return {}
 
 
-def scrape_product_page(url: str) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "source_url": url,
-        "url_type": _url_kind(url) if url else "empty",
-        "domain": _domain(url),
-        "product_id": _product_id_from_url(url),
-    }
-    if not url:
-        result["error"] = "missing_url"
-        return result
-    kind = result["url_type"]
-    if kind == "image_url":
-        result["scraped_images"] = [url]
-        result["extraction_source"] = "image_url"
-        return result
-    cache_key = "scrape:" + sha256_bytes(url.encode("utf-8"))
-    conn = get_conn()
-    cached = cache_get(conn, cache_key)
-    conn.close()
-    if cached:
-        cached["cache"] = "hit"
-        return cached
+_PRICE_KEYS = (
+    "sale_price", "salePrice", "selling_price", "sellingPrice",
+    "price", "list_price", "listPrice", "amount", "min_price",
+)
+_CURRENCY_KEYS = ("currency", "currency_code", "currencyCode", "priceCurrency", "price_currency")
+_OFFER_KEYS = ("offer_code", "offerCode", "code", "id")
 
-    # Noon public JSON API: keyless, fast, and works when the HTML page times out.
-    noon = _scrape_noon_api(url)
-    if noon:
-        result.update({
-            "scraped_name": noon.get("name"),
-            "scraped_description": noon.get("description"),
-            "scraped_images": noon.get("images") or [],
-            "scraped_price": noon.get("price"),
-            "currency": noon.get("currency"),
-            "brand": noon.get("brand"),
-            "product_id": noon.get("product_id") or result.get("product_id"),
-            "extraction_source": noon.get("extraction_source") or "noon_api",
-        })
-        conn = get_conn()
-        cache_set(conn, cache_key, result, ttl_seconds=7 * 24 * 3600)
-        conn.close()
-        return result
 
-    host = result.get("domain") or _host_of(url)
-    if _host_is_blocked(host):
-        result["error"] = "host_blocked"
-        return result
+def _wanted_offer_code(url: str) -> str | None:
+    m = re.search(r"[?&]o=([A-Za-z0-9]+)", url or "", re.I)
+    return m.group(1).upper() if m else None
+
+
+def _dict_currency(cur: dict[str, Any]) -> str | None:
+    for key in _CURRENCY_KEYS:
+        v = cur.get(key)
+        if isinstance(v, str) and re.fullmatch(r"[A-Za-z]{3}", v.strip()):
+            return v.strip().upper()
+    return None
+
+
+def _dominant_currency(text: str) -> str | None:
+    counts: dict[str, int] = {}
+    for m in re.finditer(r'"(?:currency|priceCurrency|currencyCode|currency_code)"\s*:\s*"([A-Za-z]{3})"', text):
+        c = m.group(1).upper()
+        counts[c] = counts.get(c, 0) + 1
+    if not counts:
+        return None
+    return max(counts, key=counts.get)
+
+
+def _next_data_json(html: str) -> Any:
+    m = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', html, re.S | re.I)
+    if not m:
+        return None
     try:
-        resp = _fetch(url)
-        _note_host_result(host, True)
+        return json.loads(m.group(1))
+    except Exception:
+        return None
+
+
+def _html_price(html: str, url: str | None = None) -> dict[str, Any]:
+    """Extract the main product price from HTML with currency/offer validation.
+
+    Checks __NEXT_DATA__ (preferring ?o=<offer_code> and the page's currency),
+    JSON-LD Product offers, and OpenGraph price meta tags. Returns
+    ``{"price": float|None, "currency": str|None, "source": str, "warning": str|None}``.
+    """
+    out: dict[str, Any] = {"price": None, "currency": None, "source": None, "warning": None}
+    if not html:
+        return out
+    expected = _noon_url_currency(url) if (url and _is_noon_url(url)) else None
+    wanted_offer = _wanted_offer_code(url or "")
+
+    def _accept(price: Any, currency: str | None, source: str) -> bool:
+        p = parse_price(price)
+        if p is None or p <= 0:
+            return False
+        if expected and currency and currency != expected:
+            out["warning"] = f"html_price_currency_mismatch:{currency}_vs_{expected}"
+            return False
+        out.update({"price": p, "currency": currency or expected, "source": source, "warning": None})
+        return True
+
+    nd = _next_data_json(html)
+    if nd is not None:
+        raw = json.dumps(nd, ensure_ascii=False)
+        page_currency = _dominant_currency(raw) or (
+            "EGP" if re.search(r'"(?:country|market|store)"\s*:\s*"(?:EG|egypt)"', raw, re.I) else None
+        )
+        candidates: list[tuple[int, float, str | None]] = []
+        stack: list[Any] = [nd]
+        seen = 0
+        while stack and seen < 12000:
+            cur = stack.pop()
+            seen += 1
+            if isinstance(cur, dict):
+                cur_currency = _dict_currency(cur) or page_currency
+                p_raw = next((cur[k] for k in _PRICE_KEYS if cur.get(k) is not None), None)
+                p = parse_price(p_raw)
+                if p is not None and p > 0:
+                    offer_val = " ".join(str(cur.get(k) or "") for k in _OFFER_KEYS).upper()
+                    rank = 0
+                    if wanted_offer and wanted_offer in offer_val:
+                        rank = 3
+                    elif cur_currency and expected and cur_currency == expected:
+                        rank = 2
+                    elif cur_currency:
+                        rank = 1
+                    candidates.append((rank, p, cur_currency))
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                for v in cur:
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        for rank, p, cur_currency in candidates:
+            if rank >= 2 or not expected or (cur_currency and cur_currency == expected):
+                if _accept(p, cur_currency, "next_data"):
+                    return out
+
+    product = _jsonld_product(_extract_jsonld(html))
+    if product.get("price") is not None and _accept(product["price"], product.get("currency"), "jsonld"):
+        return out
+
+    meta_price = parse_price(_meta_content(html, "product:price:amount"))
+    meta_currency = _meta_content(html, "product:price:currency")
+    if meta_price is not None and _accept(meta_price, meta_currency, "meta"):
+        return out
+
+    text_price, text_currency = _text_page_price(html)
+    if text_price is not None and _accept(text_price, text_currency, "page_text"):
+        return out
+    return out
+
+
+_TEXT_CURRENCY_PATTERNS = (
+    (r"جنيه", "EGP"),
+    (r"ج\.م", "EGP"),
+    (r"\bEGP\b", "EGP"),
+    (r"درهم", "AED"),
+    (r"\bAED\b", "AED"),
+    (r"ريال", "SAR"),
+    (r"\bSAR\b", "SAR"),
+)
+
+
+def _text_page_price(text: str) -> tuple[float | None, str | None]:
+    """Extract a price from plain/markdown page text (e.g. reader-proxy output)."""
+    if not text:
+        return None, None
+    for pat, currency in _TEXT_CURRENCY_PATTERNS:
+        for expr in (rf"{pat}\s*\**\s*([0-9]+(?:[.,][0-9]+)?)", rf"([0-9]+(?:[.,][0-9]+)?)\s*{pat}"):
+            m = re.search(expr, text, re.I)
+            if m:
+                try:
+                    return float(m.group(1).replace(",", ".")), currency
+                except ValueError:
+                    pass
+    return None, None
+
+
+def _html_proxy() -> str | None:
+    """Free reader proxy used when direct product HTML times out (off to disable)."""
+    v = (os.environ.get("LINK_HTML_PROXY", "https://r.jina.ai/") or "").strip()
+    if not v or v.lower() == "off":
+        return None
+    return v.rstrip("/") + "/"
+
+
+def _noon_html_urls(url: str) -> list[str]:
+    """Candidate HTML URLs for a Noon product (SSR storefront path first, then direct)."""
+    urls: list[str] = []
+    sku = _noon_sku_from_url(url or "")
+    m = re.search(r"^(https?://www\.noon\.com)/([a-z]{2}-[a-z]{2})/", url or "", re.I)
+    if sku and m:
+        query = urlparse(url).query
+        suffix = ("?" + query) if query else ""
+        urls.append(f"{m.group(1)}/{m.group(2).lower()}/_vs/nc/mp-customer-catalog-api/api/v1/u/{sku}/p{suffix}")
+    if url:
+        urls.append(url)
+    return list(dict.fromkeys(urls))
+
+
+def _reader_proxy_page(url: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
+    """Read the product page via a free reader proxy when direct HTML is unreachable."""
+    proxy = _html_proxy()
+    empty: dict[str, Any] = {"price": None, "currency": None, "source": None, "warning": None}
+    if not proxy or not url:
+        return "", empty
+    try:
+        resp = _fetch(proxy + url, timeout=timeout or 20.0)
+        text = resp.text or ""
     except Exception as e:
-        _note_host_result(host, False)
-        result["error"] = f"fetch_failed:{type(e).__name__}"
-        return result
-    html = resp.text or ""
+        empty["warning"] = f"reader_fetch_failed:{type(e).__name__}"
+        return "", empty
+    if not text:
+        empty["warning"] = "reader_fetch_failed:empty"
+        return "", empty
+    found = _html_price(text, url)
+    if found["price"] is None:
+        found["warning"] = found["warning"] or "reader_price_not_found"
+    return text, found
+
+
+def _noon_html_page(url: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
+    """Fetch the Noon product page (direct, then reader proxy) and extract its price."""
+    empty: dict[str, Any] = {"price": None, "currency": None, "source": None, "warning": None}
+    if not _host_is_blocked("www.noon.com"):
+        for candidate in _noon_html_urls(url):
+            try:
+                resp = _fetch(candidate, timeout=timeout or min(_http_timeout(), 6.0))
+                _note_host_result("www.noon.com", True)
+            except Exception as e:
+                empty["warning"] = f"html_fetch_failed:{type(e).__name__}"
+                _note_host_result("www.noon.com", False)
+                continue
+            ct = (resp.headers.get("content-type") or "").lower()
+            html = resp.text or ""
+            if "html" not in ct and "<html" not in html[:1000].lower():
+                continue
+            found = _html_price(html, url)
+            if found["price"] is not None:
+                return html, found
+            empty = found
+    # Direct Noon HTML frequently times out from some networks; the free reader
+    # proxy serves the same storefront page with the local-currency price intact.
+    reader_html, reader_price = _reader_proxy_page(url)
+    if reader_price["price"] is not None:
+        return reader_html, reader_price
+    if reader_price.get("warning"):
+        empty["warning"] = (str(empty.get("warning")) + " | " if empty.get("warning") else "") + str(reader_price["warning"])
+    return "", empty
+
+
+def _noon_html_price(url: str, timeout: float | None = None) -> dict[str, Any]:
+    """Return only the currency-verified page price extracted from Noon HTML."""
+    return _noon_html_page(url, timeout=timeout)[1]
+
+
+def _html_page_fields(html: str, url: str) -> dict[str, Any]:
+    """Parse name/description/images/brand and the currency-verified price from page HTML."""
     blocks = _extract_jsonld(html)
     product = _jsonld_product(blocks)
     nd = _next_data_product(html)
@@ -749,23 +912,118 @@ def scrape_product_page(url: str) -> dict[str, Any]:
             continue
         seen.add(img)
         uniq.append(img)
-    price = product.get("price") or nd.get("price") or parse_price(_meta_content(html, "product:price:amount"))
-    currency = product.get("currency") or _meta_content(html, "product:price:currency")
-    brand = product.get("brand") or nd.get("brand")
-    result.update(
-        {
-            "scraped_name": _clean_text(name),
-            "scraped_description": _clean_text(desc),
-            "scraped_images": uniq[:5],
-            "scraped_price": price,
-            "currency": currency,
-            "brand": _clean_text(brand),
-            "extraction_source": "jsonld/next/meta",
-        }
+    hp = _html_price(html, url)
+    return {
+        "scraped_name": _clean_text(name),
+        "scraped_description": _clean_text(desc),
+        "scraped_images": uniq[:5],
+        "scraped_price": hp.get("price"),
+        "currency": hp.get("currency"),
+        "brand": _clean_text(product.get("brand") or nd.get("brand")),
+        "price_warning": hp.get("warning"),
+    }
+
+
+def _is_failed_scrape(payload: dict[str, Any] | None) -> bool:
+    """True when a cached scrape captured a network failure / missing page price."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("scraped_price") is not None:
+        return False
+    warning = str(payload.get("warning") or "")
+    return bool(
+        payload.get("error")
+        or warning.startswith("html_fetch_failed")
+        or warning.startswith("reader_fetch_failed")
+        or "html_fetch_failed" in warning
+        or "reader_fetch_failed" in warning
+        or warning == "reader_price_not_found"
     )
+
+
+def scrape_product_page(url: str) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "source_url": url,
+        "url_type": _url_kind(url) if url else "empty",
+        "domain": _domain(url),
+        "product_id": _product_id_from_url(url),
+    }
+    if not url:
+        result["error"] = "missing_url"
+        return result
+    kind = result["url_type"]
+    if kind == "image_url":
+        result["scraped_images"] = [url]
+        result["extraction_source"] = "image_url"
+        return result
+    cache_key = "scrape:" + sha256_bytes(url.encode("utf-8"))
     conn = get_conn()
-    cache_set(conn, cache_key, "scrape", result)
+    cached = cache_get(conn, cache_key)
+    if cached and _is_failed_scrape(cached):
+        # A previous timeout/failed price fetch must never stick forever.
+        try:
+            conn.execute("DELETE FROM analysis_cache WHERE cache_key=?", (cache_key,))
+            conn.commit()
+        except Exception:
+            pass
+        cached = None
     conn.close()
+    if cached:
+        cached["cache"] = "hit"
+        return cached
+
+    # Price ALWAYS comes from the product page HTML, never from the catalog API
+    # (the public Noon JSON serves the UAE/AED catalog even for Egypt links).
+    noon_html, noon_price = ("", None)
+    if _is_noon_url(url):
+        noon_html, noon_price = _noon_html_page(url)
+    noon = _scrape_noon_api(url)
+    if noon or noon_html:
+        fields = _html_page_fields(noon_html, url) if noon_html else {}
+        result.update({
+            "scraped_name": fields.get("scraped_name") or (noon or {}).get("name"),
+            "scraped_description": fields.get("scraped_description") or (noon or {}).get("description"),
+            "scraped_images": fields.get("scraped_images") or (noon or {}).get("images") or [],
+            "scraped_price": (noon_price or {}).get("price"),
+            "currency": (noon_price or {}).get("currency"),
+            "brand": fields.get("brand") or (noon or {}).get("brand"),
+            "product_id": (noon or {}).get("product_id") or result.get("product_id"),
+            "extraction_source": "noon_api+html" if (noon and noon_html) else ("noon_html" if noon_html else "noon_api"),
+            "warning": (noon_price or {}).get("warning"),
+        })
+        if not _is_failed_scrape(result):
+            conn = get_conn()
+            cache_set(conn, cache_key, "scrape", result)
+            conn.commit()
+            conn.close()
+        return result
+
+    host = result.get("domain") or _host_of(url)
+    if _host_is_blocked(host):
+        result["error"] = "host_blocked"
+        return result
+    try:
+        resp = _fetch(url)
+        _note_host_result(host, True)
+        html = resp.text or ""
+        source = "jsonld/next/meta"
+        warning = None
+    except Exception as e:
+        _note_host_result(host, False)
+        html, price_info = _reader_proxy_page(url)
+        if not html:
+            result["error"] = f"fetch_failed:{type(e).__name__}"
+            return result
+        source = "reader_proxy"
+        warning = price_info.get("warning")
+    fields = _html_page_fields(html, url)
+    warning = fields.pop("price_warning", None) or warning
+    result.update({**fields, "warning": warning, "extraction_source": source})
+    if not _is_failed_scrape(result):
+        conn = get_conn()
+        cache_set(conn, cache_key, "scrape", result)
+        conn.commit()
+        conn.close()
     return result
 
 
@@ -954,7 +1212,7 @@ def _ai_extract_or_translate(
 ) -> dict[str, Any]:
     source_name = (row.get("source_name") or scraped.get("scraped_name") or "").strip()
     source_desc = (scraped.get("scraped_description") or "").strip()
-    price = row.get("source_price") if row.get("source_price") is not None else scraped.get("scraped_price")
+    price = scraped.get("scraped_price") if scraped.get("scraped_price") is not None else row.get("source_price")
     payload = {
         "sku": row.get("sku"),
         "source_url": row.get("source_url") or row.get("image_url"),
@@ -1221,7 +1479,7 @@ def _write_outputs(job_id: int) -> dict[str, str]:
     ws.title = "Results"
     headers = [
         "row_index", "sku", "source_url", "url_type", "domain", "product_id", "source_name", "source_price",
-        "scraped_name", "scraped_description", "name_ar", "name_en", "desc_ar", "desc_en", "price", "currency", "brand",
+        "scraped_name", "scraped_description", "name_ar", "name_en", "desc_ar", "desc_en", "price", "page_price", "currency", "brand",
         "image_urls", "downloaded_images", "extraction_source", "ai_provider", "confidence", "status", "error_reason", "duration_ms", "notes",
     ]
     ws.append(headers)
@@ -1235,7 +1493,7 @@ def _write_outputs(job_id: int) -> dict[str, str]:
             res.get("source_name"), res.get("source_price"),
             res.get("scraped_name"), res.get("scraped_description"),
             res.get("name_ar"), res.get("name_en"), res.get("desc_ar"), res.get("desc_en"),
-            res.get("price"), res.get("currency"), res.get("brand"),
+            res.get("price"), res.get("page_price"), res.get("currency"), res.get("brand"),
             img_urls, img_paths, res.get("extraction_source"), res.get("ai_provider"), res.get("confidence"),
             r.get("status"), r.get("error"), res.get("duration_ms"), res.get("notes"),
         ])
@@ -1311,22 +1569,23 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool) -> dict[
                 "scraped_images": [image_url] if image_url else [],
                 "extraction_source": "source_row",
             }
-            # Noon has a free, keyless JSON catalog endpoint that is much faster
-            # than HTML and adds description/specs/extra images. Use it even in
-            # the fast path (no AI, no paid calls).
+            # Noon catalog JSON adds description/specs/extra images (never price);
+            # the page price is scraped from the product HTML only.
             if source_url and _is_noon_url(source_url):
                 noon = _scrape_noon_api(source_url)
-                if noon:
-                    scraped.update({
-                        "scraped_name": noon.get("name"),
-                        "scraped_description": noon.get("description"),
-                        "scraped_images": noon.get("images") or scraped["scraped_images"],
-                        "scraped_price": noon.get("price"),
-                        "currency": noon.get("currency"),
-                        "brand": noon.get("brand"),
-                        "product_id": noon.get("product_id") or scraped.get("product_id"),
-                        "extraction_source": noon.get("extraction_source") or "noon_api",
-                    })
+                html, page_price = _noon_html_page(source_url)
+                fields = _html_page_fields(html, source_url) if html else {}
+                scraped.update({
+                    "scraped_name": fields.get("scraped_name") or (noon or {}).get("name"),
+                    "scraped_description": fields.get("scraped_description") or (noon or {}).get("description"),
+                    "scraped_images": fields.get("scraped_images") or (noon or {}).get("images") or scraped["scraped_images"],
+                    "scraped_price": (page_price or {}).get("price"),
+                    "currency": (page_price or {}).get("currency"),
+                    "brand": fields.get("brand") or (noon or {}).get("brand"),
+                    "product_id": (noon or {}).get("product_id") or scraped.get("product_id"),
+                    "extraction_source": "noon_api+html" if (noon and html) else ("noon_html" if html else ("noon_api" if noon else scraped["extraction_source"])),
+                    "warning": (page_price or {}).get("warning"),
+                })
         else:
             scrape_target = source_url or image_url
             scraped = scrape_product_page(scrape_target) if scrape_target else {"url_type": "empty", "error": "missing_url"}
@@ -1469,6 +1728,8 @@ def _finalize_link_row(prep: dict[str, Any], ai_out: dict[str, Any] | None) -> t
             {f"{e.get('provider')}:{e.get('kind')}" for e in (ai_out.get("errors") or []) if isinstance(e, dict)}
         )
         warnings.append("ai_error" + (":" + ",".join(codes) if codes else ""))
+    if scraped.get("warning"):
+        warnings.append(str(scraped["warning"]))
     if scraped.get("error") and (downloaded or name_ar or name_en):
         warnings.append(f"scrape_warning:{scraped.get('error')}")
     if scraped_images and not downloaded:
@@ -1479,7 +1740,10 @@ def _finalize_link_row(prep: dict[str, Any], ai_out: dict[str, Any] | None) -> t
     if warnings:
         notes = (str(notes) + " | " if notes else "") + " | ".join(warnings)
 
-    price = prep.get("source_price") if prep.get("source_price") is not None else scraped.get("scraped_price")
+    # Prefer the actual price on the product page (Noon API / JSON-LD / meta)
+    # over the input sheet's price, which may be outdated or wrong.
+    page_price = scraped.get("scraped_price")
+    price = page_price if page_price is not None else prep.get("source_price")
     currency = scraped.get("currency") or ("EGP" if price is not None else None)
     brand = scraped.get("brand") or ai_out.get("brand_guess")
 
@@ -1510,6 +1774,7 @@ def _finalize_link_row(prep: dict[str, Any], ai_out: dict[str, Any] | None) -> t
         "desc_ar": desc_ar,
         "desc_en": desc_en,
         "price": price,
+        "page_price": page_price,
         "currency": currency,
         "brand": brand,
         "downloaded_images": downloaded,
@@ -1737,7 +2002,7 @@ def run_link_job(
                             "sku": prep.get("sku"),
                             "source_name": (prep.get("source_name") or scraped.get("scraped_name") or "")[:300],
                             "source_description": (scraped.get("scraped_description") or "")[:1200],
-                            "price": prep.get("source_price") if prep.get("source_price") is not None else scraped.get("scraped_price"),
+                            "price": scraped.get("scraped_price") if scraped.get("scraped_price") is not None else prep.get("source_price"),
                             "brand": scraped.get("brand"),
                             "domain": scraped.get("domain"),
                             "_prep": prep,
