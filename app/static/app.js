@@ -1055,10 +1055,40 @@ function setLinkRunning(on, allowCancel = true) {
   state.linkRunning = !!on;
   const start = $("linkStartBtn");
   const cancel = $("linkCancelBtn");
+  const pause = $("linkPauseBtn");
+  const resume = $("linkResumeBtn");
   if (start) start.disabled = !!on;
   if (cancel) {
     cancel.classList.toggle("hidden", !(on && allowCancel));
     cancel.disabled = false;
+  }
+  if (pause) {
+    pause.classList.toggle("hidden", !(on && allowCancel));
+    pause.disabled = false;
+  }
+  if (resume) resume.classList.add("hidden");
+}
+
+function syncLinkControlButtons(status) {
+  const st = String(status || "");
+  const active = ["running", "pending", "queued"].includes(st);
+  const paused = st === "paused";
+  const hasJob = !!state.linkJobId;
+  const pause = $("linkPauseBtn");
+  if (pause) {
+    pause.classList.toggle("hidden", !(hasJob && active));
+    pause.disabled = !(hasJob && active);
+  }
+  const cancel = $("linkCancelBtn");
+  if (cancel) {
+    cancel.classList.toggle("hidden", !(hasJob && (active || paused)));
+    cancel.disabled = false;
+  }
+  const resume = $("linkResumeBtn");
+  if (resume) {
+    const canResume = hasJob && ["paused", "cancelled", "error"].includes(st);
+    resume.classList.toggle("hidden", !canResume);
+    resume.disabled = !canResume;
   }
 }
 
@@ -1105,9 +1135,9 @@ async function startLinkJob() {
     $("linkJobStatus").textContent = `Job #${data.job_id} queued`;
     const rowsLabel = (data.total_rows == null) ? '...' : data.total_rows;
     $("linkJobMeta").textContent = `Rows: ${rowsLabel} (limit=${data.limit ?? 'all'}, ai=${data.use_ai ? 'on' : 'off'})`;
-    if (state.linkJobPoll) clearInterval(state.linkJobPoll);
+    if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
     await pollLinkJob();
-    state.linkJobPoll = setInterval(pollLinkJob, 1500);
+    if (state.linkRunning && !state.linkJobPoll) state.linkJobPoll = setInterval(pollLinkJob, 1500);
   } catch (err) {
     toast(err.message || "Link import failed", "error");
     setStatus(t("statusError"));
@@ -1167,22 +1197,61 @@ async function retryLinkJob(scope = "job", rowIndex = null) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || t("linkRetryFailed"));
     state.linkRetryInFlight = true;
-    setLinkRunning(true, false);
+    setLinkRunning(true, true);
     const queuedMsg = scope === "full" ? t("linkRetrying") : t("linkRetryQueued");
     setStatus(queuedMsg);
     toast(queuedMsg, "info");
-    if (state.linkJobPoll) clearInterval(state.linkJobPoll);
+    if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
     await pollLinkJob();
-    state.linkJobPoll = setInterval(pollLinkJob, 1200);
+    if (state.linkRunning && !state.linkJobPoll) state.linkJobPoll = setInterval(pollLinkJob, 1200);
   } catch (err) {
     state.linkRetryInFlight = false;
     toast(err.message || t("linkRetryFailed"), "error");
   }
 }
 
+async function pauseLinkJob() {
+  if (!state.linkJobId) return;
+  const btn = $("linkPauseBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/link-jobs/${state.linkJobId}/pause`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("linkPauseFailed"));
+    setStatus(t("linkPausing"));
+    const st = $("linkJobStatus"); if (st) st.textContent = t("linkPausing");
+    if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+    await pollLinkJob();
+    if (state.linkRunning && !state.linkJobPoll) state.linkJobPoll = setInterval(pollLinkJob, 800);
+  } catch (err) {
+    toast(err.message || t("linkPauseFailed"), "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function resumeLinkJob() {
+  if (!state.linkJobId) return;
+  const btn = $("linkResumeBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/link-jobs/${state.linkJobId}/resume`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("linkResumeFailed"));
+    state.linkRetryInFlight = false;
+    setLinkRunning(true, true);
+    setStatus(t("linkResuming"));
+    toast(t("linkResuming"), "info");
+    if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+    await pollLinkJob();
+    if (state.linkRunning && !state.linkJobPoll) state.linkJobPoll = setInterval(pollLinkJob, 1500);
+  } catch (err) {
+    toast(err.message || t("linkResumeFailed"), "error");
+  }
+}
+
 function syncLinkRetryButtons(dataStatus, summary) {
   const failedCount = Number((summary || {}).failed_items_total || 0);
-  const idle = !state.linkRunning && !["running", "pending", "queued"].includes(String(dataStatus || ""));
+  const idle = !state.linkRunning && !["running", "pending", "queued", "paused"].includes(String(dataStatus || ""));
   const retryBtn = $("linkRetryBtn");
   if (retryBtn) {
     const canRetry = idle && dataStatus === "done" && failedCount > 0;
@@ -1192,7 +1261,7 @@ function syncLinkRetryButtons(dataStatus, summary) {
   }
   const fullBtn = $("linkRetryFullBtn");
   if (fullBtn) {
-    const canFull = idle;
+    const canFull = idle && ["done", "cancelled", "error"].includes(String(dataStatus || ""));
     fullBtn.classList.toggle("hidden", !canFull);
     fullBtn.disabled = !canFull;
   }
@@ -1553,23 +1622,39 @@ async function pollLinkJob() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "Failed to load link job");
     const summary = data.summary || {};
+    const jobStatus = String(data.status || "");
+    const activeStatus = ["running", "pending", "queued"].includes(jobStatus);
+    if (activeStatus) setLinkRunning(true, true);
     const total = Number(summary.total_rows || data.row_count || 0);
     const processed = Number(summary.processed || 0);
-    const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (data.status === "done" ? 100 : 0);
+    const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (jobStatus === "done" ? 100 : 0);
     const phase = summary.phase;
-    const retrying = data.status === "running" && String(phase || "").startsWith("retry");
+    const retrying = jobStatus === "running" && String(phase || "").startsWith("retry");
     const retryTotal = Number(summary.retry_total || 0);
     const retryDone = Number(summary.retry_processed || 0);
     const retryPct = retryTotal > 0 ? Math.min(99, Math.round((retryDone / retryTotal) * 100)) : 0;
-    const procLabel = retrying
-      ? (retryTotal > 0
-        ? `${t("linkRetrying")} (${retryDone}/${retryTotal})`
-        : t("linkRetrying"))
-      : ((total > 0)
-        ? `Processing: ${pct}% (${processed}/${total})`
-        : ((phase === 'parsing' || phase === 'uploaded' || phase === 'queued_parse') ? 'Processing: preparing file...' : `Processing: ${pct}% (${processed}/${total || '?'})`));
+    let procLabel;
+    if (jobStatus === "paused") {
+      procLabel = `${t("linkPaused")} (${processed}/${total || "?"})`;
+    } else if (phase === "pausing") {
+      procLabel = t("linkPausing");
+    } else if (phase === "cancelling") {
+      procLabel = t("linkCancelling");
+    } else if (phase === "resuming") {
+      procLabel = t("linkResuming");
+    } else if (retrying) {
+      procLabel = retryTotal > 0 ? `${t("linkRetrying")} (${retryDone}/${retryTotal})` : t("linkRetrying");
+    } else if (total > 0) {
+      procLabel = `Processing: ${pct}% (${processed}/${total})`;
+    } else {
+      procLabel = (phase === 'parsing' || phase === 'uploaded' || phase === 'queued_parse') ? 'Processing: preparing file...' : `Processing: ${pct}% (${processed}/${total || '?'})`;
+    }
     setLinkProcessProgress(retrying ? retryPct : pct, procLabel);
-    $("linkJobStatus").textContent = `Job #${data.id} - ${data.status} (${processed}/${total})`;
+    $("linkJobStatus").textContent = `Job #${data.id} - ${jobStatus} (${processed}/${total})`;
+    syncLinkControlButtons(jobStatus);
+    if (activeStatus && !state.linkJobPoll) {
+      state.linkJobPoll = setInterval(pollLinkJob, 1500);
+    }
 
     const parts = [`ok: ${summary.ok ?? 0}`, `errors: ${summary.errors ?? 0}`];
     if (summary.avg_ms) parts.push(`avg ${Math.round(summary.avg_ms)}ms/row`);
@@ -1610,12 +1695,19 @@ async function pollLinkJob() {
       $("linkLogBtn").onclick = () => downloadLinkJobFile('log');
     }
 
-    if (data.status === "done" || data.status === "cancelled") {
+    if (jobStatus === "done" || jobStatus === "cancelled" || jobStatus === "paused") {
       if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
       setLinkRunning(false);
-      setLinkProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
+      if (jobStatus === "done") {
+        setLinkProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
+      }
       loadLinkRows().catch(()=>{});
-      if (data.status === "cancelled") {
+      if (jobStatus === "paused") {
+        setStatus(t("linkPaused"));
+        toast(t("linkPaused"), "info");
+        if ($("linkJobMeta")) $("linkJobMeta").textContent = `${t("linkPaused")} (${processed}/${total || "?"})`;
+      } else if (jobStatus === "cancelled") {
+        state.linkRetryInFlight = false;
         setStatus(t("linkCancelled"));
         toast(t("linkCancelled"), "info");
       } else if (state.linkRetryInFlight) {
@@ -1626,13 +1718,15 @@ async function pollLinkJob() {
         setStatus("Link import done.");
         toast("Link import done", "success");
       }
-      syncLinkRetryButtons(data.status, summary);
-    } else if (data.status === "error") {
+      syncLinkControlButtons(jobStatus);
+      syncLinkRetryButtons(jobStatus, summary);
+    } else if (jobStatus === "error") {
       if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
       state.linkRetryInFlight = false;
       setLinkRunning(false);
       $("linkJobMeta").textContent = `error: ${summary.error || 'unknown'}`;
       setStatus(t("statusError"));
+      syncLinkControlButtons("error");
       syncLinkRetryButtons("error", summary);
     }
   } catch (err) {
@@ -1646,12 +1740,16 @@ async function cancelLinkJob() {
   if (btn) btn.disabled = true;
   try {
     const res = await fetch(`/api/link-jobs/${state.linkJobId}/cancel`, { method: "POST" });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(data.detail || "Cancel failed");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Cancel failed");
+    $("linkJobStatus").textContent = data.status === "cancelled" ? t("linkCancelled") : t("linkCancelling");
+    setStatus(data.status === "cancelled" ? t("linkCancelled") : t("linkCancelling"));
+    if (data.status === "cancelled") {
+      if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+      await pollLinkJob();
+    } else if (!state.linkJobPoll) {
+      state.linkJobPoll = setInterval(pollLinkJob, 800);
     }
-    $("linkJobStatus").textContent = t("linkCancelling");
-    setStatus(t("linkCancelling"));
   } catch (err) {
     toast(err.message || "Cancel failed", "error");
     if (btn) btn.disabled = false;
@@ -1667,11 +1765,41 @@ function setWebRunning(on, allowCancel = true) {
   const start = $("webStartBtn");
   const discover = $("webDiscoverBtn");
   const cancel = $("webCancelBtn");
+  const pause = $("webPauseBtn");
+  const resume = $("webResumeBtn");
   if (start) start.disabled = !!on;
   if (discover) discover.disabled = !!on || state.webDiscovering;
   if (cancel) {
     cancel.classList.toggle("hidden", !(on && allowCancel));
     cancel.disabled = false;
+  }
+  if (pause) {
+    pause.classList.toggle("hidden", !(on && allowCancel));
+    pause.disabled = false;
+  }
+  if (resume) resume.classList.add("hidden");
+}
+
+function syncWebControlButtons(status) {
+  const st = String(status || "");
+  const active = ["running", "pending", "queued"].includes(st);
+  const paused = st === "paused";
+  const hasJob = !!state.webJobId;
+  const pause = $("webPauseBtn");
+  if (pause) {
+    pause.classList.toggle("hidden", !(hasJob && active));
+    pause.disabled = !(hasJob && active);
+  }
+  const cancel = $("webCancelBtn");
+  if (cancel) {
+    cancel.classList.toggle("hidden", !(hasJob && (active || paused)));
+    cancel.disabled = false;
+  }
+  const resume = $("webResumeBtn");
+  if (resume) {
+    const canResume = hasJob && ["paused", "cancelled", "error"].includes(st);
+    resume.classList.toggle("hidden", !canResume);
+    resume.disabled = !canResume;
   }
 }
 
@@ -1691,7 +1819,7 @@ function setWebOutputButtons(show) {
 
 function syncWebRetryButtons(dataStatus, summary) {
   const failedCount = Number((summary || {}).failed_items_total || 0);
-  const idle = !state.webRunning && !["running", "pending", "queued"].includes(String(dataStatus || ""));
+  const idle = !state.webRunning && !["running", "pending", "queued", "paused"].includes(String(dataStatus || ""));
   const retryBtn = $("webRetryBtn");
   if (retryBtn) {
     const canRetry = idle && dataStatus === "done" && failedCount > 0 && !!state.webJobId;
@@ -1701,7 +1829,7 @@ function syncWebRetryButtons(dataStatus, summary) {
   }
   const fullBtn = $("webRetryFullBtn");
   if (fullBtn) {
-    const canFull = idle && !!state.webJobId;
+    const canFull = idle && !!state.webJobId && ["done", "cancelled", "error"].includes(String(dataStatus || ""));
     fullBtn.classList.toggle("hidden", !canFull);
     fullBtn.disabled = !canFull;
   }
@@ -1825,7 +1953,7 @@ async function startWebsiteJob() {
   if (useAi && !(await aiProviderReady())) toast(t("aiNotConfigured"), "error");
   state.webRunning = true;
   state.webRetryInFlight = false;
-  setWebRunning(true, false);
+  setWebRunning(true, true);
   setWebProcessProgress(0, "Processing: 0%");
   $("webJobMeta").textContent = "";
   $("webJobStatus").textContent = "";
@@ -1958,22 +2086,32 @@ async function pollWebJob() {
     const isActive = ["running", "pending", "queued"].includes(status);
     const phase = summary.phase;
     const retrying = status === "running" && String(phase || "").startsWith("retry");
-    if (isActive) setWebRunning(true, !retrying);
+    if (isActive) setWebRunning(true, true);
     const total = Number(summary.total_rows || data.row_count || 0);
     const processed = Number(summary.processed || 0);
     const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (status === "done" ? 100 : 0);
     const retryTotal = Number(summary.retry_total || 0);
     const retryDone = Number(summary.retry_processed || 0);
     const retryPct = retryTotal > 0 ? Math.min(99, Math.round((retryDone / retryTotal) * 100)) : 0;
-    const procLabel = retrying
-      ? (retryTotal > 0
-        ? `${t("linkRetrying")} (${retryDone}/${retryTotal})`
-        : t("linkRetrying"))
-      : ((total > 0)
-        ? `Processing: ${pct}% (${processed}/${total})`
-        : ((phase === "parsing" || phase === "uploaded" || phase === "queued_parse") ? "Processing: preparing file..." : `Processing: ${pct}% (${processed}/${total || "?"})`));
+    let procLabel;
+    if (status === "paused") {
+      procLabel = `${t("linkPaused")} (${processed}/${total || "?"})`;
+    } else if (phase === "pausing") {
+      procLabel = t("linkPausing");
+    } else if (phase === "cancelling") {
+      procLabel = t("linkCancelling");
+    } else if (phase === "resuming") {
+      procLabel = t("linkResuming");
+    } else if (retrying) {
+      procLabel = retryTotal > 0 ? `${t("linkRetrying")} (${retryDone}/${retryTotal})` : t("linkRetrying");
+    } else if (total > 0) {
+      procLabel = `Processing: ${pct}% (${processed}/${total})`;
+    } else {
+      procLabel = (phase === "parsing" || phase === "uploaded" || phase === "queued_parse") ? "Processing: preparing file..." : `Processing: ${pct}% (${processed}/${total || "?"})`;
+    }
     setWebProcessProgress(retrying ? retryPct : pct, procLabel);
     $("webJobStatus").textContent = `Job #${data.id} - ${status} (${processed}/${total})`;
+    syncWebControlButtons(status);
 
     const parts = [];
     if (summary.site_url) parts.push(summary.site_url);
@@ -1990,34 +2128,44 @@ async function pollWebJob() {
 
     syncWebRetryButtons(status, summary);
 
-    if (!state._webRowsLastFetch || (Date.now() - state._webRowsLastFetch) > 2000 || status === "done" || status === "cancelled" || status === "error") {
+    if (!state._webRowsLastFetch || (Date.now() - state._webRowsLastFetch) > 2000 || status === "done" || status === "cancelled" || status === "paused" || status === "error") {
       loadWebRows().catch(() => {});
     }
 
-    const hasOutput = !!state.webJobId && (processed > 0 || status === "done" || status === "cancelled");
+    const hasOutput = !!state.webJobId && (processed > 0 || status === "done" || status === "cancelled" || status === "paused");
     setWebOutputButtons(hasOutput);
 
     if (isActive && !state.webJobPoll) {
       state.webJobPoll = setInterval(pollWebJob, 1500);
     }
 
-    if (status === "done" || status === "cancelled") {
+    if (status === "done" || status === "cancelled" || status === "paused") {
       if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
       setWebRunning(false);
-      setWebProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
-      loadWebRows().catch(() => {});
-      setWebOutputButtons(true);
-      if (status === "cancelled") {
-        setStatus(t("linkCancelled"));
-        toast(t("linkCancelled"), "info");
-      } else if (state.webRetryInFlight) {
-        state.webRetryInFlight = false;
-        setStatus(t("linkRetryDone"));
-        toast(t("linkRetryDone"), "success");
-      } else {
-        setStatus(t("websiteDone"));
-        toast(t("websiteDone"), "success");
+      if (status === "done") {
+        setWebProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
       }
+      loadWebRows().catch(() => {});
+      if (status === "paused") {
+        setStatus(t("linkPaused"));
+        toast(t("linkPaused"), "info");
+        if ($("webJobMeta")) $("webJobMeta").textContent = `${t("linkPaused")} (${processed}/${total || "?"})`;
+      } else {
+        setWebOutputButtons(true);
+        if (status === "cancelled") {
+          state.webRetryInFlight = false;
+          setStatus(t("linkCancelled"));
+          toast(t("linkCancelled"), "info");
+        } else if (state.webRetryInFlight) {
+          state.webRetryInFlight = false;
+          setStatus(t("linkRetryDone"));
+          toast(t("linkRetryDone"), "success");
+        } else {
+          setStatus(t("websiteDone"));
+          toast(t("websiteDone"), "success");
+        }
+      }
+      syncWebControlButtons(status);
       syncWebRetryButtons(status, summary);
     } else if (status === "error") {
       if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
@@ -2025,6 +2173,7 @@ async function pollWebJob() {
       setWebRunning(false);
       $("webJobMeta").textContent = `error: ${summary.error || "unknown"}`;
       setStatus(t("statusError"));
+      syncWebControlButtons("error");
       syncWebRetryButtons("error", summary);
     }
   } catch (err) {
@@ -2045,7 +2194,7 @@ async function retryWebJob(scope = "job", rowIndex = null) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || t("linkRetryFailed"));
     state.webRetryInFlight = true;
-    setWebRunning(true, false);
+    setWebRunning(true, true);
     const queuedMsg = scope === "full" ? t("linkRetrying") : t("linkRetryQueued");
     setStatus(queuedMsg);
     toast(queuedMsg, "info");
@@ -2058,18 +2207,61 @@ async function retryWebJob(scope = "job", rowIndex = null) {
   }
 }
 
+async function pauseWebsiteJob() {
+  if (!state.webJobId) return;
+  const btn = $("webPauseBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/link-jobs/${state.webJobId}/pause`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("linkPauseFailed"));
+    setStatus(t("linkPausing"));
+    const st = $("webJobStatus"); if (st) st.textContent = t("linkPausing");
+    if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
+    await pollWebJob();
+    if (state.webRunning && !state.webJobPoll) state.webJobPoll = setInterval(pollWebJob, 800);
+  } catch (err) {
+    toast(err.message || t("linkPauseFailed"), "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function resumeWebsiteJob() {
+  if (!state.webJobId) return;
+  const btn = $("webResumeBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/link-jobs/${state.webJobId}/resume`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("linkResumeFailed"));
+    state.webRetryInFlight = false;
+    setWebRunning(true, true);
+    setStatus(t("linkResuming"));
+    toast(t("linkResuming"), "info");
+    if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
+    await pollWebJob();
+    if (state.webRunning && !state.webJobPoll) state.webJobPoll = setInterval(pollWebJob, 1500);
+  } catch (err) {
+    toast(err.message || t("linkResumeFailed"), "error");
+  }
+}
+
 async function cancelWebsiteJob() {
   if (!state.webJobId) return;
   const btn = $("webCancelBtn");
   if (btn) btn.disabled = true;
   try {
     const res = await fetch(`/api/link-jobs/${state.webJobId}/cancel`, { method: "POST" });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(data.detail || "Cancel failed");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Cancel failed");
+    $("webJobStatus").textContent = data.status === "cancelled" ? t("linkCancelled") : t("linkCancelling");
+    setStatus(data.status === "cancelled" ? t("linkCancelled") : t("linkCancelling"));
+    if (data.status === "cancelled") {
+      if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
+      await pollWebJob();
+    } else if (!state.webJobPoll) {
+      state.webJobPoll = setInterval(pollWebJob, 800);
     }
-    $("webJobStatus").textContent = t("linkCancelling");
-    setStatus(t("linkCancelling"));
   } catch (err) {
     toast(err.message || "Cancel failed", "error");
     if (btn) btn.disabled = false;
@@ -2081,6 +2273,8 @@ function bindWebsiteActions() {
   on("webDiscoverBtn", "click", discoverWebsite);
   on("webStartBtn", "click", startWebsiteJob);
   on("webCancelBtn", "click", cancelWebsiteJob);
+  on("webPauseBtn", "click", pauseWebsiteJob);
+  on("webResumeBtn", "click", resumeWebsiteJob);
   on("webExportBtn", "click", () => downloadLinkJobFile("excel", state.webJobId));
   on("webImagesBtn", "click", () => downloadLinkJobFile("images", state.webJobId));
   on("webLogBtn", "click", () => downloadLinkJobFile("log", state.webJobId));
@@ -2152,6 +2346,10 @@ function wire() {
   if (linkBtn) linkBtn.addEventListener("click", startLinkJob);
   const linkCancelBtn = $("linkCancelBtn");
   if (linkCancelBtn) linkCancelBtn.addEventListener("click", cancelLinkJob);
+  const linkPauseBtn = $("linkPauseBtn");
+  if (linkPauseBtn) linkPauseBtn.addEventListener("click", pauseLinkJob);
+  const linkResumeBtn = $("linkResumeBtn");
+  if (linkResumeBtn) linkResumeBtn.addEventListener("click", resumeLinkJob);
   const linkRetryBtn = $("linkRetryBtn");
   if (linkRetryBtn) linkRetryBtn.addEventListener("click", () => retryLinkJob("job", null));
   const linkRetryFullBtn = $("linkRetryFullBtn");

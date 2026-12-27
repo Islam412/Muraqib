@@ -467,3 +467,85 @@ def test_marketing_fields_flow_to_excel_and_rows_api(tmp_db, tmp_path, monkeypat
     data = main.get_link_job_rows(job_id, 0, 10)
     assert data["rows"][0]["marketing_name_en"] == "Promo Title"
     assert data["rows"][0]["marketing_desc_ar"] == "وصف ترويجي"
+
+def test_noon_html_uses_playwright_fallback_when_reader_blocked(tmp_db, monkeypatch):
+    import httpx
+
+    from app import link_import as li
+
+    url = "https://www.noon.com/egypt-ar/writing-tablet/N39168154A/p/?o=a76a222303c8127a"
+    html = (
+        "<html><head>"
+        "<meta property=\"og:title\" content=\"Writing Tablet\" />"
+        "<meta property=\"product:price:amount\" content=\"95.00\" />"
+        "<meta property=\"product:price:currency\" content=\"EGP\" />"
+        "</head><body></body></html>"
+    )
+    calls = {"pw": 0}
+
+    def _fetch(u, timeout=None):
+        raise httpx.ReadTimeout("direct and reader timeout")
+
+    def _fake_pw(u):
+        calls["pw"] += 1
+        assert u == url
+        return html, {"error": None, "status": 200, "channel": "chrome"}
+
+    monkeypatch.setattr(li, "_host_state", {})
+    monkeypatch.setattr(li, "_fetch", _fetch)
+    monkeypatch.setattr(li, "_playwright_fetch_html", _fake_pw)
+    monkeypatch.setattr(li, "_scrape_noon_api", lambda u: {
+        "name": "API Name", "description": "API desc", "images": [],
+        "price": None, "currency": None, "product_id": "N39168154A",
+    })
+    scraped = li.scrape_product_page(url)
+    assert calls["pw"] == 1
+    assert scraped["scraped_price"] == 95.0
+    assert scraped["currency"] == "EGP"
+    assert scraped["extraction_source"] == "noon_api+html"
+    assert scraped["scraped_name"] == "Writing Tablet"
+    assert scraped.get("warning") is None
+
+
+def test_noon_html_reports_playwright_failure_without_caching(tmp_db, monkeypatch):
+    import httpx
+
+    from app import link_import as li
+
+    url = "https://www.noon.com/egypt-ar/writing-tablet/N39168154A/p/"
+    calls = {"pw": 0}
+
+    def _fetch(u, timeout=None):
+        raise httpx.ReadTimeout("no direct html")
+
+    def _fake_pw(u):
+        calls["pw"] += 1
+        return "", {"error": "TimeoutError"}
+
+    monkeypatch.setattr(li, "_host_state", {})
+    monkeypatch.setattr(li, "_fetch", _fetch)
+    monkeypatch.setattr(li, "_playwright_fetch_html", _fake_pw)
+    monkeypatch.setattr(li, "_scrape_noon_api", lambda u: {
+        "name": "API Name", "description": "API desc", "images": [],
+        "price": None, "currency": None, "product_id": "N39168154A",
+    })
+    scraped = li.scrape_product_page(url)
+    assert calls["pw"] == 1
+    assert scraped["scraped_price"] is None
+    assert scraped["extraction_source"] == "noon_api"
+    warning = scraped.get("warning") or ""
+    assert "html_fetch_failed:ReadTimeout" in warning
+    assert "playwright_failed:TimeoutError" in warning
+    # Failed scrape is never cached, so a retry will try Playwright again.
+    scraped2 = li.scrape_product_page(url)
+    assert calls["pw"] == 2
+    assert scraped2["scraped_price"] is None
+
+
+def test_browser_fetch_can_be_disabled(monkeypatch):
+    from app import browser_fetch as bf
+
+    monkeypatch.setenv("LINK_PLAYWRIGHT", "0")
+    html, info = bf.fetch_html("https://www.noon.com/egypt-ar/x/N39168154A/p/")
+    assert html == ""
+    assert info["error"] == "disabled"

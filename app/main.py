@@ -50,7 +50,10 @@ from .link_import import (
     create_link_job,
     get_link_job,
     list_link_jobs,
+    pause_link_job,
+    queue_link_resume,
     queue_link_retry,
+    resume_link_job,
     retry_link_job,
     run_link_job,
     sync_link_job_failures,
@@ -655,8 +658,50 @@ def cancel_link_job_api(job_id: int) -> dict[str, Any]:
     job = get_link_job(job_id)
     if not job:
         raise HTTPException(404, "Link job not found")
-    cancel_link_job(job_id)
-    return {"id": job_id, "status": "cancelling"}
+    ok = cancel_link_job(job_id)
+    if not ok:
+        raise HTTPException(409, "Job is not running or paused")
+    fresh = get_link_job(job_id) or job
+    status = str(fresh.get("status") or "")
+    return {"id": job_id, "status": status if status in ("cancelled", "paused") else "cancelling"}
+
+
+@app.post("/api/link-jobs/{job_id}/pause")
+def pause_link_job_api(job_id: int) -> dict[str, Any]:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    try:
+        return pause_link_job(job_id)
+    except ValueError as e:
+        code = str(e)
+        if code == "job_not_found":
+            raise HTTPException(404, "Link job not found")
+        if code == "job_not_running":
+            raise HTTPException(409, "Job is not running")
+        raise HTTPException(400, code)
+
+
+@app.post("/api/link-jobs/{job_id}/resume")
+def resume_link_job_api(job_id: int, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    try:
+        queued = queue_link_resume(job_id)
+    except ValueError as e:
+        code = str(e)
+        if code == "job_not_found":
+            raise HTTPException(404, "Link job not found")
+        if code == "job_running":
+            raise HTTPException(409, "Job is already running")
+        if code == "job_not_stopped":
+            raise HTTPException(409, "Job is not paused or stopped")
+        if code == "source_file_missing":
+            raise HTTPException(400, "Original uploaded Excel file is missing")
+        raise HTTPException(400, code)
+    background_tasks.add_task(resume_link_job, job_id, None)
+    return queued
 
 
 @app.get("/api/link-jobs")
@@ -800,6 +845,8 @@ def _queue_retry_or_http_error(job_id: int, row_index: int | None, full: bool = 
             raise HTTPException(404, code.replace("_", " ").title())
         if code == "job_running":
             raise HTTPException(409, "Link job is still running")
+        if code == "job_paused":
+            raise HTTPException(409, "Link job is paused; resume it first")
         if code.startswith("no_incomplete_items"):
             raise HTTPException(400, "No incomplete items to retry")
         if code == "source_file_missing":
@@ -1019,5 +1066,9 @@ def cancel_website_import_job_api(job_id: int) -> dict[str, Any]:
     job = get_link_job(job_id)
     if not job or (job.get("summary") or {}).get("job_type") != "website":
         raise HTTPException(404, "Website job not found")
-    cancel_link_job(job_id)
-    return {"id": job_id, "status": "cancelling"}
+    ok = cancel_link_job(job_id)
+    if not ok:
+        raise HTTPException(409, "Job is not running or paused")
+    fresh = get_link_job(job_id) or job
+    status = str(fresh.get("status") or "")
+    return {"id": job_id, "status": status if status in ("cancelled", "paused") else "cancelling"}

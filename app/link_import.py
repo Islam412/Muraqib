@@ -904,8 +904,17 @@ def _reader_proxy_page(url: str, timeout: float | None = None) -> tuple[str, dic
     return text, found
 
 
+def _playwright_fetch_html(url: str) -> tuple[str, dict[str, Any]]:
+    """Optional headless-browser fallback (see ``app.browser_fetch``)."""
+    try:
+        from .browser_fetch import fetch_html
+    except Exception as e:
+        return "", {"error": f"not_installed:{type(e).__name__}"}
+    return fetch_html(url)
+
+
 def _noon_html_page(url: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
-    """Fetch the Noon product page (direct, then reader proxy) and extract its price."""
+    """Fetch the Noon product page (direct, reader proxy, headless browser)."""
     empty: dict[str, Any] = {"price": None, "currency": None, "source": None, "warning": None}
     if not _host_is_blocked("www.noon.com"):
         for candidate in _noon_html_urls(url):
@@ -931,6 +940,22 @@ def _noon_html_page(url: str, timeout: float | None = None) -> tuple[str, dict[s
         return reader_html, reader_price
     if reader_price.get("warning"):
         empty["warning"] = (str(empty.get("warning")) + " | " if empty.get("warning") else "") + str(reader_price["warning"])
+    # When both direct HTTP and the reader proxy fail (e.g. reader IP blocked),
+    # render the page in a local headless browser as the final fallback.
+    try:
+        pw_html, pw_info = _playwright_fetch_html(url)
+    except Exception as e:
+        pw_html, pw_info = "", {"error": type(e).__name__}
+    if pw_html:
+        found = _html_price(pw_html, url)
+        if found["price"] is not None:
+            return pw_html, found
+        found["warning"] = found.get("warning") or "playwright_price_not_found"
+        return "", found
+    pw_error = str((pw_info or {}).get("error") or "")
+    if pw_error and pw_error != "disabled":
+        note = f"playwright_failed:{pw_error}"
+        empty["warning"] = (str(empty.get("warning")) + " | " if empty.get("warning") else "") + note
     return "", empty
 
 
@@ -2940,9 +2965,12 @@ def retry_link_job(
         open_failures = link_failures_list(open_conn, int(job_id), status="open")
     finally:
         open_conn.close()
-    targets, requested_row, _open_count = _select_retry_targets(job, open_failures, only_row_index)
-    if not targets and resuming and only_row_index is None:
-        pass
+    try:
+        targets, requested_row, _open_count = _select_retry_targets(job, open_failures, only_row_index)
+    except ValueError:
+        if not resuming or only_row_index is not None:
+            raise
+        targets, requested_row, _open_count = [], None, 0
 
     scope = "row" if only_row_index is not None else "job"
     event_id: int | None = int(queued_event_id) if queued_event_id is not None else None
@@ -3826,7 +3854,7 @@ def run_link_job(
             "ok": state["ok"],
             "errors": state["errors"],
             "phase": phase,
-            "paused_from": "run",
+            "paused_from": "run" if status == "paused" else None,
             "finished_at": utc_now() if status != "paused" else None,
             "paused_at": utc_now() if status == "paused" else None,
             "cancelled_at": utc_now() if status == "cancelled" else None,
