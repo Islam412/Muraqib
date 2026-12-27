@@ -6,7 +6,7 @@
 > «سجل التغييرات» بالتاريخ والملفات المتأثرة، ويُحدَّث قسم «اللي فاضل».
 > لا تبدأ خطوة جديدة قبل تحديث الحالة بعد الخطوة السابقة.
 
-آخر تحديث: 2026-12-27 (Website Import: اكتشاف واستيراد من أي موقع بدون AI — تم + UI + اختبارات)
+آخر تحديث: 2026-12-27 (Website Import تم + إصلاح تقدّم Retry + إعادة تشغيل سيرفرات 8000/8005)
 
 ---
 
@@ -343,3 +343,8 @@
 - **2026-12-27 — Website Import (خطوة 3 — واجهة الصفحة):** إضافة تاب «استيراد من موقع» (`website-import`) وصفحة كاملة في `app/static/index.html`: إدخال الرابط والحد وخيار AI (افتراضيًا بدون)، شريط تقدم، جدول المنتجات المكتشفة مع تحديد الكل/فردي، جدول نتائج (صورة/SKU/رابط/اسم AR-EN/وصف AR-EN/سعر/سعر الصفحة/حالة/نواقص مع retry لكل صف)، أزرار Excel/ZIP/Log/Cancel/Retry missing/Retry full. في `app/static/app.js`: حالة `web*` مستقلة، `discoverWebsite`/`startWebsiteJob`/`pollWebJob`/`loadWebRows`/`retryWebJob`/`cancelWebsiteJob`، ربط فتح أي job من Usage أو سجل retry بالصفحة الصحيحة حسب `job_type`، واستعادة آخر website job من localStorage. مفاتيح i18n عربي/إنجليزي جديدة (+ `prev`/`next` الناقصين). `.env.example`: إعدادات `WEBSITE_MAX_PRODUCTS/MAX_PAGES/MAX_SITEMAPS/HTTP_TIMEOUT`. إصلاح مسار مجلد الـ job مع `_allocate_job_dir` وتصفية sitemap للمنتجات. تحقق: `node --check` لـ app.js/i18n.js ناجح. — الملفات: `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `app/website_import.py`, `.env.example`, `STATUS.md`.
 
 - **2026-12-27 — Website Import (خطوة 4 — اختبارات + تحقق نهائي):** إضافة `tests/test_website_import.py` بـ 11 اختبار يغطي الاكتشاف (Shopify pagination/429، WooCommerce، sitemap index، generic crawl/dedup)، إنشاء الـ job/Excel الوسيط، الـ API endpoints وقائمة jobs المواقع، وتشغيل end-to-end بدون AI مع التحقق من عدم استدعاء AI ومن سعر/عملة الصفحة والترجمة المجانية وتحديث Excel، وfull retry مع الحفاظ على `job_type=website/site_url/platform`. النتيجة: `pytest tests/test_website_import.py -q` → 11 passed، و`pytest -q` → **95 passed, 1 skipped, 1 failed مسبقًا** (`test_scabali_end_to_end`). — الملفات: `tests/test_website_import.py` (جديد)، `STATUS.md`.
+
+- **2026-12-27 — إصلاح «PROGRESS مش بيتحرك» أثناء retry + «NOT FOUND» في صفحة استيراد الموقع:**
+  - **تقدّم الـ retry:** المشكلة لم تكن نت؛ الـ API لم يكن يخزّن عدّاد تقدّم للـ retry، والواجهة كانت تثبّت الشريط على 50% وتعرض `last_retry_rows` (يبقى 0 حتى النهاية). الحل: `queue_link_retry` و`retry_link_job` أصبحا يخزّنان `retry_total`/`retry_processed`/`retry_current_row` في summary الـ job ويحدّثانها بعد كل صف، و`pollLinkJob`/`pollWebJob` يحسبان النسبة ديناميكيًا ويعرضان `(processed/total)`.
+  - **NOT FOUND:** السيرفران الشغّالان على 8000/8005 كانا أقدم من كود Website Import (بدأوا قبل إضافة مسارات `/api/website-import/*`) فكانا يرجعان 404 Not Found. تم إيقافهما وإعادة تشغيلهما بنفس الأوامر والمنافذ؛ التحقق: `/api/website-import/jobs` → 200 و`/api/website-import/discover` برابط غير صالح → 400 (وليس 404) على المنفذين. مطلوب عمل refresh للصفحة (Ctrl+F5) لتحميل `app.js` الجديد.
+  - **تحقق:** `pytest tests/test_link_retry.py tests/test_website_import.py -q` → 21 passed، و`pytest -q` → **95 passed, 1 skipped, 1 failed مسبقًا** (`test_scabali_end_to_end`)، مع `py_compile` و`node --check` ناجحين. — الملفات: `app/link_import.py`, `app/static/app.js`, `tests/test_link_retry.py`, `STATUS.md`.

@@ -1592,26 +1592,199 @@ def _write_outputs(job_id: int) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Cancellation
+# Job control: pause / cancel / resume
 # ---------------------------------------------------------------------------
-_CANCELS: set[int] = set()
-_cancel_lock = threading.Lock()
+_CONTROLS: dict[int, str] = {}
+_control_lock = threading.Lock()
+_ACTIVE_STATUSES = ("running", "pending", "queued")
+_STOPPED_STATUSES = ("paused", "cancelled", "error")
 
 
-def cancel_link_job(job_id: int) -> bool:
-    with _cancel_lock:
-        _CANCELS.add(int(job_id))
-    return True
+def _set_control(job_id: int, action: str) -> None:
+    jid = int(job_id)
+    with _control_lock:
+        # Cancel always wins over a pending pause request.
+        if action == "pause" and _CONTROLS.get(jid) == "cancel":
+            return
+        _CONTROLS[jid] = action
+
+
+def _job_control(job_id: int) -> str | None:
+    with _control_lock:
+        return _CONTROLS.get(int(job_id))
 
 
 def _is_cancelled(job_id: int) -> bool:
-    with _cancel_lock:
-        return int(job_id) in _CANCELS
+    return _job_control(job_id) == "cancel"
 
 
-def _clear_cancel(job_id: int) -> None:
-    with _cancel_lock:
-        _CANCELS.discard(int(job_id))
+def _clear_control(job_id: int) -> None:
+    with _control_lock:
+        _CONTROLS.pop(int(job_id), None)
+
+
+# Backward-compatible alias.
+_clear_cancel = _clear_control
+
+
+def pause_link_job(job_id: int) -> dict[str, Any]:
+    """Request a graceful pause of a running job (progress is kept)."""
+    init_db()
+    job = get_link_job(job_id)
+    if not job:
+        raise ValueError("job_not_found")
+    status = str(job.get("status") or "")
+    if status == "paused":
+        return {"id": int(job_id), "status": "paused"}
+    if status not in _ACTIVE_STATUSES:
+        raise ValueError("job_not_running")
+    _set_control(job_id, "pause")
+    conn = get_conn()
+    try:
+        link_job_update(
+            conn,
+            int(job_id),
+            summary={"phase": "pausing", "pause_requested_at": utc_now()},
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"id": int(job_id), "status": "pausing"}
+
+
+def cancel_link_job(job_id: int) -> bool:
+    """Cancel a running or paused job.
+
+    Running jobs stop at the next safe checkpoint (pending rows/AI calls are
+    skipped). Paused jobs are marked cancelled immediately.
+    """
+    init_db()
+    job = get_link_job(job_id)
+    if not job:
+        return False
+    status = str(job.get("status") or "")
+    if status in _ACTIVE_STATUSES:
+        _set_control(job_id, "cancel")
+        conn = get_conn()
+        try:
+            link_job_update(
+                conn,
+                int(job_id),
+                summary={"phase": "cancelling", "cancel_requested_at": utc_now()},
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return True
+    if status == "paused":
+        _clear_control(job_id)
+        conn = get_conn()
+        try:
+            link_job_update(
+                conn,
+                int(job_id),
+                status="cancelled",
+                summary={
+                    "phase": "cancelled",
+                    "cancelled_at": utc_now(),
+                    "finished_at": utc_now(),
+                },
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return True
+    return status == "cancelled"
+
+
+def queue_link_resume(job_id: int) -> dict[str, Any]:
+    """Validate and mark a paused/cancelled/failed job as running to resume."""
+    init_db()
+    job = get_link_job(job_id)
+    if not job:
+        raise ValueError("job_not_found")
+    status = str(job.get("status") or "")
+    if status in _ACTIVE_STATUSES:
+        raise ValueError("job_running")
+    if status not in _STOPPED_STATUSES:
+        raise ValueError("job_not_stopped")
+    source_path = Path(str(job.get("input_path") or ""))
+    if not source_path.exists():
+        raise ValueError("source_file_missing")
+    summary = job.get("summary") or {}
+    _clear_control(job_id)
+    conn = get_conn()
+    try:
+        link_job_update(
+            conn,
+            int(job_id),
+            status="running",
+            summary={
+                "phase": "resuming",
+                "resume_started_at": utc_now(),
+                "resume_from_status": status,
+            },
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "id": int(job_id),
+        "status": "running",
+        "job_type": summary.get("job_type"),
+        "paused_from": summary.get("paused_from"),
+    }
+
+
+def resume_link_job(job_id: int, progress_cb=None) -> dict[str, Any]:
+    """Worker that continues a paused/cancelled/failed job from where it stopped."""
+    init_db()
+    job = get_link_job(job_id)
+    if not job:
+        raise ValueError("job_not_found")
+    summary = job.get("summary") or {}
+    paused_from = str(summary.get("paused_from") or "")
+    raw_use_ai = summary.get("use_ai")
+    use_ai = True if raw_use_ai is None else bool(raw_use_ai)
+    if paused_from == "retry":
+        scope = str(summary.get("retry_scope") or "job")
+        only_row = summary.get("retry_requested_row") if scope == "row" else None
+        if only_row is not None:
+            only_row = int(only_row)
+        return retry_link_job(
+            int(job_id),
+            only_row,
+            use_ai=use_ai,
+            progress_cb=progress_cb,
+            full=False,
+            resuming=True,
+        )
+    if paused_from == "full":
+        meta = summary.get("full_retry_meta") or {}
+        return _retry_full_link_job(
+            int(job_id),
+            bool(meta.get("use_ai", use_ai)),
+            progress_cb,
+            event_id=meta.get("event_id") or summary.get("full_retry_event_id"),
+            summary=summary,
+            prev_status=str(meta.get("prev_status") or "done"),
+            resume=True,
+        )
+    limit = summary.get("limit")
+    if limit is not None:
+        try:
+            limit = int(limit)
+        except Exception:
+            limit = None
+        if limit is not None and limit <= 0:
+            limit = None
+    return run_link_job(
+        int(job_id),
+        limit=limit,
+        use_ai=use_ai,
+        progress_cb=progress_cb,
+        resume=True,
+    )
 
 
 def _needs_ai(source_name: str | None, source_desc: str | None, is_image_case: bool) -> bool:
@@ -2366,6 +2539,9 @@ def queue_link_retry(job_id: int, only_row_index: int | None = None, full: bool 
     status = str(job.get("status") or "")
     if status in ("running", "pending", "queued"):
         raise ValueError("job_running")
+    if status == "paused":
+        raise ValueError("job_paused")
+    _clear_control(int(job_id))
     summary = job.get("summary") or {}
     if full:
         source_path = Path(str(job.get("input_path") or ""))
@@ -2454,6 +2630,7 @@ def _retry_full_link_job(
     event_id: int | None = None,
     summary: dict[str, Any] | None = None,
     prev_status: str = "done",
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Rerun the complete job from the original uploaded Excel (all rows)."""
     job = get_link_job(job_id)
@@ -2464,21 +2641,34 @@ def _retry_full_link_job(
     if not source_path.exists():
         raise ValueError("source_file_missing")
 
-    prev_pt = int(summary.get("prompt_tokens") or 0)
-    prev_ct = int(summary.get("completion_tokens") or 0)
-    prev_tt = int(summary.get("total_tokens") or 0)
-    prev_retry_count = int(summary.get("retry_count") or 0)
-    prev_limit = summary.get("limit")
-    if prev_limit is not None:
-        try:
-            prev_limit = int(prev_limit)
-        except Exception:
-            prev_limit = None
-        if prev_limit is not None and prev_limit <= 0:
-            prev_limit = None
-    failures_before = int(summary.get("failed_items_total") or 0)
+    meta = summary.get("full_retry_meta") if resume else None
+    if not isinstance(meta, dict):
+        meta = {}
+    if resume and meta:
+        prev_pt = int(meta.get("prev_prompt_tokens") or 0)
+        prev_ct = int(meta.get("prev_completion_tokens") or 0)
+        prev_tt = int(meta.get("prev_total_tokens") or 0)
+        prev_retry_count = int(meta.get("prev_retry_count") or 0)
+        prev_limit = meta.get("prev_limit")
+        failures_before = int(meta.get("failures_before") or 0)
+        event_id = event_id or meta.get("event_id")
+        prev_status = str(meta.get("prev_status") or prev_status)
+    else:
+        prev_pt = int(summary.get("prompt_tokens") or 0)
+        prev_ct = int(summary.get("completion_tokens") or 0)
+        prev_tt = int(summary.get("total_tokens") or 0)
+        prev_retry_count = int(summary.get("retry_count") or 0)
+        prev_limit = summary.get("limit")
+        if prev_limit is not None:
+            try:
+                prev_limit = int(prev_limit)
+            except Exception:
+                prev_limit = None
+            if prev_limit is not None and prev_limit <= 0:
+                prev_limit = None
+        failures_before = int(summary.get("failed_items_total") or 0)
 
-    # Collect old URLs: reset host circuits, drop scrape cache and cancel flags.
+    # Collect old URLs: reset host circuits / scrape cache.
     rows_old = list(job.get("rows") or [])
     old_urls: set[str] = set()
     for r in rows_old:
@@ -2490,7 +2680,6 @@ def _retry_full_link_job(
         _reset_host_circuit(u)
         _invalidate_scrape_cache(u)
     reset_llm_circuits()
-    _clear_cancel(int(job_id))
 
     if event_id is None:
         conn = get_conn()
@@ -2515,27 +2704,87 @@ def _retry_full_link_job(
         finally:
             conn.close()
 
+    meta = {
+        "prev_prompt_tokens": prev_pt,
+        "prev_completion_tokens": prev_ct,
+        "prev_total_tokens": prev_tt,
+        "prev_retry_count": prev_retry_count,
+        "prev_limit": prev_limit,
+        "failures_before": failures_before,
+        "prev_status": prev_status,
+        "use_ai": bool(use_ai),
+        "event_id": int(event_id),
+    }
+
     try:
-        # Derived results/images are regenerated from scratch; original upload is untouched.
         conn = get_conn()
         try:
-            conn.execute("DELETE FROM link_failures WHERE job_id=?", (int(job_id),))
-            conn.execute("DELETE FROM link_rows WHERE job_id=?", (int(job_id),))
+            link_job_update(
+                conn,
+                int(job_id),
+                summary={
+                    "full_retry_meta": meta,
+                    "full_retry_event_id": int(event_id),
+                    "paused_from": "full",
+                },
+            )
             conn.commit()
         finally:
             conn.close()
-        job_dir = _job_dir(int(job_id))
-        images_dir = job_dir / "images"
-        if images_dir.exists():
-            shutil.rmtree(images_dir, ignore_errors=True)
-        images_dir.mkdir(parents=True, exist_ok=True)
+        if not resume:
+            # Derived results/images are regenerated from scratch; original upload is untouched.
+            conn = get_conn()
+            try:
+                conn.execute("DELETE FROM link_failures WHERE job_id=?", (int(job_id),))
+                conn.execute("DELETE FROM link_rows WHERE job_id=?", (int(job_id),))
+                conn.commit()
+            finally:
+                conn.close()
+            job_dir = _job_dir(int(job_id))
+            images_dir = job_dir / "images"
+            if images_dir.exists():
+                shutil.rmtree(images_dir, ignore_errors=True)
+            images_dir.mkdir(parents=True, exist_ok=True)
 
         result = run_link_job(
             int(job_id),
             limit=prev_limit,
             use_ai=bool(use_ai),
             progress_cb=progress_cb,
+            resume=bool(resume),
         )
+
+        result_status = str(result.get("status") or "done")
+        if result_status in ("paused", "cancelled"):
+            now = utc_now()
+            conn = get_conn()
+            try:
+                link_job_update(
+                    conn,
+                    int(job_id),
+                    status=result_status,
+                    summary={
+                        "phase": result_status,
+                        "paused_from": "full",
+                        "full_retry_meta": meta,
+                        "full_retry_event_id": int(event_id),
+                        "paused_at": now if result_status == "paused" else None,
+                        "finished_at": None if result_status == "paused" else now,
+                        "cancelled_at": now if result_status == "cancelled" else None,
+                    },
+                )
+                link_retry_event_update(
+                    conn,
+                    int(event_id),
+                    status=result_status,
+                    finished_at=None if result_status == "paused" else now,
+                    retried_rows=int(result.get("processed") or 0),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            result["event_id"] = int(event_id)
+            return result
 
         conn = get_conn()
         try:
@@ -2562,6 +2811,10 @@ def _retry_full_link_job(
                 status=fresh_status,
                 summary={
                     "phase": "completed",
+                    "paused_from": None,
+                    "paused_at": None,
+                    "cancelled_at": None,
+                    "full_retry_meta": None,
                     "last_retry_at": now,
                     "last_retry_scope": "full",
                     "last_retry_row": None,
@@ -2618,6 +2871,7 @@ def _retry_full_link_job(
             "output_log": output_log,
         }
     except Exception as e:
+        _clear_control(job_id)
         conn = get_conn()
         try:
             link_job_update(
@@ -2645,6 +2899,7 @@ def retry_link_job(
     use_ai: bool | None = None,
     progress_cb=None,
     full: bool = False,
+    resuming: bool = False,
 ) -> dict[str, Any]:
     """Retry only incomplete items for a whole job/row, or fully rerun the job."""
     init_db()
@@ -2654,13 +2909,17 @@ def retry_link_job(
     summary = job.get("summary") or {}
     status = str(job.get("status") or "")
     phase = str(summary.get("phase") or "")
-    if status in ("running", "pending", "queued") and phase != "retry_queued":
+    if (
+        status in ("running", "pending", "queued")
+        and phase not in ("retry_queued", "resuming")
+        and not resuming
+    ):
         raise ValueError("job_running")
     prev_status = str(summary.get("retry_prev_status") or (status if status not in ("running", "pending", "queued") else "done"))
     if use_ai is None:
         raw_use_ai = summary.get("use_ai")
         use_ai = True if raw_use_ai is None else bool(raw_use_ai)
-    queued_event_id = summary.get("retry_event_id") if phase == "retry_queued" else None
+    queued_event_id = summary.get("retry_event_id") if (phase == "retry_queued" or (resuming and summary.get("retry_event_id") is not None)) else None
     if full:
         job = get_link_job(job_id) or job
         summary = job.get("summary") or summary
@@ -2682,6 +2941,8 @@ def retry_link_job(
     finally:
         open_conn.close()
     targets, requested_row, _open_count = _select_retry_targets(job, open_failures, only_row_index)
+    if not targets and resuming and only_row_index is None:
+        pass
 
     scope = "row" if only_row_index is not None else "job"
     event_id: int | None = int(queued_event_id) if queued_event_id is not None else None
@@ -2710,6 +2971,14 @@ def retry_link_job(
 
     rows = list(job.get("rows") or [])
     job_dir = _job_dir(int(job_id))
+    partial = summary.get("retry_partial") if resuming and isinstance(summary.get("retry_partial"), dict) else {}
+    base_rows = int(partial.get("rows") or 0) if resuming else 0
+    retry_pt = int(partial.get("prompt_tokens") or 0) if resuming else 0
+    retry_ct = int(partial.get("completion_tokens") or 0) if resuming else 0
+    retry_tt = int(partial.get("total_tokens") or 0) if resuming else 0
+    retry_ai_calls = int(partial.get("ai_calls") or 0) if resuming else 0
+    retried_rows = 0
+    display_total = base_rows + len(targets)
     conn = get_conn()
     try:
         link_job_update(
@@ -2722,8 +2991,8 @@ def retry_link_job(
                 "retry_requested_row": requested_row,
                 "retry_started_at": summary.get("retry_started_at") or utc_now(),
                 "retry_event_id": int(event_id),
-                "retry_total": len(targets),
-                "retry_processed": 0,
+                "retry_total": display_total,
+                "retry_processed": base_rows,
                 "retry_current_row": None,
             },
         )
@@ -2732,12 +3001,13 @@ def retry_link_job(
         conn.close()
 
     reset_llm_circuits()
-    _clear_cancel(int(job_id))
-    retry_pt = retry_ct = retry_tt = 0
-    retried_rows = 0
-    retry_ai_calls = 0
+    stop_reason: str | None = None
     try:
         for target in targets:
+            ctrl = _job_control(int(job_id))
+            if ctrl in ("pause", "cancel"):
+                stop_reason = ctrl
+                break
             ri = int(target.get("row_index") or 0)
             target_id = target.get("id")
             row_failures = [
@@ -2948,8 +3218,8 @@ def retry_link_job(
                     conn,
                     int(job_id),
                     summary={
-                        "retry_processed": retried_rows,
-                        "retry_total": len(targets),
+                        "retry_processed": base_rows + retried_rows,
+                        "retry_total": display_total,
                         "retry_current_row": ri,
                     },
                 )
@@ -2958,9 +3228,74 @@ def retry_link_job(
                 conn.close()
             if progress_cb:
                 try:
-                    progress_cb(retried_rows, f"Retried row {ri}")
+                    progress_cb(base_rows + retried_rows, f"Retried row {ri}")
                 except Exception:
                     pass
+
+        ctrl = _job_control(int(job_id))
+        if ctrl in ("pause", "cancel"):
+            stop_reason = ctrl
+        if stop_reason in ("pause", "cancel"):
+            total_rows_done = base_rows + retried_rows
+            counts = sync_link_job_failures(int(job_id))
+            outputs = _write_outputs(int(job_id))
+            now = utc_now()
+            stopped_status = "paused" if stop_reason == "pause" else "cancelled"
+            _clear_control(int(job_id))
+            conn = get_conn()
+            try:
+                link_job_update(
+                    conn,
+                    int(job_id),
+                    status=stopped_status,
+                    summary={
+                        "phase": stopped_status,
+                        "paused_from": "retry",
+                        "paused_at": now if stop_reason == "pause" else None,
+                        "cancelled_at": now if stop_reason == "cancel" else None,
+                        "finished_at": None if stop_reason == "pause" else now,
+                        "retry_scope": scope,
+                        "retry_requested_row": requested_row,
+                        "retry_event_id": int(event_id) if event_id is not None else None,
+                        "retry_total": display_total,
+                        "retry_processed": total_rows_done,
+                        "retry_partial": {
+                            "rows": total_rows_done,
+                            "prompt_tokens": retry_pt,
+                            "completion_tokens": retry_ct,
+                            "total_tokens": retry_tt,
+                            "ai_calls": retry_ai_calls,
+                        },
+                        "output_xlsx": outputs["xlsx"],
+                        "output_log": outputs["log"],
+                        **_failure_summary_fields(counts),
+                    },
+                )
+                if event_id is not None:
+                    link_retry_event_update(
+                        conn,
+                        int(event_id),
+                        status=stopped_status,
+                        finished_at=None if stop_reason == "pause" else now,
+                        retried_rows=total_rows_done,
+                        failures_after=int(counts.get("open") or 0),
+                        ai_calls=retry_ai_calls,
+                        total_tokens=retry_tt,
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+            return {
+                "job_id": int(job_id),
+                "status": stopped_status,
+                "scope": scope,
+                "row_index": requested_row,
+                "retried_rows": total_rows_done,
+                "ai_calls": retry_ai_calls,
+                "event_id": int(event_id) if event_id is not None else None,
+                **counts,
+                **outputs,
+            }
 
         counts = sync_link_job_failures(int(job_id))
         outputs = _write_outputs(int(job_id))
@@ -2978,6 +3313,10 @@ def retry_link_job(
             retry_count = int(cur_summary.get("retry_count") or 0) + 1
             summary_update = {
                 "phase": "completed",
+                "paused_from": None,
+                "paused_at": None,
+                "cancelled_at": None,
+                "retry_partial": None,
                 "finished_at": utc_now(),
                 "last_retry_at": utc_now(),
                 "retry_count": retry_count,
@@ -2985,8 +3324,8 @@ def retry_link_job(
                 "last_retry_scope": scope,
                 "last_retry_row": requested_row,
                 "last_retry_rows": retried_rows,
-                "retry_total": len(targets),
-                "retry_processed": retried_rows,
+                "retry_total": display_total,
+                "retry_processed": base_rows + retried_rows,
                 "last_retry_ai_calls": retry_ai_calls,
                 "last_retry_tokens": {"prompt_tokens": retry_pt, "completion_tokens": retry_ct, "total_tokens": retry_tt},
                 "prompt_tokens": new_pt,
@@ -3004,7 +3343,7 @@ def retry_link_job(
                     int(event_id),
                     status="done",
                     finished_at=utc_now(),
-                    retried_rows=retried_rows,
+                    retried_rows=base_rows + retried_rows,
                     failures_after=int(counts.get("open") or 0),
                     ai_calls=retry_ai_calls,
                     total_tokens=retry_tt,
@@ -3012,6 +3351,7 @@ def retry_link_job(
             conn.commit()
         finally:
             conn.close()
+        _clear_control(int(job_id))
         if progress_cb:
             try:
                 progress_cb(100, "Retry done")
@@ -3022,13 +3362,14 @@ def retry_link_job(
             "status": "done",
             "scope": scope,
             "row_index": requested_row,
-            "retried_rows": retried_rows,
+            "retried_rows": base_rows + retried_rows,
             "ai_calls": retry_ai_calls,
             "event_id": int(event_id) if event_id is not None else None,
             **counts,
             **outputs,
         }
     except Exception as e:
+        _clear_control(int(job_id))
         conn = get_conn()
         try:
             link_job_update(
@@ -3145,21 +3486,51 @@ def run_link_job(
     use_ai: bool = True,
     progress_cb=None,
     concurrency: int | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     init_db()
     job = get_link_job(job_id)
     if not job:
         raise ValueError("job not found")
 
+    prev_summary = job.get("summary") or {}
+    existing_rows = list(job.get("rows") or []) if resume else []
+    existing_by_ri: dict[int, dict[str, Any]] = {}
+    for r in existing_rows:
+        if r.get("row_index") is None:
+            continue
+        try:
+            existing_by_ri[int(r["row_index"])] = r
+        except Exception:
+            pass
+
     state: dict[str, Any] = {"processed": 0, "ok": 0, "errors": 0, "durations": [], "ai_requests": 0, "ai_rows": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "deduped": 0}
+    if resume and existing_by_ri:
+        state["processed"] = len(existing_by_ri)
+        state["ok"] = sum(1 for r in existing_by_ri.values() if str(r.get("status") or "") == "ok")
+        state["errors"] = len(existing_by_ri) - state["ok"]
+        state["durations"] = [int((r.get("result") or {}).get("duration_ms") or 0) for r in existing_by_ri.values()]
+        for key in ("ai_requests", "ai_rows", "prompt_tokens", "completion_tokens"):
+            state[key] = int(prev_summary.get(key) or 0)
+        state["total_tokens"] = int(
+            prev_summary.get("total_tokens")
+            or (state["prompt_tokens"] + state["completion_tokens"])
+        )
+
     try:
         source_path = Path(job.get("input_path") or "")
         if not source_path.exists():
             raise ValueError("source excel not found")
 
+        started_at = (
+            prev_summary.get("started_at")
+            if resume and prev_summary.get("started_at")
+            else utc_now()
+        )
+
         # Parse Excel in background (keeps upload response fast).
         conn = get_conn()
-        link_job_update(conn, job_id, status="running", summary={"phase": "parsing", "started_at": utc_now()})
+        link_job_update(conn, job_id, status="running", summary={"phase": "parsing", "started_at": started_at})
         conn.commit()
         conn.close()
         if progress_cb:
@@ -3178,7 +3549,8 @@ def run_link_job(
 
         conn = get_conn()
         link_job_update(conn, job_id, status="running", summary={
-            "total_rows": total, "started_at": utc_now(), "processed": 0, "ok": 0, "errors": 0,
+            "total_rows": total, "started_at": started_at,
+            "processed": state["processed"], "ok": state["ok"], "errors": state["errors"],
             "use_ai": use_ai, "limit": limit, "concurrency": workers,
             "phase": "processing",
             "sheet_name": parsed.get("sheet_name"),
@@ -3218,9 +3590,16 @@ def run_link_job(
         ai_workers = _ai_batch_concurrency()
         conn = get_conn()
         finalized_by_ri: dict[int, tuple[dict[str, Any], str, str | None]] = {}
+        for ri, r in existing_by_ri.items():
+            finalized_by_ri[ri] = (r.get("result") or {}, str(r.get("status") or "ok"), r.get("error"))
         text_batch: list[dict[str, Any]] = []
         inflight = set()
         state_lock = threading.Lock()
+        # Rows already persisted by a previous paused/cancelled/errored run are kept.
+        pending_unique = [
+            row for row in unique_items
+            if int(row.get("row_index") or 0) not in existing_by_ri
+        ]
 
         def _finalize_and_persist(prep: dict[str, Any], ai_out: dict[str, Any]) -> None:
             result, row_status, row_error = _finalize_link_row(prep, ai_out)
@@ -3259,12 +3638,20 @@ def run_link_job(
         def _drain_done(block: bool = False) -> None:
             if not inflight:
                 return
-            done, _pending = wait(inflight, timeout=None if block else 0, return_when=FIRST_COMPLETED)
+            if block:
+                while True:
+                    if _job_control(job_id) in ("pause", "cancel"):
+                        return
+                    done, _pending = wait(inflight, timeout=0.25, return_when=FIRST_COMPLETED)
+                    if done:
+                        break
+            else:
+                done, _pending = wait(inflight, timeout=0, return_when=FIRST_COMPLETED)
             for fut in done:
                 inflight.discard(fut)
                 try:
                     batch, res_map = fut.result()
-                except Exception as e:
+                except Exception:
                     # Should not happen (_run_text_batch catches), but never lose rows.
                     batch, res_map = [], {}
                 for prep in batch:
@@ -3276,12 +3663,31 @@ def run_link_job(
             payload = [{k: v for k, v in it.items() if k != "_prep"} for it in batch_items]
             inflight.add(ai_ex.submit(_run_text_batch, payload, preps))
             while len(inflight) >= ai_workers:
+                if _job_control(job_id) in ("pause", "cancel"):
+                    return
                 _drain_done(block=True)
 
-        with ThreadPoolExecutor(max_workers=ai_workers) as ai_ex:
-            with ThreadPoolExecutor(max_workers=max(1, min(workers, len(unique_items) or 1))) as ex:
-                futs = [ex.submit(_prepare_link_row, job_dir, row, use_ai) for row in unique_items]
-                for fut in as_completed(futs):
+        stop_reason: str | None = None
+        pending_futs: set = set()
+        ex = ThreadPoolExecutor(max_workers=max(1, min(workers, len(pending_unique) or 1)))
+        ai_ex = ThreadPoolExecutor(max_workers=ai_workers)
+        try:
+            if pending_unique:
+                futs = [ex.submit(_prepare_link_row, job_dir, row, use_ai) for row in pending_unique]
+                pending_futs = set(futs)
+            while pending_futs:
+                ctrl = _job_control(job_id)
+                if ctrl in ("pause", "cancel"):
+                    stop_reason = ctrl
+                    break
+                done, pending_futs = wait(pending_futs, timeout=0.25, return_when=FIRST_COMPLETED)
+                if not done:
+                    continue
+                for fut in done:
+                    ctrl = _job_control(job_id)
+                    if ctrl in ("pause", "cancel"):
+                        stop_reason = ctrl
+                        break
                     prep = fut.result()
                     if not prep.get("ai_needed"):
                         _finalize_and_persist(prep, {})
@@ -3305,12 +3711,20 @@ def run_link_job(
                             text_batch = []
                             preps = [b.pop("_prep") for b in batch]
                             _submit_text_batch(batch, preps, ai_ex)
+                        ctrl = _job_control(job_id)
+                        if ctrl in ("pause", "cancel"):
+                            stop_reason = ctrl
+                            break
                         _drain_done(block=False)
                         continue
 
                     # Per-row: image-only/vision (needs image) or other non-batchable AI case.
                     # Drain completed text batches first to keep DB/state updates single-threaded.
                     _drain_done(block=False)
+                    ctrl = _job_control(job_id)
+                    if ctrl in ("pause", "cancel"):
+                        stop_reason = ctrl
+                        break
                     ri = int(prep.get("row_index") or 0)
                     if has_llm() or (prep.get("local_image") and has_vision_llm()):
                         row = next((r for r in items if int(r.get("row_index") or 0) == ri), {"row_index": ri, "sku": prep.get("sku"), "source_url": prep.get("source_url"), "image_url": prep.get("image_url"), "source_name": prep.get("source_name"), "source_price": prep.get("source_price")})
@@ -3321,24 +3735,51 @@ def run_link_job(
                     else:
                         ai_out = {"ai": "skipped"}
                     _finalize_and_persist(prep, ai_out)
+                if stop_reason:
+                    break
 
-            # flush remaining text batch
-            if text_batch:
-                batch = list(text_batch)
-                text_batch = []
-                preps = [b.pop("_prep") for b in batch]
-                _submit_text_batch(batch, preps, ai_ex)
-            while inflight:
-                _drain_done(block=True)
+            if not stop_reason:
+                # flush remaining text batch
+                if text_batch:
+                    batch = list(text_batch)
+                    text_batch = []
+                    preps = [b.pop("_prep") for b in batch]
+                    _submit_text_batch(batch, preps, ai_ex)
+                    ctrl = _job_control(job_id)
+                    if ctrl in ("pause", "cancel"):
+                        stop_reason = ctrl
+                while inflight and not stop_reason:
+                    ctrl = _job_control(job_id)
+                    if ctrl in ("pause", "cancel"):
+                        stop_reason = ctrl
+                        break
+                    _drain_done(block=True)
+        finally:
+            if stop_reason:
+                for f in list(pending_futs):
+                    f.cancel()
+                for f in list(inflight):
+                    f.cancel()
+                ex.shutdown(wait=False, cancel_futures=True)
+                ai_ex.shutdown(wait=False, cancel_futures=True)
+            else:
+                ex.shutdown(wait=True)
+                ai_ex.shutdown(wait=True)
 
         # Copy results to duplicate rows (no extra scrape/AI).
         for row in items:
+            ctrl = _job_control(job_id)
+            if ctrl in ("pause", "cancel"):
+                stop_reason = ctrl
+                break
             ri = int(row.get("row_index") or 0)
             primary = dup_of.get(ri)
-            if primary is None:
+            if primary is None or ri in existing_by_ri:
                 continue
             base = finalized_by_ri.get(primary)
             if not base:
+                if stop_reason:
+                    continue
                 fake_prep = {"row_index": ri, "sku": row.get("sku"), "source_url": row.get("source_url"), "image_url": row.get("image_url")}
                 err_res = {"row_index": ri, "sku": row.get("sku"), "source_url": row.get("source_url"), "error": "dedup_primary_missing"}
                 _save_row_progress(conn, job_id, fake_prep, err_res, "error", "dedup_primary_missing", state, total, progress_cb, use_ai=use_ai)
@@ -3357,11 +3798,22 @@ def run_link_job(
             _save_row_progress(conn, job_id, fake_prep, copied, base_status, base_err, state, total, progress_cb, use_ai=use_ai)
         conn.close()
 
-        cancelled = _is_cancelled(job_id)
+        ctrl = _job_control(job_id)
+        if ctrl in ("pause", "cancel") and not stop_reason:
+            stop_reason = ctrl
+        _clear_control(job_id)
+        if stop_reason == "pause":
+            status = "paused"
+            phase = "paused"
+        elif stop_reason == "cancel":
+            status = "cancelled"
+            phase = "cancelled"
+        else:
+            status = "done"
+            phase = "completed"
         failure_counts = sync_link_job_failures(job_id)
         outputs = _write_outputs(job_id)
         durations = state["durations"]
-        status = "cancelled" if cancelled else "done"
         conn = get_conn()
         pt = int(state.get("prompt_tokens") or 0)
         ct = int(state.get("completion_tokens") or 0)
@@ -3373,7 +3825,11 @@ def run_link_job(
             "processed": state["processed"],
             "ok": state["ok"],
             "errors": state["errors"],
-            "finished_at": utc_now(),
+            "phase": phase,
+            "paused_from": "run",
+            "finished_at": utc_now() if status != "paused" else None,
+            "paused_at": utc_now() if status == "paused" else None,
+            "cancelled_at": utc_now() if status == "cancelled" else None,
             "output_xlsx": outputs["xlsx"],
             "output_log": outputs["log"],
             "use_ai": use_ai,
@@ -3398,7 +3854,8 @@ def run_link_job(
         conn.close()
         if progress_cb:
             try:
-                progress_cb(100, "Done")
+                cb_pct = 100 if status == "done" else int(state["processed"] * 100 / max(1, total))
+                progress_cb(cb_pct, "Done" if status == "done" else status)
             except Exception:
                 pass
         return {
@@ -3420,6 +3877,7 @@ def run_link_job(
         }
     except Exception as e:
         # Never leave a job stuck in "running" forever.
+        _clear_control(job_id)
         conn = get_conn()
         try:
             link_job_update(
