@@ -6,7 +6,7 @@
 > «سجل التغييرات» بالتاريخ والملفات المتأثرة، ويُحدَّث قسم «اللي فاضل».
 > لا تبدأ خطوة جديدة قبل تحديث الحالة بعد الخطوة السابقة.
 
-آخر تحديث: 2026-12-12 (جلسة auth/superuser + users)
+آخر تحديث: 2026-12-27 (retry للنواقص — باك-إند + API + UI + اختبارات)
 
 ---
 
@@ -51,7 +51,7 @@
 ---
 
 ## التحقق الحالي (Verification)
-- `pytest -q` → **52 passed, 1 skipped** (آخر تشغيل 2026-12-09، بعد اختبارات DeepSeek/Noon/الترجمة الطويلة).
+- `pytest -q` → **81 passed, 1 skipped, 1 failed مسبقًا** (`test_scabali_end_to_end`) (آخر تشغيل 2026-12-27، بعد اختبارات retry الجديدة).
 - Link Import smoke (5 صفوف، `use_ai=false`، عبر سيرفر 8010): **5/5 ok في 12.35s**،
   `extraction_source=noon_api`، 5 صور/صف، أسماء AR/EN + وصف AR/EN كامل،
   `ai_provider=None` (صفر نداءات DeepSeek).
@@ -81,6 +81,40 @@
 5. **commits معلّقة:** تغييرات شغّالة **لسه مش متعمولها commit** في `app/link_import.py`،
    `app/providers.py`، `app/free_translate.py`، `requirements.txt`، `.env.example`،
    `tests/test_translate_images.py` (وغيرها)، ومجلدات `data/link_jobs/` artifacts مش نضيفة.
+6. **جاري (طلب 2026-12-26 — تجربة أول منتج 2026-12-27):** شيت إكسيل بروابط منتجات
+   (نون/أمازون/مواقع تانية) → سحب الاسم/الوصف/السعر من صفحة الرابط + ترجمة AR/EN +
+   **اقتراح اسم ووصف تسويقي (marketing copy) وترجمته AR/EN** + تصدير Excel.
+   - **تم:** إضافة حقول `marketing_name_ar/en` و`marketing_desc_ar/en` لسكيما الـ AI
+     (single + batch)، `_finalize_link_row`، أعمدة Excel، `/rows` API، وجدول نتائج الـ UI
+     + i18n. تغيير الاسم/الوصف ليُفضّل اسم صفحة المنتج (`scraped_name`) على اسم الشيت،
+     و`ai_needed = use_ai` (لأن التسويق يحتاج LLM). اختبارات جديدة (3) في `test_noon_api.py`.
+   - **تجربة أول منتج** (`alla_sample_10/alaa_sample_10.xlsx` — Noon `N39168154A`، job 107):
+     السحب ✓ (اسم+وصف من صفحة نون، سعر 95 EGP بدل 953 في الشيت، 5 صور محمّلة)،
+     الترجمة AR/EN ✓ (الاسم من صفحة المنتج بعد الإصلاح)، المخرجات في
+     `data/link_jobs/107/`.
+   - **المتبقي/المعطّل:** التوليد التسويقي لم يعمل: مفتاح DeepSeek في `.env` موجود لكن
+     الـ API يرجع **HTTP 402 (رصيد غير كافٍ)**؛ باقي المفاتيح فاضية. Ollama المحلي متاح
+     (`qwen2.5-coder:7b`) لكن جرّبناه: بطيء (~40-55s/منتج) وجودته في العربي ضعيفة ومخترعة
+     (مثال ترجمة غلط "كتاب صياغة" + ادعاء UV) فمش مناسب كبديل للإنتاج. مطلوب مفتاح شغّال
+     (Gemini/Groq/OpenRouter مجاني أو شحن DeepSeek) لاستكمال التسويق. دعم أمازون لسه
+     غير مُختبر/غير مضمون.
+7. **[x] منجز (طلب retry للنواقص — 2026-12-27):** retry للـ job ولصف محدد مع تخزين
+   النواقص/المحاولات في SQLite وإعادة المحاولة للناقص فقط (سعر الصفحة، الترجمة،
+   التسويق، الصور).
+   - **باك-إند:** جدول `link_failures` + helpers في `app/db.py`، كشف النواقص
+     `detect_row_failures` ومزامنة الـ ledger `sync_link_job_failures` وإعادة المحاولة
+     `retry_link_job`/`queue_link_retry` في `app/link_import.py` (مع `attempts`،
+     `last_attempt_at`، `resolved_at`، وتحديث ملخص الـ job + ملف Excel الناتج)،
+     `reset_llm_circuits` + إعادة ضبط host circuit، endpoints
+     `POST /api/link-jobs/{id}/retry` و`POST /api/link-jobs/{id}/rows/{row_index}/retry`
+     و`GET /api/link-jobs/{id}/failures`، وإظهار `failures/retryable` في `/rows`.
+     lazy sync للـ ledger عند فتح job قديم عبر `GET /api/link-jobs/{id}` و`/rows`.
+   - **UI:** زر «إعادة محاولة النواقص» في صفحة Link Import (مع عدد النواقص)، وعمود
+     «النواقص» في جدول النتائج يعرض badges لكل مرحلة + زر «إعادة المحاولة» لكل صف،
+     ومفاتيح i18n عربي/إنجليزي، وتحديث حالة التقدم أثناء retry.
+   - **اختبارات:** `tests/test_link_retry.py` (7 اختبارات) + `pytest -q` →
+     81 passed, 1 skipped, 1 failed مسبقًا (`test_scabali_end_to_end`) + `node --check`
+     ناجح لـ app.js/i18n.js.
 
 ### منجز — الترجمة + سحب/معالجة الصور (2026-12-08)
 - **الترجمة:** اتعملت بمكتبة **`deep-translator`** (أضيفت لـ `requirements.txt`) كطبقة
@@ -263,3 +297,11 @@
 - **2026-12-24 — إلغاء أي سعر من الـ API في كل المسارات:** المسار السريع `_prepare_link_row` (بدون AI لما صف المصدر فيه صورة+اسم/سعر) كان لسه بياخد `scraped_price` من `_scrape_noon_api`؛ اتعدّل يجيب السعر من صفحة HTML عبر `_noon_html_page`/`_html_page_fields` فقط (والـ API للاسم/الوصف/الصور). كذلك سياق `price` المبعوت للـ AI بقى يفضّل سعر الصفحة على سعر الشيت. اختباران جديدان (المسار السريع يستخدم 95 EGP من الصفحة وليس 17 من الـ API، وعند فشل الصفحة يرجع لسعر الشيت 953 وليس 17) → `test_noon_api.py` 23 passed، والسيرفر 8005 اتحدّث. — الملفات: `app/link_import.py`, `tests/test_noon_api.py`, `STATUS.md`.
 
 - **2026-12-24 — إصلاح «السعر مش راجع من الموقع» في jobs 88/89:** السبب كان اتنين: (1) الاستيراد بالصفوف اللي فيها صورة+اسم+سعر وبدون AI بيدخل المسار السريع اللي كان لسه بياخد السعر من `_scrape_noon_api` (None) قبل إصلاحه؛ (2) `analysis_cache` كان محتفظ بنتائج scrape فاشلة قديمة (12-23) بـ `html_fetch_failed:ReadTimeout` و`scraped_price=None`، و`scrape_product_page` كان بيرجّعها للأبد. الإصلاح: `_is_failed_scrape` — الكاش الفاشل بيتجاهل/يتمسح ولا بيتخزن تاني (`scrape_product_page`)، ومسحنا 4 entries فاشلة قديمة. تحقق: إعادة تشغيل السيرفر + استيراد لايف جديد (job 91، `alaa.xlsx` limit=5، بدون AI) → 5/5 ok في 16.3s: `N39168154A=95`, `N30517603A=129`, `N18305082A=239`, `N30493701A=250`, `N32595883A=200` جنيه من صفحة HTML (`extraction_source=noon_api+html`)، و`test_noon_api.py` 23 passed. — الملفات: `app/link_import.py`, `STATUS.md`.
+
+- **2026-12-26 — طلب جديد (تخطيط فقط، بدون تنفيذ كود): المستخدم عايز شيت إكسيل بروابط منتجات (نون/أمازون/مواقع تانية) يتسحب منها الاسم والوصف والسعر ويتترجموا AR/EN + اقتراح اسم ووصف تسويقي (marketing) وترجمتهم، والتجربة الأول على منتج واحد.** تم توضيح المفهوم للمستخدم وشرح الموجود (سحب نون + scrape عام + ترجمة AR/EN) والناقص (حقول/prompt التسويق + دعم أمازون المحتمل يحتاج بروكسي/حل حجب) وطلب شيت/لينكات التجربة + تأكيد معنى «ترويجين». لم يُعدَّل أي كود. — الملفات: STATUS.md.
+
+- **2026-12-27 — حقول التسويق + تجربة أول منتج (job 107):** إضافة `marketing_name_ar/en` و`marketing_desc_ar/en` لسكيما الـ AI الفردي والدفعات، `_finalize_link_row`، أعمدة Excel، `/api/link-jobs/{id}/rows`، وواجهة النتائج + i18n (13 عمود). الاسم/الوصف الآن يُفضّلان اسم صفحة المنتج (`scraped_name`) على اسم الشيت، والـ AI يُطلب دائمًا عند `use_ai=True` (لتوليد التسويق). اختبارات: 3 جديدة في `test_noon_api.py` → 26 passed؛ `pytest -q` → 74 passed, 1 skipped، و1 failed مسبقًا (`test_scabali_end_to_end`). تجربة على أول منتج من `alla_sample_10\alaa_sample_10.xlsx` (`N39168154A`، نون مصر): سحب ✓ (الاسم/الوصف من الصفحة، السعر 95 EGP من الصفحة بدل 953 في الشيت، 5 صور)، ترجمة AR/EN ✓، لكن **التسويق لم يتولد**: DeepSeek رجع HTTP 402 (رصيد غير كافٍ)، وباقي المفاتيح فاضية؛ Ollama المحلي (`qwen2.5-coder:7b`) جرّب وكان بطيء (~40-55s/منتج) وجودته العربية ضعيفة/مخترعة فمش مقبول. مخرجات التجربة: `data/link_jobs/107/link_import_107.xlsx` + `data/link_jobs/107/images/N39168154A/`. — الملفات: `app/link_import.py`, `app/main.py`, `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `tests/test_noon_api.py`, `STATUS.md`.
+
+- **2026-12-27 — باك-إند retry للنواقص (job + صف محدد) + ledger في SQLite:** إضافة جدول `link_failures` (stages: price/translation/marketing/images، status open/resolved، attempts/last_attempt_at/resolved_at) و helpers (`link_failure_upsert`, `link_failure_attempt`, `link_failure_resolve`, `link_failure_resolve_stale`, `link_failures_list`, `link_failure_counts`) في `app/db.py`. في `app/link_import.py`: `_finalize_link_row` بقى يخزّن `page_warning`/`scrape_error`، وإضافة `detect_row_failures` + `sync_link_job_failures` (kشف نواقص السعر/الترجمة/التسويق/الصور ومزامنتها مع `summary_json`) + `_save_row_progress` بيسجّل الـ ledger لكل صف (مع استبعاد المكرر dedup) + `queue_link_retry`/`retry_link_job` (retry للناقص فقط: يعيد scrape للسعر فقط، يحمّل الصور الناقصة فقط، يملأ الترجمة المجانية/AI والتسويق الناقص فقط، يحتفظ بالقيم السليمة، يزيد attempts، يحلّ resolved، يحدّث Excel الناتج، يعيد المحاولات للـ duplicates، ويحدّث ملخص الـ job). إضافة `reset_llm_circuits` في `app/providers.py` وإعادة ضبط host circuit/كاش scrape الفاشل. في `app/main.py`: `POST /api/link-jobs/{id}/retry`، `POST /api/link-jobs/{id}/rows/{row_index}/retry`، `GET /api/link-jobs/{id}/failures`، وإظهار `failures/failed_items/retryable` في `/rows`. تحقق: `tests/test_link_retry.py` (7 اختبارات: كشف النواقص، الـ ledger resolve، retry صف محدد مع الحفاظ على الصفوف السليمة، retry الـ job للترجمة/التسويق/الصور الناقصة فقط، فشل retry وزيادة attempts، endpoints/queue/409/400، وpropagation للـ dedup) → 7 passed. — الملفات: `app/db.py`, `app/link_import.py`, `app/providers.py`, `app/main.py`, `tests/test_link_retry.py`, `STATUS.md`.
+
+- **2026-12-27 — UI retry للنواقص + lazy ledger sync + تحقق كامل:** إضافة زر «إعادة محاولة النواقص» (`#linkRetryBtn`) وعداد النواقص في شريط الحالة، وعمود «النواقص» في جدول نتائج Link Import يعرض badges لكل مرحلة (سعر/ترجمة/تسويق/صور) + زر retry لكل صف معطل أثناء التشغيل، وربط `retryLinkJob()` بـ endpoints الـ retry مع polling وتحديث الحالة، وإضافة مفاتيح i18n عربي/إنجليزي. في `app/main.py`: مزامنة الـ ledger تلقائيًا (lazy) عند فتح job قديم غير مُزامن عبر `GET /api/link-jobs/{id}` و`/rows`. تحقق: `node --check` لـ `app.js` و`i18n.js` ناجح، `pytest -q` → 81 passed, 1 skipped, 1 failed مسبقًا (`test_scabali_end_to_end`). — الملفات: `app/main.py`, `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `STATUS.md`.

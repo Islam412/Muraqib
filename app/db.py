@@ -155,6 +155,34 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_link_rows_job ON link_rows(job_id);
         CREATE INDEX IF NOT EXISTS idx_link_rows_status ON link_rows(job_id, status);
 
+        -- Persisted incomplete/failed item ledger for Link Import retries.
+        -- stage: price | translation | marketing | images
+        -- status: open | resolved
+        CREATE TABLE IF NOT EXISTS link_failures (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER NOT NULL,
+            row_id INTEGER,
+            row_index INTEGER,
+            sku TEXT,
+            stage TEXT NOT NULL,
+            target TEXT,
+            target_key TEXT NOT NULL,
+            reason_code TEXT,
+            message TEXT,
+            status TEXT NOT NULL DEFAULT 'open',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at TEXT,
+            resolved_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(row_id, stage, target_key),
+            FOREIGN KEY(job_id) REFERENCES link_jobs(id) ON DELETE CASCADE,
+            FOREIGN KEY(row_id) REFERENCES link_rows(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_link_failures_job ON link_failures(job_id, status);
+        CREATE INDEX IF NOT EXISTS idx_link_failures_stage ON link_failures(job_id, stage, status);
+        CREATE INDEX IF NOT EXISTS idx_link_failures_row ON link_failures(row_id, status);
+
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             email TEXT NOT NULL UNIQUE,
@@ -361,4 +389,150 @@ def link_row_upsert(conn: sqlite3.Connection, job_id: int, row_index: int, sku: 
         (job_id, row_index, sku, source_url, image_url, status, error, payload, utc_now()),
     )
     return int(cur.lastrowid)
+
+
+# ---------------------------------------------------------------------------
+# Link failure ledger helpers (incomplete items + retry tracking)
+# ---------------------------------------------------------------------------
+
+def link_failure_upsert(
+    conn: sqlite3.Connection,
+    job_id: int,
+    row_id: int,
+    row_index: int | None,
+    sku: str | None,
+    stage: str,
+    target: str | None,
+    target_key: str,
+    reason_code: str | None,
+    message: str | None,
+) -> tuple[int, bool]:
+    """Insert or refresh an open failure. Returns (id, created_or_reopened)."""
+    now = utc_now()
+    existing = q1(
+        conn,
+        "SELECT id, status FROM link_failures WHERE row_id=? AND stage=? AND target_key=?",
+        (row_id, stage, target_key),
+    )
+    if existing:
+        reopened = existing.get("status") != "open"
+        conn.execute(
+            """UPDATE link_failures
+               SET job_id=?, row_index=?, sku=?, target=?, reason_code=?, message=?,
+                   status='open', resolved_at=NULL, updated_at=?
+               WHERE id=?""",
+            (job_id, row_index, sku, target, reason_code, message, now, existing["id"]),
+        )
+        return int(existing["id"]), reopened
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO link_failures(
+               job_id, row_id, row_index, sku, stage, target, target_key,
+               reason_code, message, status, attempts, created_at, updated_at
+           ) VALUES(?,?,?,?,?,?,?,?,?,'open',0,?,?)""",
+        (job_id, row_id, row_index, sku, stage, target, target_key, reason_code, message, now, now),
+    )
+    return int(cur.lastrowid), True
+
+
+def link_failure_attempt(
+    conn: sqlite3.Connection,
+    failure_id: int,
+    reason_code: str | None = None,
+    message: str | None = None,
+) -> None:
+    now = utc_now()
+    sets = ["attempts=attempts+1", "last_attempt_at=?", "updated_at=?"]
+    args: list[Any] = [now, now]
+    if reason_code is not None:
+        sets.append("reason_code=?")
+        args.append(reason_code)
+    if message is not None:
+        sets.append("message=?")
+        args.append(message)
+    args.append(int(failure_id))
+    conn.execute(f"UPDATE link_failures SET {', '.join(sets)} WHERE id=?", tuple(args))
+
+
+def link_failure_resolve(conn: sqlite3.Connection, failure_id: int) -> None:
+    now = utc_now()
+    conn.execute(
+        "UPDATE link_failures SET status='resolved', resolved_at=coalesce(resolved_at, ?), updated_at=? WHERE id=?",
+        (now, now, int(failure_id)),
+    )
+
+
+def link_failure_resolve_stale(conn: sqlite3.Connection, row_id: int, keep_keys: set[tuple[str, str]]) -> int:
+    open_rows = q(
+        conn,
+        "SELECT id, stage, target_key FROM link_failures WHERE row_id=? AND status='open'",
+        (row_id,),
+    )
+    resolved = 0
+    for f in open_rows:
+        if (f.get("stage"), f.get("target_key")) not in keep_keys:
+            link_failure_resolve(conn, int(f["id"]))
+            resolved += 1
+    return resolved
+
+
+def link_failures_list(
+    conn: sqlite3.Connection,
+    job_id: int,
+    status: str | None = None,
+    stage: str | None = None,
+    row_id: int | None = None,
+) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM link_failures WHERE job_id=?"
+    args: list[Any] = [int(job_id)]
+    if status:
+        sql += " AND status=?"
+        args.append(status)
+    if stage:
+        sql += " AND stage=?"
+        args.append(stage)
+    if row_id is not None:
+        sql += " AND row_id=?"
+        args.append(int(row_id))
+    sql += " ORDER BY row_index, stage, id"
+    return q(conn, sql, tuple(args))
+
+
+def link_failure_get(conn: sqlite3.Connection, failure_id: int) -> dict[str, Any] | None:
+    return q1(conn, "SELECT * FROM link_failures WHERE id=?", (int(failure_id),))
+
+
+def link_failure_counts(conn: sqlite3.Connection, job_id: int) -> dict[str, Any]:
+    grouped = q(
+        conn,
+        """SELECT status, stage, COUNT(*) AS n, COALESCE(SUM(attempts), 0) AS attempts
+           FROM link_failures WHERE job_id=?
+           GROUP BY status, stage""",
+        (int(job_id),),
+    )
+    open_by_stage: dict[str, int] = {}
+    open_total = 0
+    resolved_total = 0
+    attempts_total = 0
+    for g in grouped:
+        n = int(g.get("n") or 0)
+        attempts_total += int(g.get("attempts") or 0)
+        if g.get("status") == "open":
+            open_total += n
+            st = str(g.get("stage") or "")
+            open_by_stage[st] = open_by_stage.get(st, 0) + n
+        elif g.get("status") == "resolved":
+            resolved_total += n
+    row = q1(
+        conn,
+        "SELECT COUNT(DISTINCT row_id) AS n FROM link_failures WHERE job_id=? AND status='open'",
+        (int(job_id),),
+    )
+    return {
+        "open": open_total,
+        "resolved": resolved_total,
+        "rows": int((row or {}).get("n") or 0),
+        "by_stage": open_by_stage,
+        "attempts": attempts_total,
+    }
 

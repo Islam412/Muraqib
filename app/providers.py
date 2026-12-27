@@ -179,6 +179,11 @@ def _record_failure(provider: str) -> None:
         c["open_until"] = time.time() + CIRCUIT_COOLDOWN_S
 
 
+def reset_llm_circuits() -> None:
+    """Clear in-process provider circuit breakers (used by explicit retries)."""
+    _circuits.clear()
+
+
 def circuits_snapshot() -> dict[str, dict[str, Any]]:
     now = time.time()
     out = {}

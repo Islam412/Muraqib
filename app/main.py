@@ -41,10 +41,20 @@ def _patched_multipart_init(self, *args, **kwargs):
 MultiPartParser.__init__ = _patched_multipart_init
 
 from .findings import TAXONOMY
-from .db import get_conn, init_db, q, q1
+from .db import get_conn, init_db, link_failure_counts, link_failures_list, q, q1
 from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
-from .link_import import build_images_zip, cancel_link_job, create_link_job, get_link_job, list_link_jobs, run_link_job
+from .link_import import (
+    build_images_zip,
+    cancel_link_job,
+    create_link_job,
+    get_link_job,
+    list_link_jobs,
+    queue_link_retry,
+    retry_link_job,
+    run_link_job,
+    sync_link_job_failures,
+)
 from .auth import (
     MIN_PASSWORD_LENGTH, authenticate, create_session, delete_session, ensure_admin_seed, get_user_by_session,
     create_user, list_users, update_user, change_own_password, send_account_credentials_with_phone,
@@ -658,6 +668,16 @@ def get_link_job_api(job_id: int) -> dict[str, Any]:
     if not job:
         raise HTTPException(404, "Link job not found")
     summary = job.get("summary") or {}
+    if (
+        str(job.get("status") or "") not in ("running", "pending", "queued")
+        and not summary.get("failures_synced")
+    ):
+        try:
+            sync_link_job_failures(job_id)
+            job = get_link_job(job_id) or job
+            summary = job.get("summary") or summary
+        except Exception:
+            pass
     return {"id": job.get("id"), "status": job.get("status"), "input_name": job.get("input_name"), "created_at": job.get("created_at"), "summary": summary, "row_count": len(job.get("rows") or [])}
 
 
@@ -666,6 +686,38 @@ def get_link_job_rows(job_id: int, offset: int = 0, limit: int = 50) -> dict[str
     job = get_link_job(job_id)
     if not job:
         raise HTTPException(404, "Link job not found")
+    summary = job.get("summary") or {}
+    if (
+        str(job.get("status") or "") not in ("running", "pending", "queued")
+        and not summary.get("failures_synced")
+    ):
+        try:
+            sync_link_job_failures(job_id)
+            job = get_link_job(job_id) or job
+        except Exception:
+            pass
+    conn = get_conn()
+    try:
+        open_failures = link_failures_list(conn, job_id, status="open")
+    except Exception:
+        open_failures = []
+    finally:
+        conn.close()
+    failures_by_row_id: dict[int, list[dict[str, Any]]] = {}
+    failures_by_row_index: dict[int, list[dict[str, Any]]] = {}
+    for f in open_failures:
+        item = {
+            "stage": f.get("stage"),
+            "target": f.get("target"),
+            "reason_code": f.get("reason_code"),
+            "message": f.get("message"),
+            "attempts": f.get("attempts"),
+            "last_attempt_at": f.get("last_attempt_at"),
+        }
+        if f.get("row_id") is not None:
+            failures_by_row_id.setdefault(int(f["row_id"]), []).append(item)
+        if f.get("row_index") is not None:
+            failures_by_row_index.setdefault(int(f["row_index"]), []).append(item)
     all_rows = job.get("rows") or []
     total = len(all_rows)
     off = max(0, int(offset))
@@ -683,6 +735,12 @@ def get_link_job_rows(job_id: int, offset: int = 0, limit: int = 50) -> dict[str
                 name = Path(str(p)).name
                 first_img = f"/api/link-jobs/{job_id}/image?name={name}"
                 break
+        row_failures = []
+        rid = r.get("id")
+        if rid is not None:
+            row_failures = failures_by_row_id.get(int(rid), [])
+        if not row_failures and r.get("row_index") is not None:
+            row_failures = failures_by_row_index.get(int(r["row_index"]), [])
         rows.append({
             "row_index": r.get("row_index"),
             "sku": r.get("sku"),
@@ -693,6 +751,10 @@ def get_link_job_rows(job_id: int, offset: int = 0, limit: int = 50) -> dict[str
             "name_en": res.get("name_en"),
             "desc_ar": res.get("desc_ar"),
             "desc_en": res.get("desc_en"),
+            "marketing_name_ar": res.get("marketing_name_ar"),
+            "marketing_name_en": res.get("marketing_name_en"),
+            "marketing_desc_ar": res.get("marketing_desc_ar"),
+            "marketing_desc_en": res.get("marketing_desc_en"),
             "price": res.get("price"),
             "page_price": res.get("page_price"),
             "image_url": first_img,
@@ -701,8 +763,54 @@ def get_link_job_rows(job_id: int, offset: int = 0, limit: int = 50) -> dict[str
             "confidence": res.get("confidence"),
             "notes": res.get("notes"),
             "duration_ms": res.get("duration_ms"),
+            "failures": row_failures,
+            "failed_items": len(row_failures),
+            "retryable": bool(row_failures),
         })
     return {"rows": rows, "total": total, "offset": off, "limit": lim}
+
+
+@app.get("/api/link-jobs/{job_id}/failures")
+def get_link_job_failures(job_id: int, status: str = "open") -> dict[str, Any]:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    status_filter = None if str(status).lower() == "all" else status
+    conn = get_conn()
+    try:
+        counts = link_failure_counts(conn, job_id)
+        failures = link_failures_list(conn, job_id, status=status_filter)
+    finally:
+        conn.close()
+    return {"job_id": job_id, "counts": counts, "failures": failures}
+
+
+def _queue_retry_or_http_error(job_id: int, row_index: int | None) -> dict[str, Any]:
+    try:
+        return queue_link_retry(job_id, row_index)
+    except ValueError as e:
+        code = str(e)
+        if code in ("job_not_found", "row_not_found"):
+            raise HTTPException(404, code.replace("_", " ").title())
+        if code == "job_running":
+            raise HTTPException(409, "Link job is still running")
+        if code.startswith("no_incomplete_items"):
+            raise HTTPException(400, "No incomplete items to retry")
+        raise HTTPException(400, code)
+
+
+@app.post("/api/link-jobs/{job_id}/retry")
+def retry_link_job_api(job_id: int, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    queued = _queue_retry_or_http_error(job_id, None)
+    background_tasks.add_task(retry_link_job, job_id, None, None, None)
+    return queued
+
+
+@app.post("/api/link-jobs/{job_id}/rows/{row_index}/retry")
+def retry_link_row_api(job_id: int, row_index: int, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    queued = _queue_retry_or_http_error(job_id, int(row_index))
+    background_tasks.add_task(retry_link_job, job_id, int(row_index), None, None)
+    return queued
 
 
 @app.get("/api/link-jobs/{job_id}/export")

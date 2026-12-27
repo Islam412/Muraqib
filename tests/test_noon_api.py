@@ -372,3 +372,98 @@ def test_fast_path_never_uses_api_price_when_page_fails(tmp_db, tmp_path, monkey
     assert res["page_price"] is None
     assert res["price"] == 953.0
     assert res["price"] != 17.0
+
+def test_ai_extract_requests_and_parses_marketing_fields(monkeypatch):
+    seen = {}
+
+    def fake_llm(system, payload, image_path=None, purpose=None):
+        seen["schema"] = (payload.get("output_schema") or {})
+        return {
+            "ai": "ok", "provider": "deepseek",
+            "name_ar": "اسم", "name_en": "Name",
+            "desc_ar": "وصف", "desc_en": "Desc",
+            "marketing_name_ar": "عنوان ترويجي", "marketing_name_en": "Promo Title",
+            "marketing_desc_ar": "وصف ترويجي", "marketing_desc_en": "Promo desc",
+        }
+
+    monkeypatch.setattr(li, "llm_generate", fake_llm)
+    out = li._ai_extract_or_translate({"sku": "X"}, {"scraped_name": "N"}, None, include_image=False)
+    for key in ("marketing_name_ar", "marketing_name_en", "marketing_desc_ar", "marketing_desc_en"):
+        assert key in seen["schema"]
+        assert out[key]
+    assert out["marketing_name_en"] == "Promo Title"
+
+
+def test_ai_batch_parses_marketing_fields(monkeypatch):
+    seen = {}
+
+    def fake_llm(system, payload, image_path=None, purpose=None):
+        seen["schema"] = payload.get("output_schema") or {}
+        return {
+            "ai": "ok", "provider": "deepseek",
+            "results": [{
+                "row_index": 1, "name_ar": "اسم", "name_en": "Name", "desc_ar": "وصف", "desc_en": "Desc",
+                "marketing_name_ar": "عنوان", "marketing_name_en": "Title",
+                "marketing_desc_ar": "وصف تسويقي", "marketing_desc_en": "Marketing desc",
+            }],
+        }
+
+    monkeypatch.setattr(li, "llm_generate", fake_llm)
+    resp = li._ai_extract_batch([{"row_index": 1, "sku": "X", "source_name": "N"}])
+    got = resp["results"][1]
+    assert got["marketing_name_ar"] == "عنوان"
+    assert got["marketing_name_en"] == "Title"
+    assert got["marketing_desc_ar"] == "وصف تسويقي"
+    assert got["marketing_desc_en"] == "Marketing desc"
+    schema_blob = str(seen["schema"])
+    for key in ("marketing_name_ar", "marketing_name_en", "marketing_desc_ar", "marketing_desc_en"):
+        assert key in schema_blob
+
+
+def test_marketing_fields_flow_to_excel_and_rows_api(tmp_db, tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+    import app.main as main
+
+    monkeypatch.setattr(li, "_job_dir", lambda job_id: tmp_path)
+    conn = tmp_db.get_conn()
+    job_id = tmp_db.link_job_create(conn, "links.xlsx", str(tmp_path / "links.xlsx"))
+    prep = {
+        "ok": True, "row_index": 1, "sku": "SKU1",
+        "source_url": "https://www.noon.com/egypt-ar/x/N39168154A/p/",
+        "source_name": "Test", "source_price": 99.0,
+        "scraped": {"url_type": "product_url", "domain": "www.noon.com", "scraped_name": "Test",
+                    "scraped_price": 12.5, "currency": "EGP", "extraction_source": "noon_api"},
+        "scraped_images": [], "downloaded": [], "name_ar": "منتج", "name_en": "Test",
+        "ai_needed": True,
+    }
+    ai_out = {
+        "ai": "ok", "provider": "deepseek",
+        "marketing_name_ar": "عنوان ترويجي", "marketing_name_en": "Promo Title",
+        "marketing_desc_ar": "وصف ترويجي", "marketing_desc_en": "Promo description",
+    }
+    result, status, _ = li._finalize_link_row(prep, ai_out)
+    assert status == "ok"
+    for key in ("marketing_name_ar", "marketing_name_en", "marketing_desc_ar", "marketing_desc_en"):
+        assert result[key] == ai_out[key]
+    tmp_db.link_row_upsert(conn, job_id, 1, "SKU1", prep["source_url"], None, result, status)
+    conn.commit()
+    conn.close()
+
+    out = li._write_outputs(job_id)
+    wb = load_workbook(out["xlsx"], read_only=True)
+    rows = list(wb["Results"].values)
+    headers = list(rows[0])
+    values = dict(zip(headers, rows[1]))
+    wb.close()
+    assert values["marketing_name_ar"] == "عنوان ترويجي"
+    assert values["marketing_name_en"] == "Promo Title"
+    assert values["marketing_desc_ar"] == "وصف ترويجي"
+    assert values["marketing_desc_en"] == "Promo description"
+
+    monkeypatch.setattr(main, "get_link_job", lambda jid: {"id": jid, "rows": [{
+        "row_index": 1, "sku": "SKU1", "source_url": prep["source_url"],
+        "status": "ok", "result": result,
+    }]})
+    data = main.get_link_job_rows(job_id, 0, 10)
+    assert data["rows"][0]["marketing_name_en"] == "Promo Title"
+    assert data["rows"][0]["marketing_desc_ar"] == "وصف ترويجي"

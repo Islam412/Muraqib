@@ -16,6 +16,7 @@ const state = {
   linkJobId: null,
   linkJobPoll: null,
   linkRunning: false,
+  linkRetryInFlight: false,
   user: null,
   authReady: false
 };
@@ -1038,13 +1039,13 @@ function uploadLinkJobFile(file, limit, useAi) {
   });
 }
 
-function setLinkRunning(on) {
+function setLinkRunning(on, allowCancel = true) {
   state.linkRunning = !!on;
   const start = $("linkStartBtn");
   const cancel = $("linkCancelBtn");
   if (start) start.disabled = !!on;
   if (cancel) {
-    cancel.classList.toggle("hidden", !on);
+    cancel.classList.toggle("hidden", !(on && allowCancel));
     cancel.disabled = false;
   }
 }
@@ -1073,6 +1074,8 @@ async function startLinkJob() {
   $("linkExportBtn").classList.add("hidden");
   $("linkImagesBtn").classList.add("hidden");
   $("linkLogBtn").classList.add("hidden");
+  const rbtnStart = $("linkRetryBtn"); if (rbtnStart) rbtnStart.classList.add("hidden");
+  state.linkRetryInFlight = false;
   try {
     const limit = Number(($("linkLimit") && $("linkLimit").value) || 0);
     const useAi = $("linkUseAi") && $("linkUseAi").checked;
@@ -1085,7 +1088,7 @@ async function startLinkJob() {
     state.linkRowsOffset = 0;
     state.linkRowsLimit = 20;
     state.linkRowsTotal = 0;
-    const lrb = $("linkRowsBody"); if (lrb) lrb.innerHTML = `<tr><td colspan="7" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
+    const lrb = $("linkRowsBody"); if (lrb) lrb.innerHTML = `<tr><td colspan="14" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
     $("linkJobStatus").textContent = `Job #${data.job_id} queued`;
     const rowsLabel = (data.total_rows == null) ? '...' : data.total_rows;
     $("linkJobMeta").textContent = `Rows: ${rowsLabel} (limit=${data.limit ?? 'all'}, ai=${data.use_ai ? 'on' : 'off'})`;
@@ -1110,6 +1113,55 @@ function fmtDuration(sec) {
 
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
 
+function failureStageLabel(stage) {
+  const map = {
+    price: "failurePrice",
+    translation: "failureTranslation",
+    marketing: "failureMarketing",
+    images: "failureImages",
+  };
+  return t(map[stage] || stage);
+}
+
+function renderRowFailures(r) {
+  const fails = Array.isArray(r.failures) ? r.failures : [];
+  if (!fails.length) return '<span class="muted small">-</span>';
+  const stageCounts = {};
+  for (const f of fails) {
+    const st = f.stage || 'other';
+    stageCounts[st] = (stageCounts[st] || 0) + 1;
+  }
+  const title = fails.map(f => `${failureStageLabel(f.stage)}: ${f.reason_code || f.target || ''}`).join('\n');
+  const badges = Object.keys(stageCounts).map(st =>
+    `<span class="pill" title="${esc(title)}" style="font-size:11px;padding:2px 6px;margin:1px">${esc(failureStageLabel(st))}${stageCounts[st] > 1 ? ' ×' + stageCounts[st] : ''}</span>`
+  ).join(' ');
+  const btn = r.retryable
+    ? `<button type="button" class="btn-secondary small" data-retry-row="${esc(r.row_index)}" ${state.linkRunning ? 'disabled' : ''}>${esc(t("linkRetryRow"))}</button>`
+    : '';
+  return `<div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center">${badges}${btn}</div>`;
+}
+
+async function retryLinkJob(scope = "job", rowIndex = null) {
+  if (!state.linkJobId || state.linkRunning) return;
+  const url = scope === "row"
+    ? `/api/link-jobs/${state.linkJobId}/rows/${encodeURIComponent(rowIndex)}/retry`
+    : `/api/link-jobs/${state.linkJobId}/retry`;
+  try {
+    const res = await fetch(url, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("linkRetryFailed"));
+    state.linkRetryInFlight = true;
+    setLinkRunning(true, false);
+    setStatus(t("linkRetryQueued"));
+    toast(t("linkRetryQueued"), "info");
+    if (state.linkJobPoll) clearInterval(state.linkJobPoll);
+    await pollLinkJob();
+    state.linkJobPoll = setInterval(pollLinkJob, 1200);
+  } catch (err) {
+    toast(err.message || t("linkRetryFailed"), "error");
+  }
+}
+
 async function loadLinkRows() {
   if (!state.linkJobId) return;
   state._linkRowsLastFetch = Date.now();
@@ -1121,12 +1173,12 @@ async function loadLinkRows() {
     data = await res.json().catch(() => ({}));
   } catch (e) {
     const body = $("linkRowsBody");
-    if (body) body.innerHTML = `<tr><td colspan="9" class="empty">Failed to load rows (is server running?)</td></tr>`;
+    if (body) body.innerHTML = `<tr><td colspan="14" class="empty">Failed to load rows (is server running?)</td></tr>`;
     return;
   }
   if (!res.ok) {
     const body = $("linkRowsBody");
-    if (body) body.innerHTML = `<tr><td colspan="9" class="empty">${esc(data.detail || 'Failed to load rows')}</td></tr>`;
+    if (body) body.innerHTML = `<tr><td colspan="14" class="empty">${esc(data.detail || 'Failed to load rows')}</td></tr>`;
     return;
   }
   const allRows = data.rows || [];
@@ -1136,7 +1188,7 @@ async function loadLinkRows() {
   state.linkRowsTotal = total;
   const body = $("linkRowsBody");
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="9" class="empty">${esc(t("noData"))}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="14" class="empty">${esc(t("noData"))}</td></tr>`;
   } else {
     body.innerHTML = rows.map(r => {
       let imgUrl = r.image_url || '';
@@ -1150,8 +1202,13 @@ async function loadLinkRows() {
       const nameEn = esc(r.name_en || '');
       const descAr = esc((r.desc_ar || '').slice(0, 140));
       const descEn = esc((r.desc_en || '').slice(0, 140));
+      const mNameAr = esc(r.marketing_name_ar || '');
+      const mNameEn = esc(r.marketing_name_en || '');
+      const mDescAr = esc((r.marketing_desc_ar || '').slice(0, 140));
+      const mDescEn = esc((r.marketing_desc_en || '').slice(0, 140));
       const status = esc(r.status || '');
       const sku = esc(r.sku || '');
+      const failuresCell = renderRowFailures(r);
       return `<tr>
         <td>${img}</td>
         <td>${sku}</td>
@@ -1159,9 +1216,14 @@ async function loadLinkRows() {
         <td title="${nameEn}">${nameEn || '<span class="muted">-</span>'}</td>
         <td title="${esc(r.desc_ar || '')}" style="max-width:260px;white-space:normal">${descAr || '<span class="muted">-</span>'}</td>
         <td title="${esc(r.desc_en || '')}" style="max-width:260px;white-space:normal">${descEn || '<span class="muted">-</span>'}</td>
+        <td title="${mNameAr}">${mNameAr || '<span class="muted">-</span>'}</td>
+        <td title="${mNameEn}">${mNameEn || '<span class="muted">-</span>'}</td>
+        <td title="${esc(r.marketing_desc_ar || '')}" style="max-width:260px;white-space:normal">${mDescAr || '<span class="muted">-</span>'}</td>
+        <td title="${esc(r.marketing_desc_en || '')}" style="max-width:260px;white-space:normal">${mDescEn || '<span class="muted">-</span>'}</td>
         <td>${r.price != null ? esc(r.price) : '<span class="muted">-</span>'}</td>
         <td>${r.page_price != null ? esc(r.page_price) : '<span class="muted">-</span>'}</td>
         <td>${status}</td>
+        <td style="min-width:150px">${failuresCell}</td>
       </tr>`;
     }).join('');
   }
@@ -1334,10 +1396,13 @@ async function pollLinkJob() {
     const processed = Number(summary.processed || 0);
     const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (data.status === "done" ? 100 : 0);
     const phase = summary.phase;
-    const procLabel = (total > 0)
-      ? `Processing: ${pct}% (${processed}/${total})`
-      : ((phase === 'parsing' || phase === 'uploaded' || phase === 'queued_parse') ? 'Processing: preparing file...' : `Processing: ${pct}% (${processed}/${total || '?'})`);
-    setLinkProcessProgress(pct, procLabel);
+    const retrying = data.status === "running" && String(phase || "").startsWith("retry");
+    const procLabel = retrying
+      ? `${t("linkRetrying")} (${summary.last_retry_rows ?? 0})`
+      : ((total > 0)
+        ? `Processing: ${pct}% (${processed}/${total})`
+        : ((phase === 'parsing' || phase === 'uploaded' || phase === 'queued_parse') ? 'Processing: preparing file...' : `Processing: ${pct}% (${processed}/${total || '?'})`));
+    setLinkProcessProgress(retrying ? 50 : pct, procLabel);
     $("linkJobStatus").textContent = `Job #${data.id} - ${data.status} (${processed}/${total})`;
 
     const parts = [`ok: ${summary.ok ?? 0}`, `errors: ${summary.errors ?? 0}`];
@@ -1348,6 +1413,17 @@ async function pollLinkJob() {
     if (summary.total_tokens) parts.push(`tokens: ${summary.total_tokens} (p${summary.prompt_tokens ?? 0}/c${summary.completion_tokens ?? 0})`);
     if (summary.estimated_cost_usd) parts.push(`cost: $${Number(summary.estimated_cost_usd).toFixed(6)}`);
     if (summary.output_xlsx) parts.push("Excel ready");
+    if (summary.failed_items_total != null) parts.push(`${t("linkFailedItems")}: ${summary.failed_items_total}`);
+    if (summary.retry_count) parts.push(`retries: ${summary.retry_count}`);
+
+    const retryBtn = $("linkRetryBtn");
+    if (retryBtn) {
+      const failedCount = Number(summary.failed_items_total || 0);
+      const canRetry = !state.linkRunning && data.status !== "running" && data.status !== "pending" && data.status !== "queued" && failedCount > 0;
+      retryBtn.classList.toggle("hidden", !canRetry);
+      retryBtn.disabled = !canRetry;
+      if (canRetry) retryBtn.textContent = `${t("linkRetryJob")} (${failedCount})`;
+    }
 
     // ETA from the observed throughput of this job.
     let eta = "";
@@ -1383,12 +1459,25 @@ async function pollLinkJob() {
       if (data.status === "cancelled") {
         setStatus(t("linkCancelled"));
         toast(t("linkCancelled"), "info");
+      } else if (state.linkRetryInFlight) {
+        state.linkRetryInFlight = false;
+        setStatus(t("linkRetryDone"));
+        toast(t("linkRetryDone"), "success");
       } else {
         setStatus("Link import done.");
         toast("Link import done", "success");
       }
+      const retryBtnDone = $("linkRetryBtn");
+      if (retryBtnDone) {
+        const fcDone = Number(summary.failed_items_total || 0);
+        const showDone = data.status === "done" && fcDone > 0;
+        retryBtnDone.classList.toggle("hidden", !showDone);
+        retryBtnDone.disabled = !showDone;
+        if (showDone) retryBtnDone.textContent = `${t("linkRetryJob")} (${fcDone})`;
+      }
     } else if (data.status === "error") {
       if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+      state.linkRetryInFlight = false;
       setLinkRunning(false);
       $("linkJobMeta").textContent = `error: ${summary.error || 'unknown'}`;
       setStatus(t("statusError"));
@@ -1449,6 +1538,16 @@ function wire() {
   if (linkBtn) linkBtn.addEventListener("click", startLinkJob);
   const linkCancelBtn = $("linkCancelBtn");
   if (linkCancelBtn) linkCancelBtn.addEventListener("click", cancelLinkJob);
+  const linkRetryBtn = $("linkRetryBtn");
+  if (linkRetryBtn) linkRetryBtn.addEventListener("click", () => retryLinkJob("job", null));
+  const linkRowsBodyEl = $("linkRowsBody");
+  if (linkRowsBodyEl) linkRowsBodyEl.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-retry-row]");
+    if (!btn || btn.disabled) return;
+    const ri = Number(btn.dataset.retryRow);
+    if (!Number.isFinite(ri)) return;
+    retryLinkJob("row", ri);
+  });
   const lp = $("linkPrevBtn"); if (lp) lp.addEventListener("click", () => { state.linkRowsOffset = Math.max(0, (state.linkRowsOffset||0) - (state.linkRowsLimit||20)); loadLinkRows().catch(()=>{}); });
   const ln = $("linkNextBtn"); if (ln) ln.addEventListener("click", () => { const total=state.linkRowsTotal||0; const lim=state.linkRowsLimit||20; const next=(state.linkRowsOffset||0)+lim; if (next < total) { state.linkRowsOffset = next; loadLinkRows().catch(()=>{}); } });
 
