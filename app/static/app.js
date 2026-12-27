@@ -17,6 +17,17 @@ const state = {
   linkJobPoll: null,
   linkRunning: false,
   linkRetryInFlight: false,
+  webJobId: null,
+  webJobPoll: null,
+  webRunning: false,
+  webRetryInFlight: false,
+  webDiscovering: false,
+  webPreview: null,
+  webPreviewSelected: new Set(),
+  webRowsOffset: 0,
+  webRowsLimit: 20,
+  webRowsTotal: 0,
+  activeJobKind: "link",
   user: null,
   authReady: false
 };
@@ -937,8 +948,8 @@ function updateTopbar() {
   const title = $("pageTitle");
   const eyebrow = $("pageEyebrow");
   const subtitle = $("pageSubtitle");
-  const pageKey = { upload: "navUpload", "link-import": "navLinkImport", usage: "navUsage", progress: "navProgress", results: "navResults", review: "navReview", evaluate: "navEvaluate", settings: "navSettings" }[state.page] || "navUpload";
-  const subKey = { upload: "heroBody", "link-import": "linkImportHint", usage: "usageHint", progress: "progressHint", results: "insightsHint", review: "reviewHint", evaluate: "evaluateHint", settings: "settingsHint" }[state.page] || "heroBody";
+  const pageKey = { upload: "navUpload", "link-import": "navLinkImport", "website-import": "navWebsiteImport", usage: "navUsage", progress: "navProgress", results: "navResults", review: "navReview", evaluate: "navEvaluate", settings: "navSettings" }[state.page] || "navUpload";
+  const subKey = { upload: "heroBody", "link-import": "linkImportHint", "website-import": "websiteImportHint", usage: "usageHint", progress: "progressHint", results: "insightsHint", review: "reviewHint", evaluate: "evaluateHint", settings: "settingsHint" }[state.page] || "heroBody";
   if (title) title.textContent = t(pageKey);
   if (eyebrow) eyebrow.textContent = t("eyebrow");
   if (subtitle) subtitle.textContent = t(subKey);
@@ -966,6 +977,7 @@ function showPage(page) {
   if (page === "settings") loadSettings();
   if (page === "upload") loadRecent();
   if (page === "link-import") { if (state.linkJobId) { loadLinkRows().catch(()=>{}); pollLinkJob().catch(()=>{}); } }
+  if (page === "website-import") { if (state.webJobId) { loadWebRows().catch(()=>{}); pollWebJob().catch(()=>{}); } }
   if (page === "usage") loadUsage().catch(() => {});
 }
 
@@ -1075,6 +1087,7 @@ async function startLinkJob() {
   $("linkImagesBtn").classList.add("hidden");
   $("linkLogBtn").classList.add("hidden");
   const rbtnStart = $("linkRetryBtn"); if (rbtnStart) rbtnStart.classList.add("hidden");
+  const fbtnStart = $("linkRetryFullBtn"); if (fbtnStart) fbtnStart.classList.add("hidden");
   state.linkRetryInFlight = false;
   try {
     const limit = Number(($("linkLimit") && $("linkLimit").value) || 0);
@@ -1123,7 +1136,7 @@ function failureStageLabel(stage) {
   return t(map[stage] || stage);
 }
 
-function renderRowFailures(r) {
+function renderRowFailures(r, running = state.linkRunning) {
   const fails = Array.isArray(r.failures) ? r.failures : [];
   if (!fails.length) return '<span class="muted small">-</span>';
   const stageCounts = {};
@@ -1136,29 +1149,52 @@ function renderRowFailures(r) {
     `<span class="pill" title="${esc(title)}" style="font-size:11px;padding:2px 6px;margin:1px">${esc(failureStageLabel(st))}${stageCounts[st] > 1 ? ' ×' + stageCounts[st] : ''}</span>`
   ).join(' ');
   const btn = r.retryable
-    ? `<button type="button" class="btn-secondary small" data-retry-row="${esc(r.row_index)}" ${state.linkRunning ? 'disabled' : ''}>${esc(t("linkRetryRow"))}</button>`
+    ? `<button type="button" class="btn-secondary small" data-retry-row="${esc(r.row_index)}" ${running ? 'disabled' : ''}>${esc(t("linkRetryRow"))}</button>`
     : '';
   return `<div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center">${badges}${btn}</div>`;
 }
 
 async function retryLinkJob(scope = "job", rowIndex = null) {
   if (!state.linkJobId || state.linkRunning) return;
-  const url = scope === "row"
-    ? `/api/link-jobs/${state.linkJobId}/rows/${encodeURIComponent(rowIndex)}/retry`
-    : `/api/link-jobs/${state.linkJobId}/retry`;
+  if (scope === "full" && !window.confirm(t("linkRetryFullConfirm"))) return;
+  const url = scope === "full"
+    ? `/api/link-jobs/${state.linkJobId}/retry-full`
+    : (scope === "row"
+      ? `/api/link-jobs/${state.linkJobId}/rows/${encodeURIComponent(rowIndex)}/retry`
+      : `/api/link-jobs/${state.linkJobId}/retry`);
   try {
     const res = await fetch(url, { method: "POST" });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || t("linkRetryFailed"));
     state.linkRetryInFlight = true;
     setLinkRunning(true, false);
-    setStatus(t("linkRetryQueued"));
-    toast(t("linkRetryQueued"), "info");
+    const queuedMsg = scope === "full" ? t("linkRetrying") : t("linkRetryQueued");
+    setStatus(queuedMsg);
+    toast(queuedMsg, "info");
     if (state.linkJobPoll) clearInterval(state.linkJobPoll);
     await pollLinkJob();
     state.linkJobPoll = setInterval(pollLinkJob, 1200);
   } catch (err) {
+    state.linkRetryInFlight = false;
     toast(err.message || t("linkRetryFailed"), "error");
+  }
+}
+
+function syncLinkRetryButtons(dataStatus, summary) {
+  const failedCount = Number((summary || {}).failed_items_total || 0);
+  const idle = !state.linkRunning && !["running", "pending", "queued"].includes(String(dataStatus || ""));
+  const retryBtn = $("linkRetryBtn");
+  if (retryBtn) {
+    const canRetry = idle && dataStatus === "done" && failedCount > 0;
+    retryBtn.classList.toggle("hidden", !canRetry);
+    retryBtn.disabled = !canRetry;
+    if (canRetry) retryBtn.textContent = `${t("linkRetryJob")} (${failedCount})`;
+  }
+  const fullBtn = $("linkRetryFullBtn");
+  if (fullBtn) {
+    const canFull = idle;
+    fullBtn.classList.toggle("hidden", !canFull);
+    fullBtn.disabled = !canFull;
   }
 }
 
@@ -1239,6 +1275,7 @@ async function loadLinkRows() {
 }
 
 let _usageCache = [];
+let _retryLogCache = [];
 
 function _usageDateOf(job){ return job.created_at || (job.summary && job.summary.finished_at) || ''; }
 
@@ -1300,7 +1337,7 @@ function renderUsage(){
   set("usageMeta", `prompt: ${pt} | completion: ${ct} | total: ${ttok} | ${rows.length} job(s)`);
 
   if (!rows.length){
-    tbody.innerHTML = `<tr><td colspan="9" class="muted">${esc(t('noData'))}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" class="muted">${esc(t('noData'))}</td></tr>`;
     return;
   }
   tbody.innerHTML = rows.map(j=>{
@@ -1310,21 +1347,31 @@ function renderUsage(){
     const finished = fmtD(s.finished_at||'');
     const dateHtml = `${esc(created)}${finished ? `<div class="muted small" title="finished">→ ${esc(finished)}</div>` : ''}`;
     const rowsTxt = `${s.processed ?? 0}/${s.total_rows ?? 0} (ok ${s.ok ?? 0} / err ${s.errors ?? 0} / dup ${s.deduped ?? 0})`;
+    const failed = Number(s.failed_items_total || 0);
+    const retryCount = Number(s.retry_count || 0);
+    const lastRetry = fmtD(s.last_retry_at || '');
+    const retryCell = `${failed ? `<span class="pill" style="font-size:11px;padding:2px 6px">${failed}</span>` : '0'} / ${retryCount}${lastRetry ? `<div class="muted small" title="last retry">↻ ${esc(lastRetry)}</div>` : ''}`;
     const aiTxt = `${s.ai_requests ?? 0} / ${s.ai_rows ?? 0} / ${s.ai_batch_size ?? '-'}`;
     const tokTxt = `${s.prompt_tokens ?? 0} / ${s.completion_tokens ?? 0} / ${s.total_tokens ?? 0}`;
     const costTxt = `$${Number(s.estimated_cost_usd||0).toFixed(6)}`;
     const hasOut = !!s.output_xlsx;
+    const isIdle = !["running", "pending", "queued"].includes(String(j.status || ""));
+    const canRetryMissing = isIdle && j.status === "done" && failed > 0;
+    const canRetryFull = isIdle;
     return `<tr>
       <td>#${j.id}</td>
       <td style="white-space:nowrap">${dateHtml}</td>
       <td title="${esc(j.input_name||'')}">${esc((j.input_name||'').slice(0,42))}</td>
       <td>${esc(j.status||'')}</td>
+      <td style="white-space:nowrap">${retryCell}</td>
       <td>${esc(rowsTxt)}</td>
       <td>${esc(aiTxt)}</td>
       <td>${esc(tokTxt)}</td>
       <td>${esc(costTxt)}</td>
       <td style="white-space:nowrap">
         <button class="btn-secondary small" data-uj="open" data-id="${j.id}">${esc(t('open'))}</button>
+        ${canRetryMissing ? `<button class="btn-secondary small" data-uj="retry" data-id="${j.id}">${esc(t('linkRetryJob'))}</button>` : ''}
+        ${canRetryFull ? `<button class="btn-secondary small" data-uj="full" data-id="${j.id}">${esc(t('linkRetryFull'))}</button>` : ''}
         <button class="btn-secondary small" data-uj="excel" data-id="${j.id}" ${hasOut?'':'disabled'}>Excel</button>
         <button class="btn-secondary small" data-uj="images" data-id="${j.id}">ZIP</button>
         <button class="btn-secondary small" data-uj="log" data-id="${j.id}">Log</button>
@@ -1333,17 +1380,112 @@ function renderUsage(){
   }).join('');
 }
 
+function _retryScopeLabel(scope) {
+  const map = { job: "usageRetryScopeJob", row: "usageRetryScopeRow", full: "usageRetryScopeFull" };
+  return t(map[scope] || scope);
+}
+
+function renderRetryLog() {
+  const tbody = $("usageRetryTbody"); if (!tbody) return;
+  const fmtD = (v)=> (v||'').replace('T',' ').replace('Z','').slice(0,19);
+  const meta = $("usageRetryMeta");
+  if (meta) meta.textContent = _retryLogCache.length ? `${t('usageRetryLogHint')} (${_retryLogCache.length})` : t('usageRetryLogHint');
+  if (!_retryLogCache.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="muted">${esc(t('noData'))}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = _retryLogCache.map(e => {
+    const scope = esc(e.scope || 'job');
+    const rowTxt = e.row_index != null ? `#${esc(e.row_index)}` : '-';
+    const jobInfo = e.job || {};
+    const jobLabel = `#${esc(e.job_id)}${jobInfo.input_name ? ` <span class="muted small">${esc(String(jobInfo.input_name).slice(0, 28))}</span>` : ''}`;
+    const statusTxt = e.status === 'queued' || e.status === 'running' ? t('usageRetryRunning') : esc(e.status || '');
+    const dateTxt = `${esc(fmtD(e.requested_at))}${e.finished_at ? `<div class="muted small">→ ${esc(fmtD(e.finished_at))}</div>` : ''}`;
+    const failTxt = `${e.failures_before ?? 0} → ${e.failures_after ?? 0}`;
+    const extra = [`${t('usageRowsCol')}: ${e.retried_rows ?? 0}`];
+    if (e.ai_calls) extra.push(`AI: ${e.ai_calls}`);
+    if (e.total_tokens) extra.push(`tokens: ${e.total_tokens}`);
+    return `<tr>
+      <td>${esc(e.id)}</td>
+      <td>${jobLabel}</td>
+      <td style="white-space:nowrap">${dateTxt}</td>
+      <td>${esc(_retryScopeLabel(e.scope || 'job'))}</td>
+      <td>${rowTxt}</td>
+      <td title="${esc(e.error || '')}">${statusTxt}${e.error ? `<div class="muted small">${esc(String(e.error).slice(0, 50))}</div>` : ''}</td>
+      <td style="white-space:nowrap">${esc(failTxt)}<div class="muted small">${esc(extra.join(' | '))}</div></td>
+      <td style="white-space:nowrap">
+        <button class="btn-secondary small" data-rj="${e.job_id}">${esc(t('usageRetryOpen'))}</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function openUsageJob(id) {
+  let job = null;
+  try {
+    const res = await fetch(`/api/link-jobs/${id}`);
+    if (res.ok) job = await res.json();
+  } catch {}
+  const summary = (job && job.summary) || {};
+  if (summary.job_type === "website") {
+    state.activeJobKind = "website";
+    if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
+    state.webRetryInFlight = false;
+    state.webRunning = false;
+    state.webJobId = id;
+    state.webRowsOffset = 0;
+    state.webRowsLimit = state.webRowsLimit || 20;
+    try { localStorage.setItem('muraqib_web_job_id', String(id)); } catch {}
+    if ($("webUrl") && !$("webUrl").value && summary.site_url) $("webUrl").value = summary.site_url;
+    state.webRunning = ["running", "pending", "queued"].includes(String((job && job.status) || ""));
+    showPage('website-import');
+    await pollWebJob().catch(()=>{});
+    await loadWebRows().catch(()=>{});
+    if (state.webRunning && !state.webJobPoll) state.webJobPoll = setInterval(pollWebJob, 1500);
+    return;
+  }
+  state.activeJobKind = "link";
+  if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+  state.linkRetryInFlight = false;
+  state.linkRunning = false;
+  state.linkJobId = id;
+  try { localStorage.setItem('muraqib_link_job_id', String(id)); } catch {}
+  showPage('link-import');
+  await pollLinkJob().catch(()=>{});
+  await loadLinkRows().catch(()=>{});
+}
+
+async function loadRetryLog() {
+  try {
+    const res = await fetch('/api/link-retries?limit=200');
+    if (!res.ok) return;
+    const data = await res.json().catch(()=>({}));
+    _retryLogCache = data.events || [];
+    renderRetryLog();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
 async function loadUsage(){
   try {
-    const res = await fetch('/api/link-jobs?limit=1000');
+    const [res, retryRes] = await Promise.all([
+      fetch('/api/link-jobs?limit=1000'),
+      fetch('/api/link-retries?limit=200').catch(() => null),
+    ]);
     const data = await res.json().catch(()=>({}));
     if (!res.ok) throw new Error(data.detail || 'Failed to load jobs');
     _usageCache = data.jobs || [];
     renderUsage();
+    if (retryRes && retryRes.ok) {
+      const rd = await retryRes.json().catch(()=>({}));
+      _retryLogCache = rd.events || [];
+    }
+    renderRetryLog();
   } catch (e) {
     console.error(e);
     const tbody = $("usageTbody");
-    if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="muted">${esc(e.message || 'Failed')}</td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="10" class="muted">${esc(e.message || 'Failed')}</td></tr>`;
   }
 }
 
@@ -1358,11 +1500,18 @@ function bindUsageActions(){
       const action = btn.dataset.uj;
       if (!id) return;
       if (action === 'open') {
-        state.linkJobId = id;
-        localStorage.setItem('muraqib_link_job_id', String(id));
-        showPage('link-import');
-        await loadLinkRows().catch(()=>{});
-        await pollLinkJob().catch(()=>{});
+        await openUsageJob(id);
+        return;
+      }
+      if (action === 'retry' || action === 'full') {
+        await openUsageJob(id);
+        state.linkRunning = false;
+        state.webRunning = false;
+        if (state.activeJobKind === 'website') {
+          await retryWebJob(action === 'full' ? 'full' : 'job', null);
+        } else {
+          await retryLinkJob(action === 'full' ? 'full' : 'job', null);
+        }
         return;
       }
       if (action === 'excel' || action === 'images' || action === 'log') {
@@ -1370,7 +1519,19 @@ function bindUsageActions(){
       }
     });
   }
+  const rtbody = $("usageRetryTbody");
+  if (rtbody && !rtbody.dataset.bound) {
+    rtbody.dataset.bound = '1';
+    rtbody.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-rj]');
+      if (!btn) return;
+      const id = Number(btn.dataset.rj);
+      if (!id) return;
+      await openUsageJob(id);
+    });
+  }
   $("usageRefreshBtn")?.addEventListener('click', () => loadUsage());
+  $("usageRetryRefreshBtn")?.addEventListener('click', () => loadRetryLog());
   $("usageApplyBtn")?.addEventListener('click', () => renderUsage());
   $("usageResetBtn")?.addEventListener('click', () => {
     if ($("usageRange")) $("usageRange").value = 'all';
@@ -1397,12 +1558,17 @@ async function pollLinkJob() {
     const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (data.status === "done" ? 100 : 0);
     const phase = summary.phase;
     const retrying = data.status === "running" && String(phase || "").startsWith("retry");
+    const retryTotal = Number(summary.retry_total || 0);
+    const retryDone = Number(summary.retry_processed || 0);
+    const retryPct = retryTotal > 0 ? Math.min(99, Math.round((retryDone / retryTotal) * 100)) : 0;
     const procLabel = retrying
-      ? `${t("linkRetrying")} (${summary.last_retry_rows ?? 0})`
+      ? (retryTotal > 0
+        ? `${t("linkRetrying")} (${retryDone}/${retryTotal})`
+        : t("linkRetrying"))
       : ((total > 0)
         ? `Processing: ${pct}% (${processed}/${total})`
         : ((phase === 'parsing' || phase === 'uploaded' || phase === 'queued_parse') ? 'Processing: preparing file...' : `Processing: ${pct}% (${processed}/${total || '?'})`));
-    setLinkProcessProgress(retrying ? 50 : pct, procLabel);
+    setLinkProcessProgress(retrying ? retryPct : pct, procLabel);
     $("linkJobStatus").textContent = `Job #${data.id} - ${data.status} (${processed}/${total})`;
 
     const parts = [`ok: ${summary.ok ?? 0}`, `errors: ${summary.errors ?? 0}`];
@@ -1416,14 +1582,7 @@ async function pollLinkJob() {
     if (summary.failed_items_total != null) parts.push(`${t("linkFailedItems")}: ${summary.failed_items_total}`);
     if (summary.retry_count) parts.push(`retries: ${summary.retry_count}`);
 
-    const retryBtn = $("linkRetryBtn");
-    if (retryBtn) {
-      const failedCount = Number(summary.failed_items_total || 0);
-      const canRetry = !state.linkRunning && data.status !== "running" && data.status !== "pending" && data.status !== "queued" && failedCount > 0;
-      retryBtn.classList.toggle("hidden", !canRetry);
-      retryBtn.disabled = !canRetry;
-      if (canRetry) retryBtn.textContent = `${t("linkRetryJob")} (${failedCount})`;
-    }
+    syncLinkRetryButtons(data.status, summary);
 
     // ETA from the observed throughput of this job.
     let eta = "";
@@ -1467,20 +1626,14 @@ async function pollLinkJob() {
         setStatus("Link import done.");
         toast("Link import done", "success");
       }
-      const retryBtnDone = $("linkRetryBtn");
-      if (retryBtnDone) {
-        const fcDone = Number(summary.failed_items_total || 0);
-        const showDone = data.status === "done" && fcDone > 0;
-        retryBtnDone.classList.toggle("hidden", !showDone);
-        retryBtnDone.disabled = !showDone;
-        if (showDone) retryBtnDone.textContent = `${t("linkRetryJob")} (${fcDone})`;
-      }
+      syncLinkRetryButtons(data.status, summary);
     } else if (data.status === "error") {
       if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
       state.linkRetryInFlight = false;
       setLinkRunning(false);
       $("linkJobMeta").textContent = `error: ${summary.error || 'unknown'}`;
       setStatus(t("statusError"));
+      syncLinkRetryButtons("error", summary);
     }
   } catch (err) {
     console.warn(err);
@@ -1503,6 +1656,467 @@ async function cancelLinkJob() {
     toast(err.message || "Cancel failed", "error");
     if (btn) btn.disabled = false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Website Import
+// ---------------------------------------------------------------------------
+
+function setWebRunning(on, allowCancel = true) {
+  state.webRunning = !!on;
+  const start = $("webStartBtn");
+  const discover = $("webDiscoverBtn");
+  const cancel = $("webCancelBtn");
+  if (start) start.disabled = !!on;
+  if (discover) discover.disabled = !!on || state.webDiscovering;
+  if (cancel) {
+    cancel.classList.toggle("hidden", !(on && allowCancel));
+    cancel.disabled = false;
+  }
+}
+
+function setWebProcessProgress(pct, label) {
+  const bar = $("webJobBar");
+  const txt = $("webProcessLabel");
+  if (bar) bar.style.width = Math.max(0, Math.min(100, pct)) + "%";
+  if (txt) txt.textContent = label || `Processing: ${Math.round(pct)}%`;
+}
+
+function setWebOutputButtons(show) {
+  ["webExportBtn", "webImagesBtn", "webLogBtn"].forEach((id) => {
+    const el = $(id);
+    if (el) el.classList.toggle("hidden", !show);
+  });
+}
+
+function syncWebRetryButtons(dataStatus, summary) {
+  const failedCount = Number((summary || {}).failed_items_total || 0);
+  const idle = !state.webRunning && !["running", "pending", "queued"].includes(String(dataStatus || ""));
+  const retryBtn = $("webRetryBtn");
+  if (retryBtn) {
+    const canRetry = idle && dataStatus === "done" && failedCount > 0 && !!state.webJobId;
+    retryBtn.classList.toggle("hidden", !canRetry);
+    retryBtn.disabled = !canRetry;
+    if (canRetry) retryBtn.textContent = `${t("linkRetryJob")} (${failedCount})`;
+  }
+  const fullBtn = $("webRetryFullBtn");
+  if (fullBtn) {
+    const canFull = idle && !!state.webJobId;
+    fullBtn.classList.toggle("hidden", !canFull);
+    fullBtn.disabled = !canFull;
+  }
+}
+
+function updateWebSelectAllState() {
+  const sa = $("webSelectAll");
+  if (!sa) return;
+  const total = Array.isArray(state.webPreview && state.webPreview.products) ? state.webPreview.products.length : 0;
+  const picked = state.webPreviewSelected ? state.webPreviewSelected.size : 0;
+  sa.checked = total > 0 && picked === total;
+  sa.indeterminate = picked > 0 && picked < total;
+}
+
+function renderWebPreview() {
+  const data = state.webPreview;
+  const card = $("webPreviewCard");
+  const body = $("webPreviewBody");
+  if (!data || !card || !body) return;
+  card.classList.remove("hidden");
+  const products = Array.isArray(data.products) ? data.products : [];
+  const meta = $("webPreviewMeta");
+  if (meta) {
+    const bits = [
+      `${t("websitePlatform")}: ${data.platform || "-"}`,
+      `${t("websiteDiscoveredTotal")}: ${data.total ?? products.length}`,
+      `${t("websiteCurrency")}: ${data.currency || "-"}`,
+      `${data.duration_ms ?? 0}ms`,
+    ];
+    if (Array.isArray(data.sources) && data.sources.length) bits.push(`${t("websiteSources")}: ${data.sources.join(", ")}`);
+    if (data.truncated) bits.push(`displayed ${products.length}`);
+    meta.textContent = bits.join(" · ");
+  }
+  const warn = $("webPreviewWarnings");
+  if (warn) {
+    const parts = [];
+    if (Array.isArray(data.warnings) && data.warnings.length) parts.push(data.warnings.join(" · "));
+    warn.textContent = parts.join(" · ");
+  }
+  if (!products.length) {
+    body.innerHTML = `<tr><td colspan="5" class="empty">${esc(t("websiteNoProducts"))}</td></tr>`;
+    updateWebSelectAllState();
+    return;
+  }
+  body.innerHTML = products.map((p, i) => {
+    const checked = state.webPreviewSelected && state.webPreviewSelected.has(i) ? "checked" : "";
+    const img = p.image
+      ? `<img src="${esc(p.image)}" alt="" style="width:44px;height:44px;object-fit:cover;border-radius:6px;border:1px solid #ddd;background:#f7f7f7" loading="lazy" onerror="this.style.display='none'" />`
+      : `<span class="muted small">-</span>`;
+    const url = String(p.url || "");
+    const name = p.name || url;
+    const price = p.price != null ? `${esc(p.price)} ${esc(p.currency || data.currency || "")}` : '<span class="muted">-</span>';
+    return `<tr>
+      <td><input type="checkbox" data-web-idx="${i}" ${checked} /></td>
+      <td>${img}</td>
+      <td style="max-width:320px;white-space:normal" title="${esc(name)}">${esc(name)}</td>
+      <td style="white-space:nowrap">${price}</td>
+      <td style="max-width:360px;white-space:normal"><a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a></td>
+    </tr>`;
+  }).join("");
+  updateWebSelectAllState();
+}
+
+async function discoverWebsite() {
+  if (state.webDiscovering || state.webRunning) return;
+  const urlEl = $("webUrl");
+  const url = String((urlEl && urlEl.value) || "").trim();
+  if (!url) { toast(t("websiteUrlRequired"), "error"); return; }
+  state.webDiscovering = true;
+  const btn = $("webDiscoverBtn");
+  if (btn) { btn.disabled = true; btn.textContent = t("websiteDiscovering"); }
+  setStatus(t("websiteDiscovering"));
+  try {
+    const limit = Math.max(0, Number(($("webLimit") && $("webLimit").value) || 0) || 0);
+    const res = await fetch("/api/website-import/discover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, limit }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("statusError"));
+    state.webPreview = data;
+    state.webPreviewInput = url;
+    const prods = Array.isArray(data.products) ? data.products : [];
+    state.webPreviewSelected = new Set(prods.map((_, i) => i));
+    renderWebPreview();
+    if (!prods.length) {
+      toast(t("websiteNoProducts"), "error");
+    } else {
+      const msg = `${t("websitePreviewTitle")}: ${data.total ?? prods.length} (${data.platform || "generic"})`;
+      setStatus(msg);
+      toast(msg, "success");
+    }
+  } catch (err) {
+    toast(err.message || t("statusError"), "error");
+    setStatus(t("statusError"));
+  } finally {
+    state.webDiscovering = false;
+    if (btn) { btn.disabled = state.webRunning; btn.textContent = t("websiteDiscoverBtn"); }
+  }
+}
+
+async function startWebsiteJob() {
+  if (state.webRunning) return;
+  const url = String(($("webUrl") && $("webUrl").value) || "").trim();
+  const limit = Math.max(0, Number(($("webLimit") && $("webLimit").value) || 0) || 0);
+  const useAi = !!($("webUseAi") && $("webUseAi").checked);
+  const preview = state.webPreview;
+  const samePreview = !!(preview && state.webPreviewInput && state.webPreviewInput === url);
+  let selectedProducts = [];
+  let previewPlatform = null;
+  if (samePreview && Array.isArray(preview.products) && preview.products.length) {
+    selectedProducts = preview.products.filter((_, i) => state.webPreviewSelected.has(i));
+    previewPlatform = preview.platform || null;
+  }
+  if (!url && !selectedProducts.length) { toast(t("websiteUrlRequired"), "error"); return; }
+  if (samePreview && preview.products && preview.products.length && !selectedProducts.length) {
+    toast(t("websiteSelectOne"), "error");
+    return;
+  }
+  if (useAi && !(await aiProviderReady())) toast(t("aiNotConfigured"), "error");
+  state.webRunning = true;
+  state.webRetryInFlight = false;
+  setWebRunning(true, false);
+  setWebProcessProgress(0, "Processing: 0%");
+  $("webJobMeta").textContent = "";
+  $("webJobStatus").textContent = "";
+  setWebOutputButtons(false);
+  if ($("webRetryBtn")) $("webRetryBtn").classList.add("hidden");
+  if ($("webRetryFullBtn")) $("webRetryFullBtn").classList.add("hidden");
+  try {
+    const payload = { url, limit, use_ai: useAi };
+    if (selectedProducts.length) {
+      payload.products = selectedProducts;
+      payload.platform = previewPlatform;
+    }
+    const res = await fetch("/api/website-import/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("statusError"));
+    state.webJobId = data.job_id;
+    try { localStorage.setItem("muraqib_web_job_id", String(data.job_id)); } catch {}
+    state.webRowsOffset = 0;
+    state.webRowsLimit = 20;
+    state.webRowsTotal = 0;
+    state._webRowsLastFetch = 0;
+    const body = $("webRowsBody");
+    if (body) body.innerHTML = `<tr><td colspan="11" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
+    $("webJobStatus").textContent = `Job #${data.job_id} queued`;
+    $("webJobMeta").textContent = `${t("websiteDiscoveredTotal")}: ${data.discovered_total ?? data.total_rows ?? "?"} | ${t("websitePlatform")}: ${data.platform || "-"} | ai=${useAi ? "on" : "off"}`;
+    setStatus(t("websiteStarted"));
+    toast(t("websiteStarted"), "info");
+    if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
+    await pollWebJob();
+    if (state.webRunning && !state.webJobPoll) state.webJobPoll = setInterval(pollWebJob, 1500);
+  } catch (err) {
+    state.webRunning = false;
+    setWebRunning(false);
+    toast(err.message || t("statusError"), "error");
+    setStatus(t("statusError"));
+  }
+}
+
+function webRowFailuresCell(r) {
+  return renderRowFailures(r, state.webRunning);
+}
+
+async function loadWebRows() {
+  if (!state.webJobId) return;
+  state._webRowsLastFetch = Date.now();
+  const offset = state.webRowsOffset || 0;
+  const limit = state.webRowsLimit || 20;
+  let res, data;
+  try {
+    res = await fetch(`/api/link-jobs/${state.webJobId}/rows?offset=${offset}&limit=${limit}`);
+    data = await res.json().catch(() => ({}));
+  } catch (e) {
+    const body = $("webRowsBody");
+    if (body) body.innerHTML = `<tr><td colspan="11" class="empty">Failed to load rows (is server running?)</td></tr>`;
+    return;
+  }
+  if (!res.ok) {
+    const body = $("webRowsBody");
+    if (body) body.innerHTML = `<tr><td colspan="11" class="empty">${esc(data.detail || "Failed to load rows")}</td></tr>`;
+    return;
+  }
+  const allRows = data.rows || [];
+  const total = Number(data.total != null ? data.total : allRows.length);
+  const rows = (data.total != null) ? allRows : allRows.slice(offset, offset + limit);
+  state.webRowsTotal = total;
+  const body = $("webRowsBody");
+  if (!body) return;
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="11" class="empty">${esc(t("noData"))}</td></tr>`;
+  } else {
+    body.innerHTML = rows.map((r) => {
+      let imgUrl = r.image_url || "";
+      if (!imgUrl && Array.isArray(r.downloaded_images) && r.downloaded_images.length) {
+        const first = r.downloaded_images[0];
+        const name = (first && typeof first === "object") ? (first.name || (first.path || "").split(/[\\/]/).pop()) : String(first || "").split(/[\\/]/).pop();
+        if (name) imgUrl = `/api/link-jobs/${state.webJobId}/image?name=${encodeURIComponent(name)}`;
+      }
+      const img = imgUrl
+        ? `<img src="${esc(imgUrl)}" alt="" style="width:48px;height:48px;object-fit:cover;border-radius:6px;border:1px solid #ddd;background:#f7f7f7" loading="lazy" onerror="this.style.display='none'" />`
+        : `<span class="muted small">-</span>`;
+      const url = String(r.source_url || "");
+      const urlCell = url
+        ? `<a href="${esc(url)}" target="_blank" rel="noopener" title="${esc(url)}" style="display:inline-block;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle">${esc(url.replace(/^https?:\/\/(www\.)?/i, ""))}</a>`
+        : `<span class="muted">-</span>`;
+      const nameAr = esc(r.name_ar || "");
+      const nameEn = esc(r.name_en || "");
+      const descAr = esc((r.desc_ar || "").slice(0, 140));
+      const descEn = esc((r.desc_en || "").slice(0, 140));
+      const status = esc(r.status || "");
+      const sku = esc(r.sku || "");
+      const failuresCell = webRowFailuresCell(r);
+      return `<tr>
+        <td>${img}</td>
+        <td>${sku}</td>
+        <td>${urlCell}</td>
+        <td title="${nameAr}">${nameAr || '<span class="muted">-</span>'}</td>
+        <td title="${nameEn}">${nameEn || '<span class="muted">-</span>'}</td>
+        <td title="${esc(r.desc_ar || "")}" style="max-width:240px;white-space:normal">${descAr || '<span class="muted">-</span>'}</td>
+        <td title="${esc(r.desc_en || "")}" style="max-width:240px;white-space:normal">${descEn || '<span class="muted">-</span>'}</td>
+        <td>${r.price != null ? esc(r.price) : '<span class="muted">-</span>'}</td>
+        <td>${r.page_price != null ? esc(r.page_price) : '<span class="muted">-</span>'}</td>
+        <td>${status}</td>
+        <td style="min-width:150px">${failuresCell}</td>
+      </tr>`;
+    }).join("");
+  }
+  const meta = $("webRowsMeta");
+  const pageInfo = $("webPageInfo");
+  const from = total ? offset + 1 : 0;
+  const to = Math.min(offset + rows.length, total);
+  if (meta) meta.textContent = total ? `${from}-${to} / ${total}` : "";
+  if (pageInfo) pageInfo.textContent = total ? `${Math.floor(offset / limit) + 1} / ${Math.max(1, Math.ceil(total / limit))}` : "";
+  const prev = $("webPrevBtn"); const next = $("webNextBtn");
+  if (prev) prev.disabled = offset <= 0;
+  if (next) next.disabled = (offset + limit) >= total;
+}
+
+async function pollWebJob() {
+  if (!state.webJobId) return;
+  try {
+    const res = await fetch(`/api/link-jobs/${state.webJobId}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Failed to load website job");
+    const summary = data.summary || {};
+    const status = String(data.status || "");
+    const isActive = ["running", "pending", "queued"].includes(status);
+    const phase = summary.phase;
+    const retrying = status === "running" && String(phase || "").startsWith("retry");
+    if (isActive) setWebRunning(true, !retrying);
+    const total = Number(summary.total_rows || data.row_count || 0);
+    const processed = Number(summary.processed || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (status === "done" ? 100 : 0);
+    const retryTotal = Number(summary.retry_total || 0);
+    const retryDone = Number(summary.retry_processed || 0);
+    const retryPct = retryTotal > 0 ? Math.min(99, Math.round((retryDone / retryTotal) * 100)) : 0;
+    const procLabel = retrying
+      ? (retryTotal > 0
+        ? `${t("linkRetrying")} (${retryDone}/${retryTotal})`
+        : t("linkRetrying"))
+      : ((total > 0)
+        ? `Processing: ${pct}% (${processed}/${total})`
+        : ((phase === "parsing" || phase === "uploaded" || phase === "queued_parse") ? "Processing: preparing file..." : `Processing: ${pct}% (${processed}/${total || "?"})`));
+    setWebProcessProgress(retrying ? retryPct : pct, procLabel);
+    $("webJobStatus").textContent = `Job #${data.id} - ${status} (${processed}/${total})`;
+
+    const parts = [];
+    if (summary.site_url) parts.push(summary.site_url);
+    if (summary.platform) parts.push(`${t("websitePlatform")}: ${summary.platform}`);
+    parts.push(`ok: ${summary.ok ?? 0}`, `errors: ${summary.errors ?? 0}`);
+    if (summary.avg_ms) parts.push(`avg ${Math.round(summary.avg_ms)}ms/row`);
+    if (summary.deduped) parts.push(`dedup: ${summary.deduped}`);
+    if (summary.ai_requests) parts.push(`AI req: ${summary.ai_requests}`);
+    if (summary.total_tokens) parts.push(`tokens: ${summary.total_tokens}`);
+    if (summary.output_xlsx) parts.push("Excel ready");
+    if (summary.failed_items_total != null) parts.push(`${t("linkFailedItems")}: ${summary.failed_items_total}`);
+    if (summary.retry_count) parts.push(`retries: ${summary.retry_count}`);
+    $("webJobMeta").textContent = parts.join(" | ");
+
+    syncWebRetryButtons(status, summary);
+
+    if (!state._webRowsLastFetch || (Date.now() - state._webRowsLastFetch) > 2000 || status === "done" || status === "cancelled" || status === "error") {
+      loadWebRows().catch(() => {});
+    }
+
+    const hasOutput = !!state.webJobId && (processed > 0 || status === "done" || status === "cancelled");
+    setWebOutputButtons(hasOutput);
+
+    if (isActive && !state.webJobPoll) {
+      state.webJobPoll = setInterval(pollWebJob, 1500);
+    }
+
+    if (status === "done" || status === "cancelled") {
+      if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
+      setWebRunning(false);
+      setWebProcessProgress(100, `Processing: 100% (${processed}/${total || processed})`);
+      loadWebRows().catch(() => {});
+      setWebOutputButtons(true);
+      if (status === "cancelled") {
+        setStatus(t("linkCancelled"));
+        toast(t("linkCancelled"), "info");
+      } else if (state.webRetryInFlight) {
+        state.webRetryInFlight = false;
+        setStatus(t("linkRetryDone"));
+        toast(t("linkRetryDone"), "success");
+      } else {
+        setStatus(t("websiteDone"));
+        toast(t("websiteDone"), "success");
+      }
+      syncWebRetryButtons(status, summary);
+    } else if (status === "error") {
+      if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
+      state.webRetryInFlight = false;
+      setWebRunning(false);
+      $("webJobMeta").textContent = `error: ${summary.error || "unknown"}`;
+      setStatus(t("statusError"));
+      syncWebRetryButtons("error", summary);
+    }
+  } catch (err) {
+    console.warn(err);
+  }
+}
+
+async function retryWebJob(scope = "job", rowIndex = null) {
+  if (!state.webJobId || state.webRunning) return;
+  if (scope === "full" && !window.confirm(t("linkRetryFullConfirm"))) return;
+  const url = scope === "full"
+    ? `/api/link-jobs/${state.webJobId}/retry-full`
+    : (scope === "row"
+      ? `/api/link-jobs/${state.webJobId}/rows/${encodeURIComponent(rowIndex)}/retry`
+      : `/api/link-jobs/${state.webJobId}/retry`);
+  try {
+    const res = await fetch(url, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("linkRetryFailed"));
+    state.webRetryInFlight = true;
+    setWebRunning(true, false);
+    const queuedMsg = scope === "full" ? t("linkRetrying") : t("linkRetryQueued");
+    setStatus(queuedMsg);
+    toast(queuedMsg, "info");
+    if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
+    await pollWebJob();
+    if (state.webRunning && !state.webJobPoll) state.webJobPoll = setInterval(pollWebJob, 1200);
+  } catch (err) {
+    state.webRetryInFlight = false;
+    toast(err.message || t("linkRetryFailed"), "error");
+  }
+}
+
+async function cancelWebsiteJob() {
+  if (!state.webJobId) return;
+  const btn = $("webCancelBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/link-jobs/${state.webJobId}/cancel`, { method: "POST" });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || "Cancel failed");
+    }
+    $("webJobStatus").textContent = t("linkCancelling");
+    setStatus(t("linkCancelling"));
+  } catch (err) {
+    toast(err.message || "Cancel failed", "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
+function bindWebsiteActions() {
+  const on = (id, evt, fn) => { const el = $(id); if (el) el.addEventListener(evt, fn); };
+  on("webDiscoverBtn", "click", discoverWebsite);
+  on("webStartBtn", "click", startWebsiteJob);
+  on("webCancelBtn", "click", cancelWebsiteJob);
+  on("webExportBtn", "click", () => downloadLinkJobFile("excel", state.webJobId));
+  on("webImagesBtn", "click", () => downloadLinkJobFile("images", state.webJobId));
+  on("webLogBtn", "click", () => downloadLinkJobFile("log", state.webJobId));
+  on("webRetryBtn", "click", () => retryWebJob("job", null));
+  on("webRetryFullBtn", "click", () => retryWebJob("full", null));
+  on("webSelectAll", "change", (e) => {
+    const prods = (state.webPreview && state.webPreview.products) || [];
+    state.webPreviewSelected = new Set(e.target.checked ? prods.map((_, i) => i) : []);
+    renderWebPreview();
+  });
+  on("webPreviewBody", "change", (e) => {
+    const cb = e.target.closest("input[data-web-idx]");
+    if (!cb) return;
+    const idx = Number(cb.dataset.webIdx);
+    if (!Number.isFinite(idx)) return;
+    if (cb.checked) state.webPreviewSelected.add(idx);
+    else state.webPreviewSelected.delete(idx);
+    updateWebSelectAllState();
+  });
+  on("webRowsBody", "click", (e) => {
+    const btn = e.target.closest("button[data-retry-row]");
+    if (!btn || btn.disabled) return;
+    const ri = Number(btn.dataset.retryRow);
+    if (!Number.isFinite(ri)) return;
+    retryWebJob("row", ri);
+  });
+  on("webPrevBtn", "click", () => {
+    state.webRowsOffset = Math.max(0, (state.webRowsOffset || 0) - (state.webRowsLimit || 20));
+    loadWebRows().catch(() => {});
+  });
+  on("webNextBtn", "click", () => {
+    const total = state.webRowsTotal || 0;
+    const lim = state.webRowsLimit || 20;
+    const next = (state.webRowsOffset || 0) + lim;
+    if (next < total) { state.webRowsOffset = next; loadWebRows().catch(() => {}); }
+  });
 }
 
 function wire() {
@@ -1540,6 +2154,8 @@ function wire() {
   if (linkCancelBtn) linkCancelBtn.addEventListener("click", cancelLinkJob);
   const linkRetryBtn = $("linkRetryBtn");
   if (linkRetryBtn) linkRetryBtn.addEventListener("click", () => retryLinkJob("job", null));
+  const linkRetryFullBtn = $("linkRetryFullBtn");
+  if (linkRetryFullBtn) linkRetryFullBtn.addEventListener("click", () => retryLinkJob("full", null));
   const linkRowsBodyEl = $("linkRowsBody");
   if (linkRowsBodyEl) linkRowsBodyEl.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-retry-row]");
@@ -1617,6 +2233,7 @@ function wire() {
   const cu = $("createUserForm"); if (cu) cu.addEventListener("submit", submitCreateUser);
   const ru = $("refreshUsersBtn"); if (ru) ru.addEventListener("click", () => loadUsers().catch(()=>{}));
   bindUsageActions();
+  bindWebsiteActions();
 }
 
 async function bootAfterAuth() {
@@ -1624,6 +2241,7 @@ async function bootAfterAuth() {
   populateMissedTypes();
   applyRoleUi();
   try { const saved = Number(localStorage.getItem('muraqib_link_job_id') || 0); if (saved > 0) state.linkJobId = saved; } catch {}
+  try { const savedW = Number(localStorage.getItem('muraqib_web_job_id') || 0); if (savedW > 0) state.webJobId = savedW; } catch {}
   const initialPage = (location.hash || '').replace('#','');
   if (initialPage && document.getElementById('page-' + initialPage)) showPage(initialPage);
   loadRecent().catch(() => {});

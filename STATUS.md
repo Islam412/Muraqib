@@ -6,7 +6,7 @@
 > «سجل التغييرات» بالتاريخ والملفات المتأثرة، ويُحدَّث قسم «اللي فاضل».
 > لا تبدأ خطوة جديدة قبل تحديث الحالة بعد الخطوة السابقة.
 
-آخر تحديث: 2026-12-27 (retry للنواقص — باك-إند + API + UI + اختبارات)
+آخر تحديث: 2026-12-27 (Website Import: اكتشاف واستيراد من أي موقع بدون AI — تم + UI + اختبارات)
 
 ---
 
@@ -51,7 +51,7 @@
 ---
 
 ## التحقق الحالي (Verification)
-- `pytest -q` → **81 passed, 1 skipped, 1 failed مسبقًا** (`test_scabali_end_to_end`) (آخر تشغيل 2026-12-27، بعد اختبارات retry الجديدة).
+- `pytest -q` → **95 passed, 1 skipped, 1 failed مسبقًا** (`test_scabali_end_to_end`) (آخر تشغيل 2026-12-27، بعد إضافة 11 اختبار Website Import في `tests/test_website_import.py`).
 - Link Import smoke (5 صفوف، `use_ai=false`، عبر سيرفر 8010): **5/5 ok في 12.35s**،
   `extraction_source=noon_api`، 5 صور/صف، أسماء AR/EN + وصف AR/EN كامل،
   `ai_provider=None` (صفر نداءات DeepSeek).
@@ -115,6 +115,32 @@
    - **اختبارات:** `tests/test_link_retry.py` (7 اختبارات) + `pytest -q` →
      81 passed, 1 skipped, 1 failed مسبقًا (`test_scabali_end_to_end`) + `node --check`
      ناجح لـ app.js/i18n.js.
+8. **[x] منجز (طلب retry للـ job كاملة + الرجوع لأي job من السجل — 2026-12-27):**
+   - **Full retry:** `queue_link_retry(..., full=True)` + `_retry_full_link_job` +
+     `retry_link_job(..., full=True)` في `app/link_import.py` يعيدون تشغيل كل الصفوف
+     من ملف الإكسل الأصلي (بدون تعديل الأصل) مع مسح النتائج/الصور المشتقة وإعادة
+     scrape/تحميل/ترجمة/تسويق، ويحافظون على نفس `job_id`، ويجمعون التوكنز مع
+     السابق، ويحدّثون `retry_count/last_retry_*` وExcel/Log. endpoint جديد
+     `POST /api/link-jobs/{id}/retry-full` (409 أثناء التشغيل، 400 لو الأصل ناقص).
+   - **سجل retry:** جدول `link_retry_events` في `app/db.py` يسجّل كل عملية retry
+     (scope: job/row/full، الحالة، النواقص قبل/بعد، الصفوف، AI calls، التوكنز،
+     الوقت، الخطأ) مع endpoints `GET /api/link-jobs/{id}/retries` و
+     `GET /api/link-retries?limit=` (آخر العمليات مع بيانات الـ job).
+   - **UI:** زر «إعادة تشغيل الـ job كاملة» (`#linkRetryFullBtn`) بتأكيد قبل التنفيذ،
+     عمود «النواقص / المحاولات» في جدول Usage (يعرض عدد النواقص وعدد الـ retries وآخر
+     وقت)، وجدول «سجل إعادة المحاولات (Retry log)» في صفحة Usage بأزرار «فتح الـ job»
+     لكل عملية (الرجوع لأي job اتعملها retry)، وأزرار retry النواقص/الكاملة مباشرة
+     من جدول Usage، مع i18n عربي/إنجليزي.
+   - **اختبارات:** 3 اختبارات جديدة في `tests/test_link_retry.py` (full retry يعيد كل
+     الصفوف ويحدّث النتائج/السجل، endpoint full retry + إعادة فتح الـ job من السجل/API،
+     تسجيل retry للـ job والصف في السجل) → إجمالي 10 في الملف، `pytest -q` →
+     84 passed, 1 skipped, 1 failed مسبقًا + `node --check` ناجح.
+
+9. **[x] منجز (طلب Website Import — 2026-12-27):** صفحة جديدة: إدخال لينك موقع → اكتشاف كل المنتجات → سحب اسم/سعر/وصف/صور بدون AI → استيراد وتصدير Excel/صور/ZIP/retry من نفس pipeline.
+   - **باك-إند:** `app/website_import.py` (تطبيع الروابط، اكتشاف المنصة: Shopify `/products.json` مع pagination/retry، WooCommerce Store API، sitemap/robots مع فهرسة، ثم crawl HTML محدود كـ fallback؛ `discover_products` للـ preview، `create_website_job` يبني Excel وسيط بروابط المنتجات، `run_website_job` يشغّل `run_link_job` بـ `use_ai=False`، `list_website_jobs`). تحسين `link_import`: دعم عمود Currency في Excel (بدون افتراض EGP لو العمود موجود)، توسيع استخراج السعر النصي لعملات USD/EUR/GBP/ر.س/د.إ. endpoints: `POST /api/website-import/discover`، `POST /api/website-import/jobs`، `GET /api/website-import/jobs`، `POST /api/website-import/jobs/{id}/cancel`، و`/api/link-retries` بيرجع `job_type/site_url`.
+   - **UI:** صفحة «استيراد من موقع» في السايدبار: إدخال URL + حد المنتجات + خيار AI (افتراضيًا مقفول)، زر اكتشاف يعرض جدول المنتجات المكتشفة بـ checkboxes (كلها محددة + تحديد الكل)، استيراد المحدد/الكل، شريط تقدم، جدول نتائج (صورة/SKU/رابط/اسم AR-EN/وصف AR-EN/سعر/سعر الصفحة/حالة/نواقص + retry لكل صف)، أزرار تحميل Excel/صور ZIP/Log وإلغاء/retry النواقص/full retry، ورجوع لأي Website job من Usage وسجل retry تلقائيًا للصفحة الصحيحة.
+   - **اختبارات:** `tests/test_website_import.py` (11 اختبار: تطبيع/هيورستيك الروابط، Shopify pagination + 429 retry، WooCommerce Store API، sitemap index + فلترة، generic crawl + dedup، إنشاء job/Excel وسيط، اكتشاف تلقائي، أخطاء الإدخال، end-to-end بدون AI + full retry مع الحفاظ على بيانات الموقع، endpoints/قائمة الـ jobs) → 11 passed. `pytest -q` → 95 passed, 1 skipped, 1 failed مسبقًا (`test_scabali_end_to_end`) + `py_compile` + `node --check` ناجح.
+   - **حد معروف:** التحقق الحي على `fielgarage.com` / `apexscrubs.com` لم يكتمل من البيئة الحالية (fielgarage `/products.json` رجع 429 وapexscrubs غير قابل للوصول)، فالمسار متحقق باختبارات fixtures؛ التشغيل الحي يحتاج شبكة تسمح بالوصول للموقع.
 
 ### منجز — الترجمة + سحب/معالجة الصور (2026-12-08)
 - **الترجمة:** اتعملت بمكتبة **`deep-translator`** (أضيفت لـ `requirements.txt`) كطبقة
@@ -305,3 +331,15 @@
 - **2026-12-27 — باك-إند retry للنواقص (job + صف محدد) + ledger في SQLite:** إضافة جدول `link_failures` (stages: price/translation/marketing/images، status open/resolved، attempts/last_attempt_at/resolved_at) و helpers (`link_failure_upsert`, `link_failure_attempt`, `link_failure_resolve`, `link_failure_resolve_stale`, `link_failures_list`, `link_failure_counts`) في `app/db.py`. في `app/link_import.py`: `_finalize_link_row` بقى يخزّن `page_warning`/`scrape_error`، وإضافة `detect_row_failures` + `sync_link_job_failures` (kشف نواقص السعر/الترجمة/التسويق/الصور ومزامنتها مع `summary_json`) + `_save_row_progress` بيسجّل الـ ledger لكل صف (مع استبعاد المكرر dedup) + `queue_link_retry`/`retry_link_job` (retry للناقص فقط: يعيد scrape للسعر فقط، يحمّل الصور الناقصة فقط، يملأ الترجمة المجانية/AI والتسويق الناقص فقط، يحتفظ بالقيم السليمة، يزيد attempts، يحلّ resolved، يحدّث Excel الناتج، يعيد المحاولات للـ duplicates، ويحدّث ملخص الـ job). إضافة `reset_llm_circuits` في `app/providers.py` وإعادة ضبط host circuit/كاش scrape الفاشل. في `app/main.py`: `POST /api/link-jobs/{id}/retry`، `POST /api/link-jobs/{id}/rows/{row_index}/retry`، `GET /api/link-jobs/{id}/failures`، وإظهار `failures/failed_items/retryable` في `/rows`. تحقق: `tests/test_link_retry.py` (7 اختبارات: كشف النواقص، الـ ledger resolve، retry صف محدد مع الحفاظ على الصفوف السليمة، retry الـ job للترجمة/التسويق/الصور الناقصة فقط، فشل retry وزيادة attempts، endpoints/queue/409/400، وpropagation للـ dedup) → 7 passed. — الملفات: `app/db.py`, `app/link_import.py`, `app/providers.py`, `app/main.py`, `tests/test_link_retry.py`, `STATUS.md`.
 
 - **2026-12-27 — UI retry للنواقص + lazy ledger sync + تحقق كامل:** إضافة زر «إعادة محاولة النواقص» (`#linkRetryBtn`) وعداد النواقص في شريط الحالة، وعمود «النواقص» في جدول نتائج Link Import يعرض badges لكل مرحلة (سعر/ترجمة/تسويق/صور) + زر retry لكل صف معطل أثناء التشغيل، وربط `retryLinkJob()` بـ endpoints الـ retry مع polling وتحديث الحالة، وإضافة مفاتيح i18n عربي/إنجليزي. في `app/main.py`: مزامنة الـ ledger تلقائيًا (lazy) عند فتح job قديم غير مُزامن عبر `GET /api/link-jobs/{id}` و`/rows`. تحقق: `node --check` لـ `app.js` و`i18n.js` ناجح، `pytest -q` → 81 passed, 1 skipped, 1 failed مسبقًا (`test_scabali_end_to_end`). — الملفات: `app/main.py`, `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `STATUS.md`.
+
+- **2026-12-27 — Full job retry + سجل retry في Usage + الرجوع لأي job:** إضافة جدول `link_retry_events` و helpers (`link_retry_event_create/update`, `link_retry_events_list`) في `app/db.py`. في `app/link_import.py`: `queue_link_retry(..., full=True)` و`retry_link_job(..., full=True)` + `_retry_full_link_job` (إعادة تشغيل كل الصفوف من الإكسل الأصلي بعد مسح النتائج/الصور المشتقة، تجميع التوكنز، تحديث `retry_count`/`last_retry_*`، تسجيل الحدث، وتحديث Excel/Log)، وتسجيل أحداث retry للـ job/الصف كذلك، و`_clear_cancel`. في `app/main.py`: `POST /api/link-jobs/{id}/retry-full`، `GET /api/link-jobs/{id}/retries`، `GET /api/link-retries`. في الواجهة: زر «إعادة تشغيل الـ job كاملة» مع تأكيد، عمود «النواقص / المحاولات» في جدول Usage، جدول «سجل إعادة المحاولات (Retry log)» بأزرار فتح الـ job، وأزرار retry مباشرة من Usage، ومفاتيح i18n. اختبارات: 3 جديدة في `tests/test_link_retry.py` (إجمالي 10). تحقق: `node --check` ناجح + `pytest -q` → 84 passed, 1 skipped, 1 failed مسبقًا (`test_scabali_end_to_end`). — الملفات: `app/db.py`, `app/link_import.py`, `app/main.py`, `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `tests/test_link_retry.py`, `STATUS.md`.
+
+- **2026-12-27 — طلب جديد (تخطيط فقط، بدون تنفيذ كود): صفحة جديدة لإدخال لينك موقع وسحب كل المنتجات منه (اسم/سعر/وصف/صور) وتحويلها لاستيراد زي Link Import.** تم شرح الفكرة والسيناريوهات (Shopify/WooCommerce/Salla/Zid/مواقع عادية/مواقع JS/حماية Cloudflare) والمقترح المعماري (اكتشاف المنصة → جمع روابط المنتجات من API/Sitemap/تصفح الأقسام → استخراج البيانات → إعادة استخدام pipeline الموجود) وطلب أمثلة مواقع + عدد المنتجات المتوقع قبل البدء. لم يُعدَّل أي كود. — الملفات: `STATUS.md`.
+
+- **2026-12-27 — Website Import (خطوة 1 — باك-إند الاكتشاف):** إضافة `app/website_import.py`: `normalize_site_url`، اكتشاف المنصة (Shopify products.json مع pagination وretry على 429، WooCommerce Store API، sitemap/robots مع sitemap index، ثم crawl HTML محدود مع استخراج روابط JSON-LD)، `discover_products` للـ preview، `create_website_job` (Excel وسيط داخل مجلد الـ job بروابط المنتجات + بيانات أولية للاسم/السعر/العملة، بدون AI) و`run_website_job` (يشغّل نفس pipeline الاستيراد بـ `use_ai=False` تلقائيًا) و`list_website_jobs`، مع حفظ `job_type=website/site_url/platform` في summary الـ link job. تحسينات مشتركة في `link_import`: عمود `Currency` يُقرأ كـ `source_currency` ويمنع افتراض EGP افتراضيًا لو العمود موجود، وتوسيع استخراج السعر من النص ليشمل USD/EUR/GBP/د.إ/ر.س والرموز ($/€/£). تحقق: `py_compile` ناجح. — الملفات: `app/website_import.py` (جديد)، `app/link_import.py`، `STATUS.md`.
+
+- **2026-12-27 — Website Import (خطوة 2 — API):** إضافة endpoints محمية بنفس middleware: `POST /api/website-import/discover` (معاينة الاكتشاف مع `limit`/`max_products`)، `POST /api/website-import/jobs` (إنشاء job من URL أو عناصر مختارة + تشغيل خلفي)، `GET /api/website-import/jobs` (سجل jobs المواقع)، `POST /api/website-import/jobs/{id}/cancel`. الـ jobs تستخدم نفس `/api/link-jobs/{id}` و`/rows` و`/retry` و`/export`/`/images`/`/log` لأنها مخزنة في نفس الجداول مع `job_type=website`، و`/api/link-retries` بقى يرجع `job_type`/`site_url` لكل job. تحقق: `py_compile` ناجح. — الملفات: `app/main.py`، `STATUS.md`.
+
+- **2026-12-27 — Website Import (خطوة 3 — واجهة الصفحة):** إضافة تاب «استيراد من موقع» (`website-import`) وصفحة كاملة في `app/static/index.html`: إدخال الرابط والحد وخيار AI (افتراضيًا بدون)، شريط تقدم، جدول المنتجات المكتشفة مع تحديد الكل/فردي، جدول نتائج (صورة/SKU/رابط/اسم AR-EN/وصف AR-EN/سعر/سعر الصفحة/حالة/نواقص مع retry لكل صف)، أزرار Excel/ZIP/Log/Cancel/Retry missing/Retry full. في `app/static/app.js`: حالة `web*` مستقلة، `discoverWebsite`/`startWebsiteJob`/`pollWebJob`/`loadWebRows`/`retryWebJob`/`cancelWebsiteJob`، ربط فتح أي job من Usage أو سجل retry بالصفحة الصحيحة حسب `job_type`، واستعادة آخر website job من localStorage. مفاتيح i18n عربي/إنجليزي جديدة (+ `prev`/`next` الناقصين). `.env.example`: إعدادات `WEBSITE_MAX_PRODUCTS/MAX_PAGES/MAX_SITEMAPS/HTTP_TIMEOUT`. إصلاح مسار مجلد الـ job مع `_allocate_job_dir` وتصفية sitemap للمنتجات. تحقق: `node --check` لـ app.js/i18n.js ناجح. — الملفات: `app/static/index.html`, `app/static/app.js`, `app/static/i18n.js`, `app/website_import.py`, `.env.example`, `STATUS.md`.
+
+- **2026-12-27 — Website Import (خطوة 4 — اختبارات + تحقق نهائي):** إضافة `tests/test_website_import.py` بـ 11 اختبار يغطي الاكتشاف (Shopify pagination/429، WooCommerce، sitemap index، generic crawl/dedup)، إنشاء الـ job/Excel الوسيط، الـ API endpoints وقائمة jobs المواقع، وتشغيل end-to-end بدون AI مع التحقق من عدم استدعاء AI ومن سعر/عملة الصفحة والترجمة المجانية وتحديث Excel، وfull retry مع الحفاظ على `job_type=website/site_url/platform`. النتيجة: `pytest tests/test_website_import.py -q` → 11 passed، و`pytest -q` → **95 passed, 1 skipped, 1 failed مسبقًا** (`test_scabali_end_to_end`). — الملفات: `tests/test_website_import.py` (جديد)، `STATUS.md`.

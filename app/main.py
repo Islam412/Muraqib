@@ -41,7 +41,7 @@ def _patched_multipart_init(self, *args, **kwargs):
 MultiPartParser.__init__ = _patched_multipart_init
 
 from .findings import TAXONOMY
-from .db import get_conn, init_db, link_failure_counts, link_failures_list, q, q1
+from .db import get_conn, init_db, link_failure_counts, link_failures_list, link_retry_events_list, q, q1
 from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
 from .link_import import (
@@ -54,6 +54,12 @@ from .link_import import (
     retry_link_job,
     run_link_job,
     sync_link_job_failures,
+)
+from .website_import import (
+    create_website_job as create_website_import_job,
+    discover_products as discover_website_products,
+    list_website_jobs as list_website_import_jobs,
+    run_website_job,
 )
 from .auth import (
     MIN_PASSWORD_LENGTH, authenticate, create_session, delete_session, ensure_admin_seed, get_user_by_session,
@@ -785,9 +791,9 @@ def get_link_job_failures(job_id: int, status: str = "open") -> dict[str, Any]:
     return {"job_id": job_id, "counts": counts, "failures": failures}
 
 
-def _queue_retry_or_http_error(job_id: int, row_index: int | None) -> dict[str, Any]:
+def _queue_retry_or_http_error(job_id: int, row_index: int | None, full: bool = False) -> dict[str, Any]:
     try:
-        return queue_link_retry(job_id, row_index)
+        return queue_link_retry(job_id, row_index, full=full)
     except ValueError as e:
         code = str(e)
         if code in ("job_not_found", "row_not_found"):
@@ -796,6 +802,8 @@ def _queue_retry_or_http_error(job_id: int, row_index: int | None) -> dict[str, 
             raise HTTPException(409, "Link job is still running")
         if code.startswith("no_incomplete_items"):
             raise HTTPException(400, "No incomplete items to retry")
+        if code == "source_file_missing":
+            raise HTTPException(400, "Original uploaded Excel file is missing")
         raise HTTPException(400, code)
 
 
@@ -806,11 +814,70 @@ def retry_link_job_api(job_id: int, background_tasks: BackgroundTasks) -> dict[s
     return queued
 
 
+@app.post("/api/link-jobs/{job_id}/retry-full")
+def retry_link_job_full_api(job_id: int, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    """Rerun the complete job from the original uploaded Excel (all rows)."""
+    queued = _queue_retry_or_http_error(job_id, None, full=True)
+    background_tasks.add_task(retry_link_job, job_id, None, None, None, True)
+    return queued
+
+
 @app.post("/api/link-jobs/{job_id}/rows/{row_index}/retry")
 def retry_link_row_api(job_id: int, row_index: int, background_tasks: BackgroundTasks) -> dict[str, Any]:
     queued = _queue_retry_or_http_error(job_id, int(row_index))
     background_tasks.add_task(retry_link_job, job_id, int(row_index), None, None)
     return queued
+
+
+@app.get("/api/link-jobs/{job_id}/retries")
+def get_link_job_retries(job_id: int, limit: int = 100) -> dict[str, Any]:
+    job = get_link_job(job_id)
+    if not job:
+        raise HTTPException(404, "Link job not found")
+    conn = get_conn()
+    try:
+        events = link_retry_events_list(conn, int(job_id), limit=limit)
+        counts = link_failure_counts(conn, int(job_id))
+    finally:
+        conn.close()
+    return {"job_id": int(job_id), "events": events, "counts": counts}
+
+
+@app.get("/api/link-retries")
+def list_link_retries(limit: int = 100) -> dict[str, Any]:
+    """Global retry history log (latest first) so any retried job can be reopened."""
+    init_db()
+    conn = get_conn()
+    try:
+        events = link_retry_events_list(conn, None, limit=limit)
+        job_ids = sorted({int(e["job_id"]) for e in events if e.get("job_id") is not None})
+        jobs: dict[int, dict[str, Any]] = {}
+        if job_ids:
+            placeholders = ",".join("?" for _ in job_ids)
+            for jr in q(
+                conn,
+                f"SELECT id, input_name, status, summary_json, created_at FROM link_jobs WHERE id IN ({placeholders})",
+                tuple(job_ids),
+            ):
+                try:
+                    job_summary = json.loads(jr.get("summary_json") or "{}")
+                except Exception:
+                    job_summary = {}
+                jobs[int(jr["id"])] = {
+                    "id": int(jr["id"]),
+                    "input_name": jr.get("input_name"),
+                    "status": jr.get("status"),
+                    "created_at": jr.get("created_at"),
+                    "job_type": job_summary.get("job_type"),
+                    "site_url": job_summary.get("site_url"),
+                    "retry_count": int(job_summary.get("retry_count") or 0),
+                    "failed_items_total": int(job_summary.get("failed_items_total") or 0),
+                }
+    finally:
+        conn.close()
+    for e in events:
+        e["job"] = jobs.get(int(e.get("job_id") or 0))
+    return {"events": events}
 
 
 @app.get("/api/link-jobs/{job_id}/export")
@@ -871,3 +938,86 @@ def get_link_job_image(job_id: int, name: str) -> FileResponse:
         raise HTTPException(404, "Image not found")
     p = matches[0]
     return FileResponse(p, filename=p.name)
+
+
+# ---------------------------------------------------------------------------
+# Website Import (URL -> discover all products -> no-AI scrape via Link Import)
+# ---------------------------------------------------------------------------
+
+def _website_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except Exception:
+        return default
+
+
+def _website_error(exc: Exception) -> HTTPException:
+    code = str(exc)
+    if code == "url_required":
+        return HTTPException(400, "Website URL is required")
+    if code == "invalid_url":
+        return HTTPException(400, "Invalid website URL")
+    if code == "no_products_found":
+        return HTTPException(400, "No products were discovered on this site")
+    return HTTPException(400, code)
+
+
+@app.post("/api/website-import/discover")
+def website_import_discover(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    url = str(body.get("url") or "").strip()
+    if not url:
+        raise HTTPException(400, "Website URL is required")
+    limit = max(0, _website_int(body.get("limit"), 0))
+    max_products = body.get("max_products")
+    max_products = max(1, _website_int(max_products, 0)) if max_products not in (None, "", 0) else None
+    try:
+        return discover_website_products(url, limit=limit, max_products=max_products)
+    except ValueError as e:
+        raise _website_error(e)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"Discovery failed: {e}")
+
+
+@app.post("/api/website-import/jobs")
+def create_website_import_job_api(
+    background_tasks: BackgroundTasks,
+    body: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    url = str(body.get("url") or "").strip() or None
+    products = body.get("products") if isinstance(body.get("products"), list) else None
+    product_urls = body.get("product_urls") if isinstance(body.get("product_urls"), list) else None
+    if not url and not products and not product_urls:
+        raise HTTPException(400, "Website URL is required")
+    limit = max(0, _website_int(body.get("limit"), 0))
+    use_ai = bool(body.get("use_ai"))
+    platform = body.get("platform")
+    try:
+        job = create_website_import_job(
+            url,
+            limit=limit,
+            use_ai=use_ai,
+            product_urls=product_urls,
+            products=products,
+            platform=str(platform) if platform else None,
+        )
+    except ValueError as e:
+        raise _website_error(e)
+    background_tasks.add_task(run_website_job, int(job["job_id"]), None)
+    job["status"] = "queued"
+    return job
+
+
+@app.get("/api/website-import/jobs")
+def list_website_import_jobs_api(limit: int = 200) -> dict[str, Any]:
+    return {"jobs": list_website_import_jobs(limit=limit)}
+
+
+@app.post("/api/website-import/jobs/{job_id}/cancel")
+def cancel_website_import_job_api(job_id: int) -> dict[str, Any]:
+    job = get_link_job(job_id)
+    if not job or (job.get("summary") or {}).get("job_type") != "website":
+        raise HTTPException(404, "Website job not found")
+    cancel_link_job(job_id)
+    return {"id": job_id, "status": "cancelling"}

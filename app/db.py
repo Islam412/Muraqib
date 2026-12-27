@@ -183,6 +183,29 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_link_failures_stage ON link_failures(job_id, stage, status);
         CREATE INDEX IF NOT EXISTS idx_link_failures_row ON link_failures(row_id, status);
 
+        -- Append-only retry history (missing-items retry, row retry, full job rerun).
+        -- scope: job | row | full
+        -- status: queued | running | done | error
+        CREATE TABLE IF NOT EXISTS link_retry_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER NOT NULL,
+            scope TEXT NOT NULL DEFAULT 'job',
+            row_index INTEGER,
+            status TEXT NOT NULL DEFAULT 'queued',
+            requested_at TEXT NOT NULL,
+            finished_at TEXT,
+            retried_rows INTEGER NOT NULL DEFAULT 0,
+            failures_before INTEGER NOT NULL DEFAULT 0,
+            failures_after INTEGER NOT NULL DEFAULT 0,
+            ai_calls INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            meta_json TEXT DEFAULT '{}',
+            FOREIGN KEY(job_id) REFERENCES link_jobs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_link_retry_events_job ON link_retry_events(job_id, id);
+        CREATE INDEX IF NOT EXISTS idx_link_retry_events_status ON link_retry_events(status);
+
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             email TEXT NOT NULL UNIQUE,
@@ -535,4 +558,81 @@ def link_failure_counts(conn: sqlite3.Connection, job_id: int) -> dict[str, Any]
         "by_stage": open_by_stage,
         "attempts": attempts_total,
     }
+
+
+# ---------------------------------------------------------------------------
+# Link retry history (log) helpers
+# ---------------------------------------------------------------------------
+
+_RETRY_EVENT_FIELDS = {
+    "status", "finished_at", "retried_rows", "failures_before",
+    "failures_after", "ai_calls", "total_tokens", "error", "meta_json",
+}
+
+
+def link_retry_event_create(
+    conn: sqlite3.Connection,
+    job_id: int,
+    scope: str,
+    row_index: int | None = None,
+    failures_before: int = 0,
+    meta: dict[str, Any] | None = None,
+    status: str = "queued",
+) -> int:
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO link_retry_events(
+               job_id, scope, row_index, status, requested_at, failures_before, meta_json
+           ) VALUES(?,?,?,?,?,?,?)""",
+        (
+            int(job_id), str(scope), row_index, str(status), utc_now(),
+            int(failures_before or 0), json.dumps(meta or {}, ensure_ascii=False, default=str),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def link_retry_event_update(conn: sqlite3.Connection, event_id: int, **fields: Any) -> None:
+    pairs: list[str] = []
+    args: list[Any] = []
+    for k, v in fields.items():
+        if k not in _RETRY_EVENT_FIELDS:
+            continue
+        if k == "meta_json" and not isinstance(v, str):
+            v = json.dumps(v or {}, ensure_ascii=False, default=str)
+        pairs.append(f"{k}=?")
+        args.append(v)
+    if not pairs:
+        return
+    args.append(int(event_id))
+    conn.execute(f"UPDATE link_retry_events SET {', '.join(pairs)} WHERE id=?", tuple(args))
+
+
+def link_retry_events_list(
+    conn: sqlite3.Connection,
+    job_id: int | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    lim = max(1, min(int(limit), 1000))
+    if job_id is not None:
+        rows = q(
+            conn,
+            "SELECT * FROM link_retry_events WHERE job_id=? ORDER BY id DESC LIMIT ?",
+            (int(job_id), lim),
+        )
+    else:
+        rows = q(
+            conn,
+            "SELECT * FROM link_retry_events ORDER BY id DESC LIMIT ?",
+            (lim,),
+        )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["meta"] = json.loads(d.get("meta_json") or "{}")
+        except Exception:
+            d["meta"] = {}
+        out.append(d)
+    return out
 

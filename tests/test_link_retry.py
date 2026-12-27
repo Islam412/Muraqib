@@ -510,6 +510,8 @@ def test_retry_queue_api_and_rows_expose_failures(tmp_db, tmp_path, monkeypatch)
     queued_job = li.get_link_job(job_id)
     assert queued_job["status"] == "running"
     assert queued_job["summary"]["phase"] == "retry_queued"
+    assert queued_job["summary"]["retry_total"] == 1
+    assert queued_job["summary"]["retry_processed"] == 0
 
     # While queued/running, a second retry is rejected both by helper and API.
     with pytest.raises(ValueError, match="job_running"):
@@ -528,6 +530,8 @@ def test_retry_queue_api_and_rows_expose_failures(tmp_db, tmp_path, monkeypatch)
     job = li.get_link_job(job_id)
     assert job["status"] == "done"
     assert job["summary"]["last_retry_row"] == 2
+    assert job["summary"]["retry_total"] == 1
+    assert job["summary"]["retry_processed"] == 1
 
     # Nothing left to retry.
     with pytest.raises(ValueError, match="no_incomplete_items"):
@@ -577,3 +581,314 @@ def test_retry_propagates_to_dedup_duplicate_row_and_keeps_counts(tmp_db, tmp_pa
     assert rows[2]["result"]["dedup_of_row_index"] == 1
     assert "dedup:copied_from_row:1" in (rows[2]["result"]["notes"] or "")
     assert job["summary"]["failed_items_total"] == 0
+
+
+def _write_links_xlsx(path, count: int = 2) -> None:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["SKU", "Product URL", "Product Name", "Price"])
+    for i in range(1, count + 1):
+        ws.append([
+            f"SKU-{i}",
+            f"https://www.noon.com/egypt-ar/x/SKU-{i}/p/",
+            f"Old Name {i}",
+            10 * i,
+        ])
+    wb.save(path)
+
+
+def _patch_full_retry_env(monkeypatch, tmp_path, li, scrape_calls):
+    monkeypatch.setattr(li, "_job_dir", lambda job_id: tmp_path / f"job_{job_id}")
+
+    def fake_scrape(url):
+        scrape_calls.append(url)
+        idx = 1 if "SKU-1" in url else 2
+        return {
+            "source_url": url,
+            "url_type": "product_page",
+            "domain": "www.noon.com",
+            "scraped_name": f"New Name {idx}",
+            "scraped_description": f"New description {idx}",
+            "scraped_images": [],
+            "scraped_price": 100.0 + idx * 55.0,
+            "currency": "EGP",
+            "extraction_source": "noon_api+html",
+            "warning": None,
+        }
+
+    monkeypatch.setattr(li, "scrape_product_page", fake_scrape)
+    monkeypatch.setattr(li, "download_images", lambda *a, **k: [])
+    monkeypatch.setattr(li, "has_llm", lambda: False)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "English Name", "name_ar": "اسم عربي"})
+    import app.free_translate as free_translate
+    monkeypatch.setattr(free_translate, "translate_long_text", lambda text, src, dst: "وصف مترجم" if dst == "ar" else "Translated desc")
+
+
+def test_full_job_retry_reruns_all_rows_and_logs_history(tmp_db, tmp_path, monkeypatch):
+    from app import link_import as li
+    from app.db import link_failures_list, link_retry_events_list
+
+    xlsx = tmp_path / "links.xlsx"
+    _write_links_xlsx(xlsx, 2)
+    scrape_calls = []
+    _patch_full_retry_env(monkeypatch, tmp_path, li, scrape_calls)
+
+    old1 = _complete_result(2, "SKU-1")
+    old1["page_price"] = None
+    old1["price"] = 10.0
+    old1["old_marker"] = "will-be-replaced"
+    old1["notes"] = "missing_page_price"
+    old2 = _complete_result(3, "SKU-2")
+    old2["page_price"] = 20.0
+    old2["price"] = 20.0
+    job_id = _insert_job(
+        tmp_db,
+        tmp_path,
+        [
+            {"row_index": 2, "sku": "SKU-1", "source_url": "https://www.noon.com/egypt-ar/x/SKU-1/p/", "result": old1},
+            {"row_index": 3, "sku": "SKU-2", "source_url": "https://www.noon.com/egypt-ar/x/SKU-2/p/", "result": old2},
+        ],
+        summary={
+            "use_ai": False,
+            "limit": None,
+            "total_rows": 2,
+            "processed": 2,
+            "ok": 2,
+            "errors": 0,
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "retry_count": 2,
+            "phase": "completed",
+        },
+    )
+    li.sync_link_job_failures(job_id)
+    assert len(link_failures_list(tmp_db.get_conn(), job_id, status="open")) == 1
+
+    queued = li.queue_link_retry(job_id, full=True)
+    assert queued["scope"] == "full" and queued["full"] is True
+    assert queued["event_id"]
+    assert queued["target_rows"] == [2, 3]
+    job_q = li.get_link_job(job_id)
+    assert job_q["status"] == "running"
+    assert job_q["summary"]["phase"] == "retry_queued"
+    assert job_q["summary"]["retry_scope"] == "full"
+
+    with pytest.raises(ValueError, match="job_running"):
+        li.queue_link_retry(job_id, full=True)
+
+    result = li.retry_link_job(job_id, full=True)
+    assert result["scope"] == "full"
+    assert result["status"] == "done"
+    assert result["retried_rows"] == 2
+    assert result["event_id"] == queued["event_id"]
+    assert sorted(scrape_calls) == [
+        "https://www.noon.com/egypt-ar/x/SKU-1/p/",
+        "https://www.noon.com/egypt-ar/x/SKU-2/p/",
+    ]
+
+    job = li.get_link_job(job_id)
+    rows = {int(r["row_index"]): r for r in job["rows"]}
+    assert set(rows) == {2, 3}
+    assert rows[2]["result"]["page_price"] == 155.0
+    assert rows[2]["result"]["price"] == 155.0
+    assert rows[2]["result"]["scraped_name"] == "New Name 1"
+    assert rows[2]["result"]["name_ar"] == "اسم عربي"
+    assert rows[2]["result"]["desc_ar"] == "وصف مترجم"
+    assert "old_marker" not in rows[2]["result"]
+    assert rows[3]["result"]["page_price"] == 210.0
+    assert rows[3]["result"]["price"] == 210.0
+    assert rows[2]["status"] == "ok" and rows[3]["status"] == "ok"
+
+    summary = job["summary"]
+    assert job["status"] == "done"
+    assert summary["phase"] == "completed"
+    assert summary["retry_count"] == 3
+    assert summary["last_retry_scope"] == "full"
+    assert summary["last_retry_rows"] == 2
+    assert summary["total_tokens"] == 15  # previous accumulated tokens kept (run used 0 AI)
+    assert summary["prompt_tokens"] == 10
+    assert summary["failed_items_total"] == 0
+    assert summary["output_xlsx"] and (tmp_path / f"job_{job_id}").exists()
+
+    conn = tmp_db.get_conn()
+    assert link_failures_list(conn, job_id, status="open") == []
+    events = link_retry_events_list(conn, job_id)
+    conn.close()
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["id"] == queued["event_id"]
+    assert ev["scope"] == "full"
+    assert ev["status"] == "done"
+    assert ev["retried_rows"] == 2
+    assert ev["failures_before"] == 1
+    assert ev["failures_after"] == 0
+    assert ev["requested_at"] and ev["finished_at"]
+
+
+def test_full_job_retry_api_and_global_history_reopen(tmp_db, tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    import app.main as main
+    from app import link_import as li
+
+    xlsx = tmp_path / "links.xlsx"
+    _write_links_xlsx(xlsx, 2)
+    scrape_calls = []
+    _patch_full_retry_env(monkeypatch, tmp_path, li, scrape_calls)
+    complete1 = _complete_result(2, "SKU-1")
+    complete2 = _complete_result(3, "SKU-2")
+    job_id = _insert_job(
+        tmp_db,
+        tmp_path,
+        [
+            {"row_index": 2, "sku": "SKU-1", "source_url": complete1["source_url"], "result": complete1},
+            {"row_index": 3, "sku": "SKU-2", "source_url": complete2["source_url"], "result": complete2},
+        ],
+        summary={
+            "use_ai": False,
+            "limit": None,
+            "total_rows": 2,
+            "processed": 2,
+            "ok": 2,
+            "errors": 0,
+        },
+    )
+    li.sync_link_job_failures(job_id)
+
+    class FakeBackground:
+        def __init__(self):
+            self.tasks = []
+
+        def add_task(self, fn, *args, **kwargs):
+            self.tasks.append((fn, args, kwargs))
+
+    # Normal "missing items" retry has nothing to do for a complete job.
+    with pytest.raises(HTTPException) as exc0:
+        main.retry_link_job_api(job_id, FakeBackground())
+    assert exc0.value.status_code == 400
+
+    # Full job retry is always available for a finished job.
+    bg = FakeBackground()
+    queued = main.retry_link_job_full_api(job_id, bg)
+    assert queued["status"] == "queued"
+    assert queued["scope"] == "full"
+    assert queued["full"] is True
+    assert queued["event_id"]
+    assert bg.tasks[0][0] is li.retry_link_job
+    assert bg.tasks[0][1] == (job_id, None, None, None, True)
+    with pytest.raises(HTTPException) as exc1:
+        main.retry_link_job_full_api(job_id, FakeBackground())
+    assert exc1.value.status_code == 409
+
+    done = li.retry_link_job(job_id, full=True)
+    assert done["scope"] == "full" and done["open"] == 0
+
+    # Reopen the retried job from the history/log: job API, rows API and retry events.
+    job_api = main.get_link_job_api(job_id)
+    assert job_api["status"] == "done"
+    assert job_api["summary"]["last_retry_scope"] == "full"
+    assert job_api["summary"]["retry_count"] == 1
+    rows_api = main.get_link_job_rows(job_id, 0, 10)
+    assert rows_api["total"] == 2
+    assert {r["page_price"] for r in rows_api["rows"]} == {155.0, 210.0}
+
+    retries = main.get_link_job_retries(job_id)
+    assert len(retries["events"]) == 1
+    assert retries["events"][0]["scope"] == "full"
+    assert retries["events"][0]["status"] == "done"
+
+    log = main.list_link_retries(limit=50)
+    mine = [e for e in log["events"] if e["job_id"] == job_id]
+    assert len(mine) == 1
+    assert mine[0]["job"]["id"] == job_id
+    assert mine[0]["job"]["status"] == "done"
+    assert mine[0]["job"]["input_name"] == "links.xlsx"
+    assert mine[0]["job"]["retry_count"] == 1
+
+    # Missing original upload -> clear 400 error (cannot rerun the full job).
+    conn = tmp_db.get_conn()
+    missing_id = tmp_db.link_job_create(
+        conn, "gone.xlsx", str(tmp_path / "does_not_exist.xlsx"),
+        {"use_ai": False, "total_rows": 0},
+    )
+    conn.execute("UPDATE link_jobs SET status='done' WHERE id=?", (missing_id,))
+    conn.commit()
+    conn.close()
+    with pytest.raises(HTTPException) as exc2:
+        main.retry_link_job_full_api(missing_id, FakeBackground())
+    assert exc2.value.status_code == 400
+    assert "missing" in str(exc2.value.detail).lower()
+
+
+def test_retry_events_log_records_normal_job_and_row_retries(tmp_db, tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    import app.main as main
+    from app import link_import as li
+
+    monkeypatch.setattr(li, "_job_dir", lambda job_id: tmp_path / f"job_{job_id}")
+    bad = _complete_result(1, "SKU-LOG")
+    bad["page_price"] = None
+    bad["price"] = 953.0
+    bad["source_price"] = 953.0
+    bad["notes"] = "html_fetch_failed:ReadTimeout"
+    job_id = _insert_job(
+        tmp_db,
+        tmp_path,
+        [{"row_index": 1, "sku": "SKU-LOG", "source_url": bad["source_url"], "result": bad}],
+        summary={"use_ai": False, "total_rows": 1, "processed": 1, "ok": 1, "errors": 0},
+    )
+    li.sync_link_job_failures(job_id)
+    monkeypatch.setattr(li, "scrape_product_page", lambda url: {
+        "source_url": url, "url_type": "product_page", "scraped_price": 99.0,
+        "currency": "EGP", "extraction_source": "noon_html", "warning": None,
+    })
+
+    # Row retry through the API queue (background task simulated directly).
+    class FakeBackground:
+        def __init__(self):
+            self.tasks = []
+
+        def add_task(self, fn, *args, **kwargs):
+            self.tasks.append((fn, args, kwargs))
+
+    bg = FakeBackground()
+    resp = main.retry_link_row_api(job_id, 1, bg)
+    assert resp["scope"] == "row" and resp["event_id"]
+    fn, args, kwargs = bg.tasks[0]
+    fn(*args, **kwargs)
+    events = main.get_link_job_retries(job_id)["events"]
+    assert len(events) == 1
+    assert events[0]["scope"] == "row"
+    assert events[0]["row_index"] == 1
+    assert events[0]["status"] == "done"
+    assert events[0]["failures_before"] == 1
+    assert events[0]["failures_after"] == 0
+
+    # Make it incomplete again and run a job-level missing-items retry.
+    conn = tmp_db.get_conn()
+    again = _complete_result(1, "SKU-LOG")
+    again["page_price"] = None
+    again["price"] = 953.0
+    again["notes"] = "html_fetch_failed:ReadTimeout"
+    tmp_db.link_row_upsert(conn, job_id, 1, "SKU-LOG", again["source_url"], None, again, "ok", None)
+    conn.execute("UPDATE link_jobs SET status='done', summary_json=json_set(summary_json, '$.failures_synced', json('false')) WHERE id=?", (job_id,))
+    conn.commit()
+    conn.close()
+    li.sync_link_job_failures(job_id)
+
+    bg2 = FakeBackground()
+    resp2 = main.retry_link_job_api(job_id, bg2)
+    assert resp2["scope"] == "job" and resp2["event_id"]
+    fn, args, kwargs = bg2.tasks[0]
+    fn(*args, **kwargs)
+    events = main.get_link_job_retries(job_id)["events"]
+    assert len(events) == 2
+    assert events[0]["scope"] == "job" and events[0]["status"] == "done"
+    assert events[0]["failures_before"] == 1 and events[0]["failures_after"] == 0
+    log = main.list_link_retries(limit=50)
+    scopes = [e["scope"] for e in log["events"] if e["job_id"] == job_id]
+    assert scopes == ["job", "row"]

@@ -38,6 +38,13 @@
           <span class="tab-label" data-i18n="navLinkImport">Link Import</span>
         </button>
 
+        <button class="tab" data-page="website-import" type="button">
+          <span class="tab-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+          </span>
+          <span class="tab-label" data-i18n="navWebsiteImport">Website Import</span>
+        </button>
+
         <button class="tab" data-page="usage" type="button">
           <span class="tab-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19h16M7 16V9m5 7V5m5 11v-7"/></svg>
@@ -220,6 +227,7 @@
               <button id="linkImagesBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadImages">Download images (ZIP)</button>
               <button id="linkLogBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadLog">Download log CSV</button>
               <button id="linkRetryBtn" class="btn-secondary hidden" type="button" data-i18n="linkRetryJob">Retry missing items</button>
+              <button id="linkRetryFullBtn" class="btn-secondary hidden" type="button" data-i18n="linkRetryFull">Retry whole job</button>
               <span id="linkJobStatus" class="muted small"></span>
             </div>
             <div style="margin-top:10px">
@@ -271,6 +279,106 @@
           </div>
         </section>
 
+
+        <section id="page-website-import" class="page-section">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="websiteImportTitle">Website Import</h2>
+                <p class="muted small" data-i18n="websiteImportHint">أدخل رابط موقع → اكتشاف كل المنتجات تلقائيًا → سحب الاسم/السعر/الوصف/الصور بدون AI → ترجمة AR/EN + Excel + صور ZIP.</p>
+              </div>
+            </div>
+            <div class="form-grid" style="max-width:940px">
+              <label><span data-i18n="websiteUrlLabel">Website URL</span>
+                <input id="webUrl" class="pill input" type="url" placeholder="https://example.com" autocomplete="off" spellcheck="false" />
+              </label>
+              <label><span data-i18n="websiteLimitLabel">Limit products (0 = all)</span>
+                <input id="webLimit" class="pill input" type="number" min="0" value="0" />
+              </label>
+              <label class="small muted" style="display:flex;gap:8px;align-items:center"><input id="webUseAi" type="checkbox" /> <span data-i18n="websiteUseAi">Use AI (optional) for translation/marketing — scraping works without AI</span></label>
+            </div>
+            <p class="muted small" data-i18n="websiteLimitHint">الاكتشاف يدعم Shopify وWooCommerce وSitemap والزحف المحدود لأي موقع. الاستيراد الافتراضي بدون AI.</p>
+            <div class="actions">
+              <button id="webDiscoverBtn" class="btn-secondary" type="button" data-i18n="websiteDiscoverBtn">Discover products</button>
+              <button id="webStartBtn" class="primary" type="button" data-i18n="websiteStartBtn">Import products</button>
+              <button id="webCancelBtn" class="btn-secondary hidden" type="button" data-i18n="linkCancel">Cancel</button>
+              <button id="webExportBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadExcel">Download result Excel</button>
+              <button id="webImagesBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadImages">Download images (ZIP)</button>
+              <button id="webLogBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadLog">Download log CSV</button>
+              <button id="webRetryBtn" class="btn-secondary hidden" type="button" data-i18n="linkRetryJob">Retry missing items</button>
+              <button id="webRetryFullBtn" class="btn-secondary hidden" type="button" data-i18n="linkRetryFull">Retry whole job</button>
+              <span id="webJobStatus" class="muted small"></span>
+            </div>
+            <div style="margin-top:10px">
+              <div class="small muted" id="webProcessLabel">Processing: 0%</div>
+              <div class="progress-track" style="margin-top:4px"><div id="webJobBar" class="progress-fill" style="width:0%"></div></div>
+            </div>
+            <div class="small muted" id="webJobMeta" style="margin-top:8px"></div>
+          </div>
+
+          <div class="card hidden" id="webPreviewCard" style="margin-top:14px">
+            <div class="table-head">
+              <div>
+                <h3 data-i18n="websitePreviewTitle">Discovered products</h3>
+                <span class="muted small" id="webPreviewMeta"></span>
+              </div>
+              <div class="filters">
+                <label class="small muted" style="display:flex;gap:6px;align-items:center"><input id="webSelectAll" type="checkbox" checked /> <span data-i18n="websiteSelectAll">Select all</span></label>
+              </div>
+            </div>
+            <div id="webPreviewWarnings" class="small muted" style="margin-top:6px"></div>
+            <div class="table-wrap" style="max-height:420px;overflow:auto;margin-top:8px">
+              <table class="results">
+                <thead><tr>
+                  <th data-i18n="websiteSelectedCol">Use</th>
+                  <th data-i18n="thImage">Image</th>
+                  <th data-i18n="thName">Name</th>
+                  <th data-i18n="thPrice">Price</th>
+                  <th data-i18n="websiteUrlCol">URL</th>
+                </tr></thead>
+                <tbody id="webPreviewBody">
+                  <tr><td colspan="5" class="empty" data-i18n="noData">No data yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card" id="webResultsCard" style="margin-top:14px">
+            <div class="table-card">
+              <div class="table-head">
+                <div>
+                  <h3 data-i18n="linkResultsTitle">Results</h3>
+                  <span class="muted small" id="webRowsMeta"></span>
+                </div>
+                <div class="filters">
+                  <button id="webPrevBtn" class="pill" type="button" data-i18n="prev">Prev</button>
+                  <span class="muted small" id="webPageInfo"></span>
+                  <button id="webNextBtn" class="pill" type="button" data-i18n="next">Next</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="results">
+                  <thead><tr>
+                    <th data-i18n="thImage">Image</th>
+                    <th data-i18n="thSku">SKU</th>
+                    <th data-i18n="websiteUrlCol">URL</th>
+                    <th data-i18n="linkNameAr">Name (AR)</th>
+                    <th data-i18n="linkNameEn">Name (EN)</th>
+                    <th data-i18n="linkDescAr">Description (AR)</th>
+                    <th data-i18n="linkDescEn">Description (EN)</th>
+                    <th data-i18n="thPrice">Price</th>
+                    <th data-i18n="thPagePrice">Page price</th>
+                    <th data-i18n="thStatus">Status</th>
+                    <th data-i18n="linkIncompleteCol">Incomplete</th>
+                  </tr></thead>
+                  <tbody id="webRowsBody">
+                    <tr><td colspan="11" class="empty" data-i18n="noData">No data yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
 
         <section id="page-usage" class="page-section">
           <div class="card">
@@ -327,6 +435,7 @@
                       <th data-i18n="usageDate">Date (created / finished)</th>
                       <th data-i18n="usageFile">File</th>
                       <th data-i18n="usageStatusCol">Status</th>
+                      <th data-i18n="usageRetryCol">Missing / retries</th>
                       <th data-i18n="usageRowsCol">Rows (ok/err/dedup)</th>
                       <th data-i18n="usageAi">AI (req/rows/batch)</th>
                       <th data-i18n="usageTokensCol">Tokens (p/c/total)</th>
@@ -335,7 +444,36 @@
                     </tr>
                   </thead>
                   <tbody id="usageTbody">
-                    <tr><td colspan="9" class="muted" data-i18n="noData">No data yet.</td></tr>
+                    <tr><td colspan="10" class="muted" data-i18n="noData">No data yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="table-card" style="margin-top:16px">
+              <div class="table-head">
+                <div>
+                  <h3 data-i18n="usageRetryLog">Retry history</h3>
+                  <span class="muted small" id="usageRetryMeta" data-i18n="usageRetryLogHint"></span>
+                </div>
+                <button id="usageRetryRefreshBtn" class="btn-secondary small" type="button" data-i18n="refresh">Refresh</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th data-i18n="usageRetryJob">Job</th>
+                      <th data-i18n="usageDate">Date</th>
+                      <th data-i18n="usageRetryScope">Scope</th>
+                      <th data-i18n="usageRetryRow">Row</th>
+                      <th data-i18n="usageStatusCol">Status</th>
+                      <th data-i18n="usageRetryResult">Missing before → after</th>
+                      <th data-i18n="usageActions">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="usageRetryTbody">
+                    <tr><td colspan="8" class="muted" data-i18n="noData">No data yet.</td></tr>
                   </tbody>
                 </table>
               </div>
