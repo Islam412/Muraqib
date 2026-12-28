@@ -49,6 +49,7 @@ from .utils import normalize_sku, parse_price, sha256_bytes
 
 ROOT = Path(__file__).resolve().parent.parent
 LINK_JOBS_DIR = ROOT / "data" / "link_jobs"
+LINK_UPLOADS_DIR = ROOT / "data" / "uploads" / "link_jobs"
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 HEADERS = {
@@ -96,7 +97,13 @@ def _ai_batch_concurrency() -> int:
 
 
 def _host_failure_limit() -> int:
-    return int(_cfg_num("LINK_HOST_FAILURES", 2, 1))
+    return int(_cfg_num("LINK_HOST_FAILURES", 4, 1))
+
+
+def _host_cooldown_seconds() -> float:
+    # A host blocked by transient failures is only skipped for this long, then
+    # probed again (otherwise one flaky minute would hide page prices forever).
+    return float(_cfg_num("LINK_HOST_COOLDOWN", 30.0, 1.0))
 
 
 _WESERV_BASE = "https://images.weserv.nl/"
@@ -171,20 +178,32 @@ def _host_is_blocked(host: str) -> bool:
         return False
     with _host_lock:
         st = _host_state.get(host)
-        return bool(st and st.get("blocked"))
+        if not st or not st.get("blocked"):
+            return False
+        until = float(st.get("blocked_until") or 0.0)
+        if until and time.monotonic() >= until:
+            # Cooldown elapsed: allow a fresh attempt (half-open circuit).
+            st["blocked"] = False
+            st["blocked_until"] = 0.0
+            st["fails"] = 0
+            return False
+        return True
 
 
 def _note_host_result(host: str, ok: bool) -> None:
     if not host:
         return
     with _host_lock:
-        st = _host_state.setdefault(host, {"fails": 0, "blocked": False})
+        st = _host_state.setdefault(host, {"fails": 0, "blocked": False, "blocked_until": 0.0})
         if ok:
             st["fails"] = 0
+            st["blocked"] = False
+            st["blocked_until"] = 0.0
             return
         st["fails"] = int(st.get("fails", 0)) + 1
         if st["fails"] >= _host_failure_limit():
             st["blocked"] = True
+            st["blocked_until"] = time.monotonic() + _host_cooldown_seconds()
 
 
 def _reset_host_circuit(url: str | None) -> None:
@@ -315,8 +334,9 @@ def _detect_columns(headers: list[Any]) -> dict[str, int]:
     currency = find("currency", "\u0639\u0645\u0644\u0629", "\u0627\u0644\u0639\u0645\u0644\u0629")
     url = find("\u0631\u0627\u0628\u0637 \u0627\u0644\u0645\u0646\u062a\u062c", "product url", "product link", "url", "link", "\u0631\u0627\u0628\u0637")
     image = find("\u0627\u0644\u0635\u0648\u0631\u0629", "image", "img", "photo", "main image")
+    description = find("\u0627\u0644\u0648\u0635\u0641", "description", "desc", "details")
     used: set[int] = set()
-    for key, idx in [("sku", sku), ("name", name), ("price", price), ("currency", currency), ("url", url), ("image", image)]:
+    for key, idx in [("sku", sku), ("name", name), ("price", price), ("currency", currency), ("url", url), ("image", image), ("description", description)]:
         if idx is None or idx in used:
             continue
         out[key] = idx
@@ -378,15 +398,17 @@ def read_link_rows(excel_path: Path) -> dict[str, Any]:
                         break
             sku = normalize_sku(get("sku")) or normalize_sku(_product_id_from_url(source_url or "")) or f"ROW_{row_pos}"
             name = str(get("name") or "").strip() or None
+            description = _clean_text(get("description"))
             price = parse_price(get("price"))
             cur_raw = str(get("currency") or "").strip().upper()
             source_currency = cur_raw if re.fullmatch(r"[A-Z]{3}", cur_raw) else None
-            if not source_url and not image_url and not name:
+            if not source_url and not image_url and not name and not description:
                 return None
             return {
                 "row_index": row_pos,
                 "sku": sku,
                 "source_name": name,
+                "source_description": description,
                 "source_price": price,
                 "source_currency": source_currency,
                 "has_currency_column": "currency" in columns,
@@ -564,7 +586,7 @@ def _scrape_noon_api(url: str) -> dict[str, Any] | None:
 
 def _extract_jsonld(html: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for m in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.S | re.I):
+    for m in re.finditer(r'<script[^>]+type=["\'][^"\']*application/ld\+json[^"\']*["\'][^>]*>(.*?)</script>', html, re.S | re.I):
         raw = unescape(m.group(1)).strip()
         if not raw:
             continue
@@ -630,11 +652,37 @@ def _jsonld_product(blocks: list[dict[str, Any]]) -> dict[str, Any]:
             images = flat
         else:
             images = []
-        offers = b.get("offers") or {}
-        if isinstance(offers, list):
-            offers = offers[0] if offers else {}
-        price = parse_price(offers.get("price") or offers.get("lowPrice") or offers.get("highPrice"))
-        currency = offers.get("priceCurrency")
+        raw_offers = b.get("offers")
+        if isinstance(raw_offers, dict):
+            offer_list = [raw_offers]
+        elif isinstance(raw_offers, list):
+            offer_list = [o for o in raw_offers if isinstance(o, dict)]
+        else:
+            offer_list = []
+        price = None
+        currency = None
+        for off in offer_list:
+            cand = off.get("price")
+            if cand is None:
+                cand = off.get("lowPrice")
+            if cand is None:
+                cand = off.get("highPrice")
+            spec = off.get("priceSpecification")
+            if isinstance(spec, list):
+                spec = spec[0] if spec else None
+            if cand is None and isinstance(spec, dict):
+                cand = spec.get("price")
+            p = parse_price(cand)
+            if p is not None:
+                price = p
+                currency = off.get("priceCurrency")
+                if not currency and isinstance(spec, dict):
+                    currency = spec.get("priceCurrency")
+                break
+        if price is None:
+            price = parse_price(b.get("price"))
+            if price is not None:
+                currency = b.get("priceCurrency")
         brand = b.get("brand")
         if isinstance(brand, dict):
             brand = brand.get("name")
@@ -710,7 +758,15 @@ def _next_data_product(html: str) -> dict[str, Any]:
 
 _PRICE_KEYS = (
     "sale_price", "salePrice", "selling_price", "sellingPrice",
-    "price", "list_price", "listPrice", "amount", "min_price",
+    "discount_price", "discountPrice", "final_price", "finalPrice",
+    "current_price", "currentPrice", "special_price", "specialPrice",
+    "price", "list_price", "listPrice", "regular_price", "regularPrice",
+    "lowPrice", "low_price", "highPrice", "high_price",
+    "unit_price", "unitPrice", "amount", "min_price",
+)
+_PRODUCT_CONTEXT_KEYS = (
+    "sku", "product_id", "productId", "product_name", "productName",
+    "images", "image", "description", "brand", "variants", "product",
 )
 _CURRENCY_KEYS = ("currency", "currency_code", "currencyCode", "priceCurrency", "price_currency")
 _OFFER_KEYS = ("offer_code", "offerCode", "code", "id")
@@ -749,11 +805,112 @@ def _next_data_json(html: str) -> Any:
         return None
 
 
+_STATE_SCRIPT_IDS = (
+    "__NEXT_DATA__", "__INITIAL_STATE__", "__PRELOADED_STATE__", "__NUXT_DATA__",
+    "__APOLLO_STATE__", "__NUXT__", "__INITIAL_DATA__",
+)
+
+
+def _state_json_blobs(html: str) -> list[tuple[str, Any]]:
+    """Find embedded JSON state (Next.js/Nuxt/Vue/Redux) that may hold the price."""
+    blobs: list[tuple[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for m in re.finditer(r'<script[^>]+id=["\']([^"\']+)["\'][^>]*>(.*?)</script>', html, re.S | re.I):
+        sid = m.group(1).strip()
+        if sid not in _STATE_SCRIPT_IDS or ("id", sid) in seen:
+            continue
+        try:
+            parsed = json.loads(m.group(2))
+        except Exception:
+            continue
+        seen.add(("id", sid))
+        blobs.append(("next_data" if sid == "__NEXT_DATA__" else "state_json", parsed))
+    # Inline `window.__INITIAL_STATE__ = {...}` style scripts.
+    for m in re.finditer(r'<script[^>]*>(.*?)</script>', html, re.S | re.I):
+        body = m.group(1) or ""
+        if "window." not in body or "{" not in body:
+            continue
+        for am in re.finditer(r'window\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\{.*\})\s*;?\s*$', body.strip(), re.S):
+            name = am.group(1)
+            if not any(tok in name.upper() for tok in ("STATE", "DATA", "PRODUCT", "APP")):
+                continue
+            try:
+                parsed = json.loads(am.group(2))
+            except Exception:
+                continue
+            key = ("window", name)
+            if key in seen:
+                continue
+            seen.add(key)
+            blobs.append(("state_json", parsed))
+    return blobs
+
+
+def _state_price_candidates(blob: Any, expected: str | None, wanted_offer: str | None) -> list[tuple[int, float, str | None]]:
+    try:
+        raw = json.dumps(blob, ensure_ascii=False)
+    except Exception:
+        raw = ""
+    page_currency = _dominant_currency(raw) or (
+        "EGP" if re.search(r'"(?:country|market|store)"\s*:\s*"(?:EG|egypt)"', raw, re.I) else None
+    )
+    candidates: list[tuple[int, float, str | None]] = []
+    stack: list[Any] = [blob]
+    seen = 0
+    while stack and seen < 15000:
+        cur = stack.pop()
+        seen += 1
+        if isinstance(cur, dict):
+            cur_currency = _dict_currency(cur) or page_currency
+            p_raw = next((cur[k] for k in _PRICE_KEYS if cur.get(k) is not None), None)
+            p = parse_price(p_raw)
+            if p is not None and p > 0:
+                offer_val = " ".join(str(cur.get(k) or "") for k in _OFFER_KEYS).upper()
+                rank = 0
+                if wanted_offer and wanted_offer in offer_val:
+                    rank = 3
+                elif cur_currency and expected and cur_currency == expected:
+                    rank = 2
+                elif cur_currency:
+                    rank = 1
+                if expected is None and any(k in cur for k in _PRODUCT_CONTEXT_KEYS):
+                    rank = max(rank, 2)
+                candidates.append((rank, p, cur_currency))
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates
+
+
+def _itemprop_value(html: str, prop: str) -> str | None:
+    """Read a schema.org microdata property (meta content, attr or inner text)."""
+    p = re.escape(prop)
+    patterns = (
+        rf'<meta[^>]+itemprop=["\']{p}["\'][^>]+content=["\']([^"\']+)["\']',
+        rf'<[a-z0-9]+[^>]+itemprop=["\']{p}["\'][^>]+content=["\']([^"\']+)["\']',
+        rf'<[a-z0-9]+[^>]+content=["\']([^"\']+)["\'][^>]+itemprop=["\']{p}["\']',
+        rf'<[a-z0-9]+[^>]+itemprop=["\']{p}["\'][^>]*>(.*?)</[a-z0-9]+>',
+    )
+    for pat in patterns:
+        m = re.search(pat, html, re.I | re.S)
+        if m:
+            val = _clean_text(unescape(m.group(1)))
+            if val:
+                return val
+    return None
+
+
 def _html_price(html: str, url: str | None = None) -> dict[str, Any]:
     """Extract the main product price from HTML with currency/offer validation.
 
-    Checks __NEXT_DATA__ (preferring ?o=<offer_code> and the page's currency),
-    JSON-LD Product offers, and OpenGraph price meta tags. Returns
+    Checks embedded page state (__NEXT_DATA__/__INITIAL_STATE__/etc., preferring
+    ?o=<offer_code> and the page's currency), JSON-LD Product offers, OpenGraph
+    price meta tags, schema.org microdata and finally visible page text. Returns
     ``{"price": float|None, "currency": str|None, "source": str, "warning": str|None}``.
     """
     out: dict[str, Any] = {"price": None, "currency": None, "source": None, "warning": None}
@@ -772,53 +929,32 @@ def _html_price(html: str, url: str | None = None) -> dict[str, Any]:
         out.update({"price": p, "currency": currency or expected, "source": source, "warning": None})
         return True
 
-    nd = _next_data_json(html)
-    if nd is not None:
-        raw = json.dumps(nd, ensure_ascii=False)
-        page_currency = _dominant_currency(raw) or (
-            "EGP" if re.search(r'"(?:country|market|store)"\s*:\s*"(?:EG|egypt)"', raw, re.I) else None
-        )
-        candidates: list[tuple[int, float, str | None]] = []
-        stack: list[Any] = [nd]
-        seen = 0
-        while stack and seen < 12000:
-            cur = stack.pop()
-            seen += 1
-            if isinstance(cur, dict):
-                cur_currency = _dict_currency(cur) or page_currency
-                p_raw = next((cur[k] for k in _PRICE_KEYS if cur.get(k) is not None), None)
-                p = parse_price(p_raw)
-                if p is not None and p > 0:
-                    offer_val = " ".join(str(cur.get(k) or "") for k in _OFFER_KEYS).upper()
-                    rank = 0
-                    if wanted_offer and wanted_offer in offer_val:
-                        rank = 3
-                    elif cur_currency and expected and cur_currency == expected:
-                        rank = 2
-                    elif cur_currency:
-                        rank = 1
-                    candidates.append((rank, p, cur_currency))
-                for v in cur.values():
-                    if isinstance(v, (dict, list)):
-                        stack.append(v)
-            elif isinstance(cur, list):
-                for v in cur:
-                    if isinstance(v, (dict, list)):
-                        stack.append(v)
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        for rank, p, cur_currency in candidates:
+    for kind, blob in _state_json_blobs(html):
+        for rank, p, cur_currency in _state_price_candidates(blob, expected, wanted_offer):
             if rank >= 2 or not expected or (cur_currency and cur_currency == expected):
-                if _accept(p, cur_currency, "next_data"):
+                if _accept(p, cur_currency, kind):
                     return out
 
     product = _jsonld_product(_extract_jsonld(html))
     if product.get("price") is not None and _accept(product["price"], product.get("currency"), "jsonld"):
         return out
 
-    meta_price = parse_price(_meta_content(html, "product:price:amount"))
-    meta_currency = _meta_content(html, "product:price:currency")
-    if meta_price is not None and _accept(meta_price, meta_currency, "meta"):
-        return out
+    meta_props = ("product:price:amount", "og:price:amount", "product:sale_price:amount", "og:price:price")
+    meta_currency = (
+        _meta_content(html, "product:price:currency")
+        or _meta_content(html, "og:price:currency")
+    )
+    for prop in meta_props:
+        meta_price = parse_price(_meta_content(html, prop))
+        if meta_price is not None and _accept(meta_price, meta_currency, "meta"):
+            return out
+
+    micro_price = parse_price(_itemprop_value(html, "price"))
+    if micro_price is not None:
+        micro_currency = _itemprop_value(html, "priceCurrency") or ""
+        micro_currency = micro_currency.strip().upper() if re.fullmatch(r"[A-Za-z]{3}", micro_currency.strip()) else None
+        if _accept(micro_price, micro_currency, "microdata"):
+            return out
 
     text_price, text_currency = _text_page_price(html)
     if text_price is not None and _accept(text_price, text_currency, "page_text"):
@@ -828,14 +964,18 @@ def _html_price(html: str, url: str | None = None) -> dict[str, Any]:
 
 _TEXT_CURRENCY_PATTERNS = (
     (r"جنيه", "EGP"),
-    (r"ج\.م", "EGP"),
+    (r"ج\.?\s?م\.?", "EGP"),
     (r"\bEGP\b", "EGP"),
+    (r"(?<![A-Za-z])L\.?\s?E\.?(?![A-Za-z])", "EGP"),
+    (r"\bLE\b", "EGP"),
     (r"درهم", "AED"),
-    (r"د\.?\s?إ", "AED"),
+    (r"د\.?\s?إ\.?", "AED"),
     (r"\bAED\b", "AED"),
     (r"ريال", "SAR"),
-    (r"ر\.?\s?س", "SAR"),
+    (r"ر\.?\s?س\.?", "SAR"),
     (r"\bSAR\b", "SAR"),
+    (r"\bKWD\b", "KWD"),
+    (r"د\.?\s?ك\.?", "KWD"),
     (r"\bUSD\b", "USD"),
     (r"US\$", "USD"),
     (r"\bEUR\b", "EUR"),
@@ -844,20 +984,24 @@ _TEXT_CURRENCY_PATTERNS = (
     (r"£", "GBP"),
     (r"\$", "USD"),
 )
+_AR_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789.")
 
 
 def _text_page_price(text: str) -> tuple[float | None, str | None]:
-    """Extract a price from plain/markdown page text (e.g. reader-proxy output)."""
+    """Extract a price from plain/markdown/HTML page text (e.g. reader-proxy output)."""
     if not text:
         return None, None
+    clean = re.sub(r"<script\b.*?</script>|<style\b.*?</style>", " ", text, flags=re.S | re.I)
+    clean = unescape(re.sub(r"<[^>]+>", " ", clean))
+    clean = clean.translate(_AR_DIGIT_TRANS).replace("٬", "")
+    num = r"([0-9][0-9,]*(?:\.[0-9]+)?)"
     for pat, currency in _TEXT_CURRENCY_PATTERNS:
-        for expr in (rf"{pat}\s*\**\s*([0-9]+(?:[.,][0-9]+)?)", rf"([0-9]+(?:[.,][0-9]+)?)\s*{pat}"):
-            m = re.search(expr, text, re.I)
+        for expr in (rf"(?:{pat})\s*[\*:]*\s*{num}", rf"{num}\s*[\*:]*\s*(?:{pat})"):
+            m = re.search(expr, clean, re.I)
             if m:
-                try:
-                    return float(m.group(1).replace(",", ".")), currency
-                except ValueError:
-                    pass
+                val = parse_price(m.group(1))
+                if val is not None:
+                    return val, currency
     return None, None
 
 
@@ -997,15 +1141,19 @@ def _html_page_fields(html: str, url: str) -> dict[str, Any]:
 
 
 def _is_failed_scrape(payload: dict[str, Any] | None) -> bool:
-    """True when a cached scrape captured a network failure / missing page price."""
+    """True when a scrape captured a network failure or no page price.
+
+    A missing price is never cached: otherwise pages whose price couldn't be
+    extracted once (e.g. JS-rendered price, transient block) would stay without
+    a price forever, even after retries or extractor improvements.
+    """
     if not isinstance(payload, dict):
         return False
-    if payload.get("scraped_price") is not None:
-        return False
+    if payload.get("error") or payload.get("scraped_price") is None:
+        return True
     warning = str(payload.get("warning") or "")
     return bool(
-        payload.get("error")
-        or warning.startswith("html_fetch_failed")
+        warning.startswith("html_fetch_failed")
         or warning.startswith("reader_fetch_failed")
         or "html_fetch_failed" in warning
         or "reader_fetch_failed" in warning
@@ -1071,26 +1219,69 @@ def scrape_product_page(url: str) -> dict[str, Any]:
         return result
 
     host = result.get("domain") or _host_of(url)
-    if _host_is_blocked(host):
-        result["error"] = "host_blocked"
-        return result
-    try:
-        resp = _fetch(url)
-        _note_host_result(host, True)
-        html = resp.text or ""
-        source = "jsonld/next/meta"
-        warning = None
-    except Exception as e:
-        _note_host_result(host, False)
+    blocked = _host_is_blocked(host)
+    html = ""
+    source = ""
+    warning = None
+    direct_error: str | None = None
+    if not blocked:
+        try:
+            resp = _fetch(url)
+            _note_host_result(host, True)
+            html = resp.text or ""
+            source = "jsonld/next/meta"
+        except Exception as e:
+            direct_error = type(e).__name__
+            _note_host_result(host, False)
+    if not html:
+        # Direct fetch failed or the host is in cooldown: try the free reader proxy.
         html, price_info = _reader_proxy_page(url)
-        if not html:
-            result["error"] = f"fetch_failed:{type(e).__name__}"
+        if html:
+            source = "reader_proxy"
+            warning = price_info.get("warning")
+            if blocked and price_info.get("price") is None:
+                warning = "host_blocked" + (f" | {warning}" if warning else "")
+        elif blocked:
+            result["error"] = "host_blocked"
             return result
-        source = "reader_proxy"
-        warning = price_info.get("warning")
+        else:
+            result["error"] = f"fetch_failed:{direct_error or 'unknown'}"
+            return result
     fields = _html_page_fields(html, url)
     warning = fields.pop("price_warning", None) or warning
+    # JS-rendered prices: static HTML can have name/description/images (SEO/OG)
+    # while the price is rendered client-side. Fall back to the local headless
+    # browser and merge only the missing fields (price first).
+    if fields.get("scraped_price") is None and not blocked:
+        try:
+            pw_html, pw_info = _playwright_fetch_html(url)
+        except Exception as e:
+            pw_html, pw_info = "", {"error": type(e).__name__}
+        if pw_html:
+            pw_fields = _html_page_fields(pw_html, url)
+            pw_warning = pw_fields.pop("price_warning", None)
+            if pw_fields.get("scraped_price") is not None:
+                fields["scraped_price"] = pw_fields["scraped_price"]
+                fields["currency"] = pw_fields.get("currency") or fields.get("currency")
+                warning = None
+                source = (source + "+playwright") if source else "playwright"
+            elif pw_warning and not warning:
+                warning = pw_warning
+            for k in ("scraped_name", "scraped_description", "brand"):
+                if not fields.get(k) and pw_fields.get(k):
+                    fields[k] = pw_fields[k]
+            if not fields.get("scraped_images") and pw_fields.get("scraped_images"):
+                fields["scraped_images"] = list(pw_fields["scraped_images"])
+            if not fields.get("currency") and pw_fields.get("currency"):
+                fields["currency"] = pw_fields.get("currency")
+        else:
+            pw_err = str((pw_info or {}).get("error") or "")
+            if pw_err and pw_err != "disabled":
+                note = f"playwright_failed:{pw_err}"
+                warning = f"{warning} | {note}" if warning else note
     result.update({**fields, "warning": warning, "extraction_source": source})
+    if result.get("scraped_price") is None and not result.get("warning"):
+        result["warning"] = "price_not_found"
     if not _is_failed_scrape(result):
         conn = get_conn()
         cache_set(conn, cache_key, "scrape", result)
@@ -1558,6 +1749,115 @@ def get_link_job(job_id: int) -> dict[str, Any] | None:
     return job
 
 
+def _path_under(path: Path, base: Path) -> bool:
+    try:
+        path.resolve().relative_to(base.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def _remove_path_quiet(path: Path) -> None:
+    try:
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        elif path.exists():
+            path.unlink()
+    except Exception:
+        pass
+
+
+def _remove_job_artifacts(job: dict[str, Any]) -> None:
+    """Remove the job's folder, downloaded images and original uploaded file."""
+    job_id = int(job.get("id") or 0)
+    summary: dict[str, Any] = {}
+    try:
+        raw = job.get("summary_json")
+        summary = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except Exception:
+        summary = {}
+    dir_candidates: set[Path] = set()
+    if summary.get("dir"):
+        dir_candidates.add(LINK_JOBS_DIR / _safe_name(str(summary.get("dir"))))
+    if job_id:
+        dir_candidates.add(LINK_JOBS_DIR / str(job_id))
+    for d in dir_candidates:
+        if d.exists() and _path_under(d, LINK_JOBS_DIR) and d.resolve() != LINK_JOBS_DIR.resolve():
+            _remove_path_quiet(d)
+    input_path = str(job.get("input_path") or "").strip()
+    if input_path:
+        p = Path(input_path)
+        if _path_under(p, LINK_UPLOADS_DIR):
+            _remove_path_quiet(p)
+            parent = p.parent
+            if parent != LINK_UPLOADS_DIR and _path_under(parent, LINK_UPLOADS_DIR):
+                try:
+                    parent.rmdir()
+                except Exception:
+                    pass
+
+
+def delete_link_job(job_id: int) -> bool:
+    """Delete a single link/website job with its rows, failures, retries and files."""
+    init_db()
+    conn = get_conn()
+    try:
+        job = q1(conn, "SELECT * FROM link_jobs WHERE id=?", (int(job_id),))
+        if not job:
+            return False
+        status = str(job.get("status") or "")
+        if status in _ACTIVE_STATUSES:
+            # Ask any live worker to stop at its next checkpoint before deleting.
+            _set_control(int(job_id), "cancel")
+        conn.execute("DELETE FROM link_retry_events WHERE job_id=?", (int(job_id),))
+        conn.execute("DELETE FROM link_failures WHERE job_id=?", (int(job_id),))
+        conn.execute("DELETE FROM link_rows WHERE job_id=?", (int(job_id),))
+        conn.execute("DELETE FROM link_jobs WHERE id=?", (int(job_id),))
+        conn.commit()
+        if status not in _ACTIVE_STATUSES:
+            _clear_control(int(job_id))
+    finally:
+        conn.close()
+    _remove_job_artifacts(dict(job))
+    return True
+
+
+def delete_all_link_jobs() -> dict[str, Any]:
+    """Delete every Link Import / Website Import job, its DB rows and files."""
+    init_db()
+    conn = get_conn()
+    try:
+        jobs = [dict(r) for r in q(conn, "SELECT * FROM link_jobs")]
+        conn.execute("DELETE FROM link_retry_events")
+        conn.execute("DELETE FROM link_failures")
+        conn.execute("DELETE FROM link_rows")
+        conn.execute("DELETE FROM link_jobs")
+        try:
+            conn.execute(
+                "DELETE FROM sqlite_sequence WHERE name IN ('link_jobs','link_rows','link_failures','link_retry_events')"
+            )
+        except Exception:
+            pass
+        conn.commit()
+    finally:
+        conn.close()
+    deleted_ids = {int(j["id"]) for j in jobs}
+    for job in jobs:
+        _remove_job_artifacts(job)
+    # Also clean orphan folders/files left behind by earlier runs.
+    for base in (LINK_JOBS_DIR, LINK_UPLOADS_DIR):
+        if not base.exists():
+            continue
+        try:
+            for entry in list(base.iterdir()):
+                _remove_path_quiet(entry)
+        except Exception:
+            pass
+    with _control_lock:
+        _CONTROLS.clear()
+    return {"deleted": len(deleted_ids), "deleted_ids": sorted(deleted_ids)}
+
+
 def _write_outputs(job_id: int) -> dict[str, str]:
     job = get_link_job(job_id)
     if not job:
@@ -1822,20 +2122,102 @@ def _needs_ai(source_name: str | None, source_desc: str | None, is_image_case: b
 
 
 
-def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool) -> dict[str, Any]:
-    """Phase 1 (parallel, no LLM): scrape/download/free-fill. Returns a prep dict."""
+def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_mode: str | None = None) -> dict[str, Any]:
+    """Phase 1 (parallel, no LLM): scrape/download/free-fill. Returns a prep dict.
+
+    ``website_mode`` (website jobs only):
+      - ``"discovered"``: import discovery metadata (name/price/image/description)
+        directly without fetching the product page, then translate AR/EN.
+      - ``"fallback"``: scrape the product page as usual, then fill any missing
+        name/description/image from the discovery metadata.
+      - ``None``: regular Link Import behaviour.
+    """
     started = time.perf_counter()
     row_index = int(row.get("row_index") or 0)
     sku = str(row.get("sku") or f"ROW_{row_index}")
     source_url = row.get("source_url")
     image_url = row.get("image_url")
     try:
+        mode = str(website_mode or row.get("_website_mode") or "").strip().lower() or None
+        if mode not in ("discovered", "fallback"):
+            mode = None
+        disc_name = _clean_text(row.get("source_name")) or None
+        disc_desc = _clean_text(row.get("source_description")) or None
+        disc_price = row.get("source_price")
+        disc_currency = row.get("source_currency")
+        disc_image = image_url if isinstance(image_url, str) and image_url.startswith("http") else None
+
         # Fast path: skip page scrape when there is no product page to scrape,
         # or when source row already carries enough data (saves time/cost).
         source_has_basics = bool(image_url and (row.get("source_name") or row.get("source_price") is not None))
         url_is_direct_image = _url_kind(source_url or "") == "image_url"
         no_product_page = (not source_url) or url_is_direct_image or (source_url == image_url)
-        if (not use_ai and source_has_basics) or (no_product_page and image_url):
+
+        if mode == "discovered":
+            # Direct import from discovery metadata (name/price/image/description).
+            # Fill any gaps (e.g. missing description or sitemap-only rows) from the
+            # product page without overriding the discovered values.
+            scraped = {
+                "url_type": _url_kind(source_url or ""),
+                "domain": _domain(source_url or ""),
+                "product_id": _product_id_from_url(source_url or ""),
+                "scraped_name": disc_name,
+                "scraped_description": disc_desc,
+                "scraped_images": [disc_image] if disc_image else [],
+                "scraped_price": disc_price,
+                "currency": disc_currency,
+                "extraction_source": "discovered",
+            }
+            needs_enrich = bool(
+                source_url
+                and not no_product_page
+                and (not disc_name or not disc_desc or not disc_image or disc_price is None)
+            )
+            if needs_enrich:
+                try:
+                    page = scrape_product_page(source_url)
+                except Exception as e:
+                    page = {"error": f"fetch_failed:{type(e).__name__}"}
+                if page and not page.get("error"):
+                    used_page = False
+                    if not scraped.get("scraped_name") and page.get("scraped_name"):
+                        scraped["scraped_name"] = page["scraped_name"]
+                        used_page = True
+                    if not scraped.get("scraped_description") and page.get("scraped_description"):
+                        scraped["scraped_description"] = page["scraped_description"]
+                        used_page = True
+                    if not scraped.get("scraped_images") and page.get("scraped_images"):
+                        scraped["scraped_images"] = list(page["scraped_images"])
+                        used_page = True
+                    if disc_price is None and page.get("scraped_price") is not None:
+                        scraped["scraped_price"] = page["scraped_price"]
+                        used_page = True
+                    if not scraped.get("currency") and page.get("currency"):
+                        scraped["currency"] = page["currency"]
+                    if not scraped.get("brand") and page.get("brand"):
+                        scraped["brand"] = page["brand"]
+                    if page.get("warning"):
+                        scraped["warning"] = page["warning"]
+                    if used_page:
+                        src = str(page.get("extraction_source") or "").strip()
+                        scraped["extraction_source"] = (
+                            "discovered+" + src if src else "discovered+page"
+                        )
+                elif page and page.get("error"):
+                    if not (
+                        scraped.get("scraped_name")
+                        or scraped.get("scraped_description")
+                        or scraped.get("scraped_images")
+                    ):
+                        scraped["error"] = page.get("error")
+                    else:
+                        warn = "enrich_failed:" + str(page.get("error"))
+                        scraped["warning"] = (
+                            str(scraped["warning"]) + " | " + warn
+                            if scraped.get("warning")
+                            else warn
+                        )
+        elif (mode is None and ((not use_ai and source_has_basics) or (no_product_page and image_url))) or (mode == "fallback" and no_product_page and image_url):
             scraped = {
                 "url_type": _url_kind(source_url or image_url or ""),
                 "domain": _domain(source_url or image_url or ""),
@@ -1843,6 +2225,11 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool) -> dict[
                 "scraped_images": [image_url] if image_url else [],
                 "extraction_source": "source_row",
             }
+            if mode == "fallback":
+                if disc_name:
+                    scraped["scraped_name"] = disc_name
+                if disc_desc:
+                    scraped["scraped_description"] = disc_desc
             # Noon catalog JSON adds description/specs/extra images (never price);
             # the page price is scraped from the product HTML only.
             if source_url and _is_noon_url(source_url):
@@ -1863,9 +2250,31 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool) -> dict[
         else:
             scrape_target = source_url or image_url
             scraped = scrape_product_page(scrape_target) if scrape_target else {"url_type": "empty", "error": "missing_url"}
+            if mode == "fallback":
+                used_discovery = False
+                if not _clean_text(scraped.get("scraped_name")) and disc_name:
+                    scraped["scraped_name"] = disc_name
+                    used_discovery = True
+                if not _clean_text(scraped.get("scraped_description")) and disc_desc:
+                    scraped["scraped_description"] = disc_desc
+                    used_discovery = True
+                if not (scraped.get("scraped_images") or []) and disc_image:
+                    scraped["scraped_images"] = [disc_image]
+                    used_discovery = True
+                if used_discovery:
+                    src = str(scraped.get("extraction_source") or "").strip()
+                    if scraped.get("error"):
+                        scraped["extraction_source"] = "discovered_fallback"
+                    elif src and "discovered" not in src:
+                        scraped["extraction_source"] = src + "+discovered_fallback"
+                    elif not src:
+                        scraped["extraction_source"] = "discovered_fallback"
 
         scraped_images = list(scraped.get("scraped_images") or [])
-        if image_url and image_url.startswith("http") and image_url not in scraped_images:
+        if mode == "fallback" and scraped_images:
+            # Page images win in fallback mode; use the discovered image only when the page has none.
+            pass
+        elif image_url and image_url.startswith("http") and image_url not in scraped_images:
             scraped_images.insert(0, image_url)
         scraped_images = scraped_images[: _max_images()]
 
@@ -3522,6 +3931,9 @@ def run_link_job(
         raise ValueError("job not found")
 
     prev_summary = job.get("summary") or {}
+    website_mode = str(prev_summary.get("website_mode") or "").strip().lower()
+    if website_mode not in ("discovered", "fallback"):
+        website_mode = "fallback" if prev_summary.get("job_type") == "website" else None
     existing_rows = list(job.get("rows") or []) if resume else []
     existing_by_ri: dict[int, dict[str, Any]] = {}
     for r in existing_rows:
@@ -3625,7 +4037,8 @@ def run_link_job(
         state_lock = threading.Lock()
         # Rows already persisted by a previous paused/cancelled/errored run are kept.
         pending_unique = [
-            row for row in unique_items
+            ({**row, "_website_mode": website_mode} if website_mode else row)
+            for row in unique_items
             if int(row.get("row_index") or 0) not in existing_by_ri
         ]
 

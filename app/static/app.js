@@ -27,6 +27,15 @@ const state = {
   webRowsOffset: 0,
   webRowsLimit: 20,
   webRowsTotal: 0,
+  ttSourceFile: null,
+  ttTemplateFile: null,
+  ttInspect: null,
+  ttMapping: {},
+  ttPreview: null,
+  ttPreviewSig: null,
+  ttPresets: [],
+  ttBusy: false,
+  ttReqSeq: 0,
   activeJobKind: "link",
   user: null,
   authReady: false
@@ -266,6 +275,8 @@ function applyI18n() {
   updateFileLabels();
   if (state.batchData) { renderStats(); renderResults(); renderReview(); }
   if (state.mappingData) renderMapping(state.mappingData);
+  if (state.ttInspect) { renderTTPresetOptions(); renderTTMapping(); renderTTInspectMeta(); }
+  if (state.ttPreview) renderTTPreview();
   updateTopbar();
   const st = $("status");
   if (st) syncSidebarStatus(st.textContent || t("statusIdle"));
@@ -948,8 +959,8 @@ function updateTopbar() {
   const title = $("pageTitle");
   const eyebrow = $("pageEyebrow");
   const subtitle = $("pageSubtitle");
-  const pageKey = { upload: "navUpload", "link-import": "navLinkImport", "website-import": "navWebsiteImport", usage: "navUsage", progress: "navProgress", results: "navResults", review: "navReview", evaluate: "navEvaluate", settings: "navSettings" }[state.page] || "navUpload";
-  const subKey = { upload: "heroBody", "link-import": "linkImportHint", "website-import": "websiteImportHint", usage: "usageHint", progress: "progressHint", results: "insightsHint", review: "reviewHint", evaluate: "evaluateHint", settings: "settingsHint" }[state.page] || "heroBody";
+  const pageKey = { upload: "navUpload", "link-import": "navLinkImport", "website-import": "navWebsiteImport", "template-transfer": "navTemplateTransfer", usage: "navUsage", progress: "navProgress", results: "navResults", review: "navReview", evaluate: "navEvaluate", settings: "navSettings" }[state.page] || "navUpload";
+  const subKey = { upload: "heroBody", "link-import": "linkImportHint", "website-import": "websiteImportHint", "template-transfer": "templateTransferHint", usage: "usageHint", progress: "progressHint", results: "insightsHint", review: "reviewHint", evaluate: "evaluateHint", settings: "settingsHint" }[state.page] || "heroBody";
   if (title) title.textContent = t(pageKey);
   if (eyebrow) eyebrow.textContent = t("eyebrow");
   if (subtitle) subtitle.textContent = t(subKey);
@@ -978,6 +989,7 @@ function showPage(page) {
   if (page === "upload") loadRecent();
   if (page === "link-import") { if (state.linkJobId) { loadLinkRows().catch(()=>{}); pollLinkJob().catch(()=>{}); } }
   if (page === "website-import") { if (state.webJobId) { loadWebRows().catch(()=>{}); pollWebJob().catch(()=>{}); } }
+  if (page === "template-transfer") loadTemplatePresets().catch(() => {});
   if (page === "usage") loadUsage().catch(() => {});
 }
 
@@ -1003,6 +1015,7 @@ async function downloadLinkJobFile(kind, jobId = null) {
     log:    { url: `/api/link-jobs/${jid}/log`,    btn: jobId ? null : $("linkLogBtn"),    fallback: `link_import_${jid}_log.csv` },
     images: { url: `/api/link-jobs/${jid}/images`, btn: jobId ? null : $("linkImagesBtn"), fallback: `link_import_${jid}_images.zip` },
     excel:  { url: `/api/link-jobs/${jid}/export`, btn: jobId ? null : $("linkExportBtn"), fallback: `link_import_${jid}.xlsx` },
+    lyvo:   { url: `/api/link-jobs/${jid}/export?template=lyvo`, btn: jobId ? null : $("linkExportLyvoBtn"), fallback: `link_import_${jid}_lyvo.xlsx` },
   };
   const cfg = map[kind] || map.excel;
   const btn = cfg.btn;
@@ -1114,8 +1127,10 @@ async function startLinkJob() {
   setLinkProcessProgress(0, 'Processing: 0%');
   $("linkJobMeta").textContent = '';
   $("linkExportBtn").classList.add("hidden");
+  const lbtnLyvoStart = $("linkExportLyvoBtn"); if (lbtnLyvoStart) lbtnLyvoStart.classList.add("hidden");
   $("linkImagesBtn").classList.add("hidden");
   $("linkLogBtn").classList.add("hidden");
+  const lbtnDelStart = $("linkDeleteBtn"); if (lbtnDelStart) lbtnDelStart.classList.add("hidden");
   const rbtnStart = $("linkRetryBtn"); if (rbtnStart) rbtnStart.classList.add("hidden");
   const fbtnStart = $("linkRetryFullBtn"); if (fbtnStart) fbtnStart.classList.add("hidden");
   state.linkRetryInFlight = false;
@@ -1442,8 +1457,10 @@ function renderUsage(){
         ${canRetryMissing ? `<button class="btn-secondary small" data-uj="retry" data-id="${j.id}">${esc(t('linkRetryJob'))}</button>` : ''}
         ${canRetryFull ? `<button class="btn-secondary small" data-uj="full" data-id="${j.id}">${esc(t('linkRetryFull'))}</button>` : ''}
         <button class="btn-secondary small" data-uj="excel" data-id="${j.id}" ${hasOut?'':'disabled'}>Excel</button>
+        <button class="btn-secondary small" data-uj="lyvo" data-id="${j.id}">LYVO</button>
         <button class="btn-secondary small" data-uj="images" data-id="${j.id}">ZIP</button>
         <button class="btn-secondary small" data-uj="log" data-id="${j.id}">Log</button>
+        <button class="btn-secondary small" data-uj="delete" data-id="${j.id}">${esc(t('usageDeleteJob'))}</button>
       </td>
     </tr>`;
   }).join('');
@@ -1487,6 +1504,89 @@ function renderRetryLog() {
       </td>
     </tr>`;
   }).join('');
+}
+
+function resetLinkJobView() {
+  if (state.linkJobPoll) { clearInterval(state.linkJobPoll); state.linkJobPoll = null; }
+  state.linkJobId = null;
+  state.linkRunning = false;
+  state.linkRetryInFlight = false;
+  state.linkRowsOffset = 0;
+  state.linkRowsTotal = 0;
+  state._linkRowsLastFetch = 0;
+  try { localStorage.removeItem('muraqib_link_job_id'); } catch {}
+  ["linkExportBtn", "linkExportLyvoBtn", "linkImagesBtn", "linkLogBtn", "linkRetryBtn", "linkRetryFullBtn", "linkDeleteBtn", "linkPauseBtn", "linkResumeBtn", "linkCancelBtn"].forEach((id) => {
+    const el = $(id);
+    if (el) el.classList.add("hidden");
+  });
+  setLinkRunning(false);
+  setLinkProcessProgress(0, "Processing: 0%");
+  if ($("linkJobStatus")) $("linkJobStatus").textContent = "";
+  if ($("linkJobMeta")) $("linkJobMeta").textContent = "";
+  if ($("linkRowsBody")) $("linkRowsBody").innerHTML = `<tr><td colspan="14" class="empty">${esc(t("noData"))}</td></tr>`;
+  if ($("linkRowsMeta")) $("linkRowsMeta").textContent = "";
+  if ($("linkPageInfo")) $("linkPageInfo").textContent = "";
+}
+
+function resetWebJobView() {
+  if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
+  state.webJobId = null;
+  state.webRunning = false;
+  state.webRetryInFlight = false;
+  state.webRowsOffset = 0;
+  state.webRowsTotal = 0;
+  state._webRowsLastFetch = 0;
+  try { localStorage.removeItem('muraqib_web_job_id'); } catch {}
+  ["webRetryBtn", "webRetryFullBtn", "webDeleteBtn", "webCancelBtn", "webPauseBtn", "webResumeBtn"].forEach((id) => {
+    const el = $(id);
+    if (el) el.classList.add("hidden");
+  });
+  setWebRunning(false);
+  setWebOutputButtons(false);
+  setWebProcessProgress(0, "Processing: 0%");
+  if ($("webJobStatus")) $("webJobStatus").textContent = "";
+  if ($("webJobMeta")) $("webJobMeta").textContent = "";
+  if ($("webRowsBody")) $("webRowsBody").innerHTML = `<tr><td colspan="11" class="empty">${esc(t("noData"))}</td></tr>`;
+  if ($("webRowsMeta")) $("webRowsMeta").textContent = "";
+  if ($("webPageInfo")) $("webPageInfo").textContent = "";
+}
+
+async function deleteLinkJobById(id) {
+  const jid = Number(id || 0);
+  if (!jid) return false;
+  if (!window.confirm(t("deleteJobConfirm").replace("{id}", String(jid)))) return false;
+  try {
+    const res = await fetch(`/api/link-jobs/${jid}`, { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("jobDeleteFailed"));
+    if (state.linkJobId === jid) resetLinkJobView();
+    if (state.webJobId === jid) resetWebJobView();
+    if (state.page === "usage") await loadUsage().catch(() => {});
+    toast(t("jobDeleted"), "success");
+    return true;
+  } catch (err) {
+    toast(err.message || t("jobDeleteFailed"), "error");
+    return false;
+  }
+}
+
+async function deleteAllJobs() {
+  if (!window.confirm(t("deleteAllJobsConfirm"))) return;
+  const btn = $("usageClearAllBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/api/link-jobs", { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || t("jobDeleteFailed"));
+    resetLinkJobView();
+    resetWebJobView();
+    await loadUsage().catch(() => {});
+    toast(`${t("allJobsDeleted")} (${data.deleted ?? 0})`, "success");
+  } catch (err) {
+    toast(err.message || t("jobDeleteFailed"), "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function openUsageJob(id) {
@@ -1583,7 +1683,11 @@ function bindUsageActions(){
         }
         return;
       }
-      if (action === 'excel' || action === 'images' || action === 'log') {
+      if (action === 'delete') {
+        await deleteLinkJobById(id);
+        return;
+      }
+      if (action === 'excel' || action === 'lyvo' || action === 'images' || action === 'log') {
         await downloadLinkJobFile(action, id);
       }
     });
@@ -1600,6 +1704,7 @@ function bindUsageActions(){
     });
   }
   $("usageRefreshBtn")?.addEventListener('click', () => loadUsage());
+  $("usageClearAllBtn")?.addEventListener('click', deleteAllJobs);
   $("usageRetryRefreshBtn")?.addEventListener('click', () => loadRetryLog());
   $("usageApplyBtn")?.addEventListener('click', () => renderUsage());
   $("usageResetBtn")?.addEventListener('click', () => {
@@ -1685,12 +1790,17 @@ async function pollLinkJob() {
       loadLinkRows().catch(()=>{});
     }
 
+    const ldel = $("linkDeleteBtn");
+    if (ldel && state.linkJobId) ldel.classList.remove("hidden");
+
     // show download buttons whenever rows exist (even during running)
     if (state.linkJobId && (processed > 0 || data.status === "done" || data.status === "cancelled")) {
       $("linkExportBtn").classList.remove("hidden");
+      if ($("linkExportLyvoBtn")) $("linkExportLyvoBtn").classList.remove("hidden");
       $("linkImagesBtn").classList.remove("hidden");
       $("linkLogBtn").classList.remove("hidden");
       $("linkExportBtn").onclick = () => downloadLinkJobFile('excel');
+      if ($("linkExportLyvoBtn")) $("linkExportLyvoBtn").onclick = () => downloadLinkJobFile('lyvo');
       $("linkImagesBtn").onclick = () => downloadLinkJobFile('images');
       $("linkLogBtn").onclick = () => downloadLinkJobFile('log');
     }
@@ -1767,8 +1877,12 @@ function setWebRunning(on, allowCancel = true) {
   const cancel = $("webCancelBtn");
   const pause = $("webPauseBtn");
   const resume = $("webResumeBtn");
+  const useAi = $("webUseAi");
+  const useDisc = $("webUseDiscovered");
   if (start) start.disabled = !!on;
   if (discover) discover.disabled = !!on || state.webDiscovering;
+  if (useAi) useAi.disabled = !!on;
+  if (useDisc) useDisc.disabled = !!on;
   if (cancel) {
     cancel.classList.toggle("hidden", !(on && allowCancel));
     cancel.disabled = false;
@@ -1811,7 +1925,7 @@ function setWebProcessProgress(pct, label) {
 }
 
 function setWebOutputButtons(show) {
-  ["webExportBtn", "webImagesBtn", "webLogBtn"].forEach((id) => {
+  ["webExportBtn", "webExportLyvoBtn", "webImagesBtn", "webLogBtn"].forEach((id) => {
     const el = $(id);
     if (el) el.classList.toggle("hidden", !show);
   });
@@ -1863,6 +1977,10 @@ function renderWebPreview() {
     if (data.truncated) bits.push(`displayed ${products.length}`);
     meta.textContent = bits.join(" · ");
   }
+  const expBtn = $("webExportPreviewBtn");
+  if (expBtn) expBtn.classList.toggle("hidden", !products.length);
+  const expLyvoBtn = $("webExportPreviewLyvoBtn");
+  if (expLyvoBtn) expLyvoBtn.classList.toggle("hidden", !products.length);
   const warn = $("webPreviewWarnings");
   if (warn) {
     const parts = [];
@@ -1891,6 +2009,52 @@ function renderWebPreview() {
     </tr>`;
   }).join("");
   updateWebSelectAllState();
+}
+
+async function exportWebPreview(template = "standard") {
+  const data = state.webPreview;
+  const products = Array.isArray(data && data.products) ? data.products : [];
+  if (!products.length) {
+    toast(t("websiteNoProducts"), "error");
+    return;
+  }
+  const isLyvo = String(template || "").toLowerCase() === "lyvo";
+  const btn = $(isLyvo ? "webExportPreviewLyvoBtn" : "webExportPreviewBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/api/website-import/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: data.url || state.webPreviewInput || "",
+        platform: data.platform || null,
+        template: isLyvo ? "lyvo" : "standard",
+        products,
+      }),
+    });
+    if (!res.ok) {
+      let msg = t("statusError");
+      try {
+        const j = await res.json();
+        msg = j.detail || msg;
+      } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = isLyvo ? "discovered_products_lyvo.xlsx" : "discovered_products.xlsx";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast(t("websiteExportPreviewDone"), "success");
+  } catch (err) {
+    toast(err.message || t("statusError"), "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function discoverWebsite() {
@@ -1937,6 +2101,7 @@ async function startWebsiteJob() {
   const url = String(($("webUrl") && $("webUrl").value) || "").trim();
   const limit = Math.max(0, Number(($("webLimit") && $("webLimit").value) || 0) || 0);
   const useAi = !!($("webUseAi") && $("webUseAi").checked);
+  const useDiscovered = !!($("webUseDiscovered") && $("webUseDiscovered").checked);
   const preview = state.webPreview;
   const samePreview = !!(preview && state.webPreviewInput && state.webPreviewInput === url);
   let selectedProducts = [];
@@ -1960,8 +2125,15 @@ async function startWebsiteJob() {
   setWebOutputButtons(false);
   if ($("webRetryBtn")) $("webRetryBtn").classList.add("hidden");
   if ($("webRetryFullBtn")) $("webRetryFullBtn").classList.add("hidden");
+  if ($("webDeleteBtn")) $("webDeleteBtn").classList.add("hidden");
   try {
-    const payload = { url, limit, use_ai: useAi };
+    const payload = {
+      url,
+      limit,
+      use_ai: useAi,
+      website_mode: useDiscovered ? "discovered" : "fallback",
+      discovered_only: useDiscovered,
+    };
     if (selectedProducts.length) {
       payload.products = selectedProducts;
       payload.platform = previewPlatform;
@@ -1982,7 +2154,7 @@ async function startWebsiteJob() {
     const body = $("webRowsBody");
     if (body) body.innerHTML = `<tr><td colspan="11" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
     $("webJobStatus").textContent = `Job #${data.job_id} queued`;
-    $("webJobMeta").textContent = `${t("websiteDiscoveredTotal")}: ${data.discovered_total ?? data.total_rows ?? "?"} | ${t("websitePlatform")}: ${data.platform || "-"} | ai=${useAi ? "on" : "off"}`;
+    $("webJobMeta").textContent = `${t("websiteDiscoveredTotal")}: ${data.discovered_total ?? data.total_rows ?? "?"} | ${t("websitePlatform")}: ${data.platform || "-"} | ai=${useAi ? "on" : "off"} | ${t(useDiscovered ? "websiteModeDirect" : "websiteModeFallback")}`;
     setStatus(t("websiteStarted"));
     toast(t("websiteStarted"), "info");
     if (state.webJobPoll) { clearInterval(state.webJobPoll); state.webJobPoll = null; }
@@ -2116,6 +2288,9 @@ async function pollWebJob() {
     const parts = [];
     if (summary.site_url) parts.push(summary.site_url);
     if (summary.platform) parts.push(`${t("websitePlatform")}: ${summary.platform}`);
+    if (summary.website_mode) {
+      parts.push(t(summary.website_mode === "discovered" ? "websiteModeDirect" : "websiteModeFallback"));
+    }
     parts.push(`ok: ${summary.ok ?? 0}`, `errors: ${summary.errors ?? 0}`);
     if (summary.avg_ms) parts.push(`avg ${Math.round(summary.avg_ms)}ms/row`);
     if (summary.deduped) parts.push(`dedup: ${summary.deduped}`);
@@ -2134,6 +2309,8 @@ async function pollWebJob() {
 
     const hasOutput = !!state.webJobId && (processed > 0 || status === "done" || status === "cancelled" || status === "paused");
     setWebOutputButtons(hasOutput);
+    const wdel = $("webDeleteBtn");
+    if (wdel && state.webJobId) wdel.classList.remove("hidden");
 
     if (isActive && !state.webJobPoll) {
       state.webJobPoll = setInterval(pollWebJob, 1500);
@@ -2268,18 +2445,593 @@ async function cancelWebsiteJob() {
   }
 }
 
+/* ---------------- Template Transfer (نقل بيانات لقالب) ---------------- */
+
+function ttNormHeader(value) {
+  return String(value ?? "").trim().toLowerCase().replace(/[\s_\-]+/g, "");
+}
+
+function ttErrorText(detail) {
+  const code = String(detail || "").trim();
+  if (!code) return t("templateError");
+  const pack = I18N[state.lang] || I18N.ar;
+  const key = "ttErr_" + code;
+  if (pack[key]) return pack[key];
+  if (I18N.ar[key]) return I18N.ar[key];
+  return code;
+}
+
+function ttHasMapping() {
+  return !!state.ttInspect && Object.keys(state.ttMapping || {}).length > 0;
+}
+
+function ttMappingPayload() {
+  return Object.entries(state.ttMapping || {}).map(([target, source]) => ({
+    target: Number(target),
+    source: Number(source),
+  }));
+}
+
+function ttSignature() {
+  if (!state.ttInspect) return "";
+  const src = state.ttInspect.source || {};
+  const tpl = state.ttInspect.template || {};
+  const mapping = Object.entries(state.ttMapping || {})
+    .sort((a, b) => Number(a[0]) - Number(b[0]))
+    .map(([k, v]) => `${k}:${v}`)
+    .join(",");
+  return `${src.sheet}|${src.header_row}|${tpl.sheet}|${tpl.header_row}|${mapping}`;
+}
+
+function ttColumnLabel(col, isSource) {
+  const header = String((col && col.header) || "").trim();
+  const fallback = t(isSource ? "templateSourceColumnN" : "templateColumnN").replace("{n}", String(col.index));
+  return `${col.letter || ""} — ${header || fallback}`;
+}
+
+function ttValueText(value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "object") { try { return JSON.stringify(value); } catch { return String(value); } }
+  return String(value);
+}
+
+function ttUpdateButtons() {
+  const hasMap = ttHasMapping();
+  const previewBtn = $("ttPreviewBtn");
+  if (previewBtn) previewBtn.disabled = state.ttBusy || !hasMap;
+  const exportBtn = $("ttExportBtn");
+  if (exportBtn) {
+    const fresh = !!state.ttPreview && state.ttPreviewSig === ttSignature();
+    exportBtn.disabled = state.ttBusy || !hasMap || !fresh;
+  }
+}
+
+function ttRenderMappingMeta() {
+  const meta = $("ttMappingMeta");
+  if (!meta || !state.ttInspect) return;
+  const total = ((state.ttInspect.template && state.ttInspect.template.columns) || []).length;
+  const mapped = Object.keys(state.ttMapping || {}).length;
+  meta.textContent = t("templateMappedCount").replace("{mapped}", String(mapped)).replace("{total}", String(total));
+  ttUpdateButtons();
+}
+
+function ttInvalidatePreview() {
+  state.ttPreview = null;
+  state.ttPreviewSig = null;
+  const card = $("ttPreviewCard");
+  if (card) card.classList.add("hidden");
+  ttUpdateButtons();
+}
+
+function ttResetInspection() {
+  state.ttReqSeq += 1;
+  state.ttInspect = null;
+  state.ttMapping = {};
+  state.ttPreview = null;
+  state.ttPreviewSig = null;
+  state.ttBusy = false;
+  const config = $("ttConfigCard");
+  if (config) config.classList.add("hidden");
+  const preview = $("ttPreviewCard");
+  if (preview) preview.classList.add("hidden");
+  if ($("ttStatus")) $("ttStatus").textContent = "";
+  if ($("ttActionStatus")) $("ttActionStatus").textContent = "";
+  if ($("ttInspectBtn")) $("ttInspectBtn").disabled = false;
+  ttUpdateButtons();
+}
+
+function ttOnFileChange(side, input) {
+  const file = (input.files && input.files[0]) || null;
+  if (side === "source") {
+    state.ttSourceFile = file;
+    if ($("ttSourceName")) $("ttSourceName").textContent = file ? file.name : ".xlsx / .xlsm";
+  } else {
+    state.ttTemplateFile = file;
+    if ($("ttTemplateName")) $("ttTemplateName").textContent = file ? file.name : ".xlsx / .xlsm";
+  }
+  ttResetInspection();
+  if (state.ttSourceFile && state.ttTemplateFile) inspectTemplateTransfer().catch(() => {});
+}
+
+function ttInspectFormData() {
+  const fd = new FormData();
+  fd.append("source_file", state.ttSourceFile, state.ttSourceFile.name);
+  fd.append("template_file", state.ttTemplateFile, state.ttTemplateFile.name);
+  if (state.ttInspect) {
+    const ss = $("ttSourceSheet"), ts = $("ttTemplateSheet");
+    const sr = $("ttSourceHeaderRow"), tr = $("ttTemplateHeaderRow");
+    if (ss && ss.value) fd.append("source_sheet", ss.value);
+    if (ts && ts.value) fd.append("template_sheet", ts.value);
+    if (sr && sr.value) fd.append("source_header_row", sr.value);
+    if (tr && tr.value) fd.append("template_header_row", tr.value);
+  }
+  return fd;
+}
+
+function ttRequestFormData(extra) {
+  const fd = new FormData();
+  fd.append("source_file", state.ttSourceFile, state.ttSourceFile.name);
+  fd.append("template_file", state.ttTemplateFile, state.ttTemplateFile.name);
+  if (state.ttInspect) {
+    fd.append("source_sheet", state.ttInspect.source.sheet || "");
+    fd.append("source_header_row", String(state.ttInspect.source.header_row || 1));
+    fd.append("template_sheet", state.ttInspect.template.sheet || "");
+    fd.append("template_header_row", String(state.ttInspect.template.header_row || 1));
+  }
+  Object.entries(extra || {}).forEach(([k, v]) => {
+    if (v !== undefined && v !== null) fd.append(k, String(v));
+  });
+  return fd;
+}
+
+function renderTTSelectors() {
+  if (!state.ttInspect) return;
+  const src = state.ttInspect.source || {};
+  const tpl = state.ttInspect.template || {};
+  const fill = (id, names, selected) => {
+    const sel = $(id);
+    if (!sel) return;
+    sel.innerHTML = (names || []).map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+    if (selected) sel.value = selected;
+  };
+  fill("ttSourceSheet", src.sheets || [], src.sheet);
+  fill("ttTemplateSheet", tpl.sheets || [], tpl.sheet);
+  if ($("ttSourceHeaderRow")) $("ttSourceHeaderRow").value = src.header_row || 1;
+  if ($("ttTemplateHeaderRow")) $("ttTemplateHeaderRow").value = tpl.header_row || 1;
+}
+
+function renderTTInspectMeta() {
+  if (!state.ttInspect) return;
+  const src = state.ttInspect.source || {};
+  const tpl = state.ttInspect.template || {};
+  const meta = $("ttInspectMeta");
+  if (!meta) return;
+  const srcCols = (src.columns || []).length;
+  const tplCols = (tpl.columns || []).length;
+  meta.textContent = `${t("templateSourceInfo")
+    .replace("{sheet}", src.sheet || "")
+    .replace("{cols}", String(srcCols))
+    .replace("{rows}", String(src.max_row || 0))} · ${t("templateTargetInfo")
+    .replace("{sheet}", tpl.sheet || "")
+    .replace("{cols}", String(tplCols))}`;
+}
+
+function renderTTMapping() {
+  const body = $("ttMappingBody");
+  if (!body) return;
+  if (!state.ttInspect) {
+    body.innerHTML = `<tr><td colspan="2" class="empty">${esc(t("noData"))}</td></tr>`;
+    ttRenderMappingMeta();
+    return;
+  }
+  const srcCols = (state.ttInspect.source && state.ttInspect.source.columns) || [];
+  const tplCols = (state.ttInspect.template && state.ttInspect.template.columns) || [];
+  if (!tplCols.length) {
+    body.innerHTML = `<tr><td colspan="2" class="empty">${esc(t("noData"))}</td></tr>`;
+    ttRenderMappingMeta();
+    return;
+  }
+  const srcOptions = srcCols.map((c) => `<option value="${c.index}">${esc(ttColumnLabel(c, true))}</option>`).join("");
+  body.innerHTML = tplCols.map((col) => {
+    const selected = state.ttMapping && state.ttMapping[col.index] ? String(state.ttMapping[col.index]) : "";
+    const options = `<option value="">${esc(t("templateLeaveUnmapped"))}</option>` + srcOptions;
+    const targetText = String((col && col.header) || "").trim() || t("templateColumnN").replace("{n}", String(col.index));
+    return `<tr>
+      <td><span class="badge mono">${esc(col.letter || col.index)}</span> ${esc(targetText)}</td>
+      <td><select class="pill select tt-map-select" data-tt-target="${col.index}">${options}</select></td>
+    </tr>`;
+  }).join("");
+  body.querySelectorAll("select[data-tt-target]").forEach((sel) => {
+    const key = Number(sel.dataset.ttTarget);
+    sel.value = state.ttMapping && state.ttMapping[key] ? String(state.ttMapping[key]) : "";
+  });
+  ttRenderMappingMeta();
+}
+
+function autoMapTemplateTransfer(showEmptyToast) {
+  if (!state.ttInspect) return;
+  const srcCols = (state.ttInspect.source && state.ttInspect.source.columns) || [];
+  const tplCols = (state.ttInspect.template && state.ttInspect.template.columns) || [];
+  const byName = new Map();
+  srcCols.forEach((c) => {
+    const key = ttNormHeader(c.header);
+    if (key && !byName.has(key)) byName.set(key, c.index);
+  });
+  const mapping = {};
+  tplCols.forEach((c) => {
+    const key = ttNormHeader(c.header);
+    if (key && byName.has(key)) mapping[c.index] = byName.get(key);
+  });
+  state.ttMapping = mapping;
+  ttInvalidatePreview();
+  renderTTMapping();
+  if (showEmptyToast && !Object.keys(mapping).length) toast(t("templateAutoMapNone"), "info");
+}
+
+function renderTTPresetOptions() {
+  const sel = $("ttPresetSelect");
+  if (!sel) return;
+  const current = sel.value;
+  const opts = [`<option value="">${esc(t("templatePresetPlaceholder"))}</option>`]
+    .concat((state.ttPresets || []).map((p) => `<option value="${p.id}">${esc(p.name)}</option>`));
+  sel.innerHTML = opts.join("");
+  if (current && (state.ttPresets || []).some((p) => String(p.id) === String(current))) {
+    sel.value = current;
+  }
+}
+
+function renderTTPreview() {
+  const head = $("ttPreviewHead");
+  const body = $("ttPreviewBody");
+  const meta = $("ttPreviewMeta");
+  const warningsEl = $("ttPreviewWarnings");
+  if (!head || !body) return;
+  const data = state.ttPreview;
+  if (!data) {
+    head.innerHTML = "";
+    body.innerHTML = `<tr><td class="empty">${esc(t("noData"))}</td></tr>`;
+    if (meta) meta.textContent = "";
+    if (warningsEl) warningsEl.textContent = "";
+    return;
+  }
+  const cols = data.columns || (data.headers || []).map((header, i) => ({ index: i + 1, letter: "", header }));
+  head.innerHTML = `<tr>${cols.map((col, i) => {
+    const label = String(col.header || "").trim() || t("templateColumnN").replace("{n}", String(col.index || i + 1));
+    return `<th title="${esc(col.letter || "")}">${esc(label)}</th>`;
+  }).join("")}</tr>`;
+  const rows = data.rows || [];
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="${Math.max(1, cols.length)}" class="empty">${esc(t("templatePreviewEmpty"))}</td></tr>`;
+  } else {
+    body.innerHTML = rows.map((row) => `<tr>${cols.map((_, i) => `<td>${esc(ttValueText(row[i]))}</td>`).join("")}</tr>`).join("");
+  }
+  if (meta) {
+    meta.textContent = t("templatePreviewMeta")
+      .replace("{rows}", String(data.source_rows ?? 0))
+      .replace("{shown}", String(rows.length));
+  }
+  if (warningsEl) {
+    const codes = data.warnings || [];
+    warningsEl.innerHTML = codes.length
+      ? `<strong>${esc(t("templateWarnings"))}:</strong> ${codes.map((c) => esc(ttErrorText(c))).join(" · ")}`
+      : "";
+  }
+}
+
+async function inspectTemplateTransfer() {
+  if (!state.ttSourceFile || !state.ttTemplateFile) {
+    toast(t("templateSelectBothFiles"), "error");
+    return;
+  }
+  const seq = ++state.ttReqSeq;
+  state.ttBusy = true;
+  if ($("ttInspectBtn")) $("ttInspectBtn").disabled = true;
+  if ($("ttStatus")) $("ttStatus").textContent = t("templateInspecting");
+  ttUpdateButtons();
+  try {
+    const res = await fetch("/api/template-transfer/inspect", { method: "POST", body: ttInspectFormData() });
+    const data = await res.json().catch(() => ({}));
+    if (seq !== state.ttReqSeq) return;
+    if (!res.ok) throw new Error(ttErrorText(data.detail));
+    state.ttInspect = data;
+    state.ttMapping = {};
+    state.ttPreview = null;
+    state.ttPreviewSig = null;
+    renderTTSelectors();
+    renderTTInspectMeta();
+    autoMapTemplateTransfer(false);
+    const config = $("ttConfigCard");
+    if (config) config.classList.remove("hidden");
+    if ($("ttPreviewCard")) $("ttPreviewCard").classList.add("hidden");
+    if ($("ttStatus")) $("ttStatus").textContent = "";
+  } catch (err) {
+    if (seq !== state.ttReqSeq) return;
+    if (state.ttInspect) renderTTSelectors();
+    const msg = err.message || t("templateError");
+    if ($("ttStatus")) $("ttStatus").textContent = msg;
+    toast(msg, "error");
+  } finally {
+    if (seq === state.ttReqSeq) {
+      state.ttBusy = false;
+      if ($("ttInspectBtn")) $("ttInspectBtn").disabled = false;
+      ttUpdateButtons();
+    }
+  }
+}
+
+function ttSelectionChanged() {
+  if (!state.ttInspect || state.ttBusy) {
+    if (state.ttInspect) renderTTSelectors();
+    return;
+  }
+  inspectTemplateTransfer().catch(() => {});
+}
+
+async function previewTemplateTransfer() {
+  if (!state.ttInspect) return;
+  if (!ttHasMapping()) {
+    toast(t("templateNeedMapping"), "error");
+    return;
+  }
+  const seq = ++state.ttReqSeq;
+  state.ttBusy = true;
+  if ($("ttActionStatus")) $("ttActionStatus").textContent = t("templatePreviewing");
+  ttUpdateButtons();
+  try {
+    const fd = ttRequestFormData({ mapping: JSON.stringify(ttMappingPayload()), preview_limit: 15 });
+    const res = await fetch("/api/template-transfer/preview", { method: "POST", body: fd });
+    const data = await res.json().catch(() => ({}));
+    if (seq !== state.ttReqSeq) return;
+    if (!res.ok) throw new Error(ttErrorText(data.detail));
+    state.ttPreview = data;
+    state.ttPreviewSig = ttSignature();
+    renderTTPreview();
+    const card = $("ttPreviewCard");
+    if (card) card.classList.remove("hidden");
+    if ($("ttActionStatus")) $("ttActionStatus").textContent = "";
+  } catch (err) {
+    if (seq !== state.ttReqSeq) return;
+    const msg = err.message || t("templateError");
+    if ($("ttActionStatus")) $("ttActionStatus").textContent = msg;
+    toast(msg, "error");
+  } finally {
+    if (seq === state.ttReqSeq) {
+      state.ttBusy = false;
+      ttUpdateButtons();
+    }
+  }
+}
+
+async function exportTemplateTransfer() {
+  if (!state.ttInspect) return;
+  if (!ttHasMapping()) {
+    toast(t("templateNeedMapping"), "error");
+    return;
+  }
+  if (!state.ttPreview || state.ttPreviewSig !== ttSignature()) {
+    await previewTemplateTransfer();
+    if (!state.ttPreview || state.ttPreviewSig !== ttSignature()) return;
+  }
+  const seq = ++state.ttReqSeq;
+  state.ttBusy = true;
+  const exportBtn = $("ttExportBtn");
+  const originalLabel = exportBtn ? exportBtn.textContent : "";
+  if (exportBtn) exportBtn.textContent = t("templateExporting");
+  if ($("ttActionStatus")) $("ttActionStatus").textContent = t("templateExporting");
+  ttUpdateButtons();
+  try {
+    const fd = ttRequestFormData({ mapping: JSON.stringify(ttMappingPayload()) });
+    const res = await fetch("/api/template-transfer/export", { method: "POST", body: fd });
+    if (seq !== state.ttReqSeq) return;
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(ttErrorText(data.detail));
+    }
+    const blob = await res.blob();
+    const ext = /\.xlsm$/i.test((state.ttTemplateFile && state.ttTemplateFile.name) || "") ? ".xlsm" : ".xlsx";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `template_transfer${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    if ($("ttActionStatus")) $("ttActionStatus").textContent = "";
+    toast(t("templateExported"), "ok");
+  } catch (err) {
+    if (seq !== state.ttReqSeq) return;
+    const msg = err.message || t("templateError");
+    if ($("ttActionStatus")) $("ttActionStatus").textContent = msg;
+    toast(msg, "error");
+  } finally {
+    if (seq === state.ttReqSeq) {
+      state.ttBusy = false;
+      if (exportBtn) exportBtn.textContent = originalLabel || t("templateExportBtn");
+      ttUpdateButtons();
+    }
+  }
+}
+
+async function loadTemplatePresets() {
+  try {
+    const res = await fetch("/api/template-transfer/presets");
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    state.ttPresets = Array.isArray(data.presets) ? data.presets : [];
+    renderTTPresetOptions();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function saveTemplatePreset() {
+  if (!state.ttInspect) return;
+  const nameInput = $("ttPresetName");
+  const name = String((nameInput && nameInput.value) || "").trim();
+  if (!name) {
+    toast(t("templatePresetNameRequired"), "error");
+    if (nameInput) nameInput.focus();
+    return;
+  }
+  if (!ttHasMapping()) {
+    toast(t("templateNeedMapping"), "error");
+    return;
+  }
+  const tplCols = (state.ttInspect.template && state.ttInspect.template.columns) || [];
+  const srcCols = (state.ttInspect.source && state.ttInspect.source.columns) || [];
+  const srcByIdx = new Map(srcCols.map((c) => [c.index, c]));
+  const entries = Object.entries(state.ttMapping || {}).map(([tIdx, sIdx]) => {
+    const tCol = tplCols.find((c) => c.index === Number(tIdx)) || {};
+    const sCol = srcByIdx.get(Number(sIdx)) || {};
+    return {
+      target_header: String(tCol.header || ""),
+      target_index: Number(tIdx),
+      source_header: String(sCol.header || ""),
+      source_index: Number(sIdx),
+    };
+  });
+  try {
+    const res = await fetch("/api/template-transfer/presets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        template_headers: tplCols.map((c) => String(c.header || "")),
+        entries,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(ttErrorText(data.detail));
+    await loadTemplatePresets();
+    const sel = $("ttPresetSelect");
+    if (sel && data.id) sel.value = String(data.id);
+    toast(t("templatePresetSaved"), "ok");
+  } catch (err) {
+    toast(err.message || t("templateError"), "error");
+  }
+}
+
+function applyTemplatePreset() {
+  if (!state.ttInspect) return;
+  const sel = $("ttPresetSelect");
+  const id = Number((sel && sel.value) || 0);
+  const preset = (state.ttPresets || []).find((p) => p.id === id);
+  if (!preset) {
+    toast(t("templateSelectPreset"), "error");
+    return;
+  }
+  const tplCols = (state.ttInspect.template && state.ttInspect.template.columns) || [];
+  const srcCols = (state.ttInspect.source && state.ttInspect.source.columns) || [];
+  const buildLookup = (cols) => {
+    const byName = new Map();
+    const byIndex = new Map();
+    cols.forEach((c) => {
+      const key = ttNormHeader(c.header);
+      if (key && !byName.has(key)) byName.set(key, c);
+      byIndex.set(c.index, c);
+    });
+    return { byName, byIndex };
+  };
+  const tplLookup = buildLookup(tplCols);
+  const srcLookup = buildLookup(srcCols);
+  const mapping = {};
+  let applied = 0;
+  (preset.entries || []).forEach((entry) => {
+    const targetKey = ttNormHeader(entry.target_header);
+    let tCol = targetKey ? tplLookup.byName.get(targetKey) : null;
+    if (!tCol && !targetKey && entry.target_index != null) {
+      tCol = tplLookup.byIndex.get(Number(entry.target_index)) || null;
+    }
+    const sourceKey = ttNormHeader(entry.source_header);
+    let sCol = sourceKey ? srcLookup.byName.get(sourceKey) : null;
+    if (!sCol && !sourceKey && entry.source_index != null) {
+      sCol = srcLookup.byIndex.get(Number(entry.source_index)) || null;
+    }
+    if (tCol && sCol) {
+      mapping[tCol.index] = sCol.index;
+      applied += 1;
+    }
+  });
+  state.ttMapping = mapping;
+  ttInvalidatePreview();
+  renderTTMapping();
+  if (applied > 0) {
+    toast(t("templatePresetApplied").replace("{n}", String(applied)), "ok");
+  } else {
+    toast(t("templatePresetNoMatch"), "error");
+  }
+}
+
+async function deleteTemplatePreset() {
+  const sel = $("ttPresetSelect");
+  const id = Number((sel && sel.value) || 0);
+  const preset = (state.ttPresets || []).find((p) => p.id === id);
+  if (!preset) {
+    toast(t("templateSelectPreset"), "error");
+    return;
+  }
+  if (!window.confirm(t("templatePresetDeleteConfirm").replace("{name}", preset.name))) return;
+  try {
+    const res = await fetch(`/api/template-transfer/presets/${id}`, { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(ttErrorText(data.detail));
+    await loadTemplatePresets();
+    if (sel) sel.value = "";
+    toast(t("templatePresetDeleted"), "ok");
+  } catch (err) {
+    toast(err.message || t("templateError"), "error");
+  }
+}
+
+function bindTemplateTransferActions() {
+  const on = (id, evt, fn) => { const el = $(id); if (el) el.addEventListener(evt, fn); };
+  on("ttSourceInput", "change", (e) => ttOnFileChange("source", e.target));
+  on("ttTemplateInput", "change", (e) => ttOnFileChange("template", e.target));
+  on("ttInspectBtn", "click", () => inspectTemplateTransfer().catch(() => {}));
+  on("ttSourceSheet", "change", ttSelectionChanged);
+  on("ttTemplateSheet", "change", ttSelectionChanged);
+  on("ttSourceHeaderRow", "change", ttSelectionChanged);
+  on("ttTemplateHeaderRow", "change", ttSelectionChanged);
+  on("ttAutoMapBtn", "click", () => autoMapTemplateTransfer(true));
+  on("ttClearMapBtn", "click", () => {
+    state.ttMapping = {};
+    ttInvalidatePreview();
+    renderTTMapping();
+  });
+  on("ttPreviewBtn", "click", () => previewTemplateTransfer().catch(() => {}));
+  on("ttExportBtn", "click", () => exportTemplateTransfer().catch(() => {}));
+  on("ttApplyPresetBtn", "click", applyTemplatePreset);
+  on("ttSavePresetBtn", "click", () => saveTemplatePreset().catch(() => {}));
+  on("ttDeletePresetBtn", "click", () => deleteTemplatePreset().catch(() => {}));
+  on("ttMappingBody", "change", (e) => {
+    const sel = e.target.closest("select[data-tt-target]");
+    if (!sel) return;
+    const target = Number(sel.dataset.ttTarget);
+    if (!Number.isFinite(target)) return;
+    if (sel.value) state.ttMapping[target] = Number(sel.value);
+    else delete state.ttMapping[target];
+    ttInvalidatePreview();
+    ttRenderMappingMeta();
+  });
+}
+
 function bindWebsiteActions() {
   const on = (id, evt, fn) => { const el = $(id); if (el) el.addEventListener(evt, fn); };
   on("webDiscoverBtn", "click", discoverWebsite);
+  on("webExportPreviewBtn", "click", () => exportWebPreview("standard"));
+  on("webExportPreviewLyvoBtn", "click", () => exportWebPreview("lyvo"));
   on("webStartBtn", "click", startWebsiteJob);
   on("webCancelBtn", "click", cancelWebsiteJob);
   on("webPauseBtn", "click", pauseWebsiteJob);
   on("webResumeBtn", "click", resumeWebsiteJob);
   on("webExportBtn", "click", () => downloadLinkJobFile("excel", state.webJobId));
+  on("webExportLyvoBtn", "click", () => downloadLinkJobFile("lyvo", state.webJobId));
   on("webImagesBtn", "click", () => downloadLinkJobFile("images", state.webJobId));
   on("webLogBtn", "click", () => downloadLinkJobFile("log", state.webJobId));
   on("webRetryBtn", "click", () => retryWebJob("job", null));
   on("webRetryFullBtn", "click", () => retryWebJob("full", null));
+  on("webDeleteBtn", "click", () => { if (state.webJobId) deleteLinkJobById(state.webJobId); });
   on("webSelectAll", "change", (e) => {
     const prods = (state.webPreview && state.webPreview.products) || [];
     state.webPreviewSelected = new Set(e.target.checked ? prods.map((_, i) => i) : []);
@@ -2354,6 +3106,8 @@ function wire() {
   if (linkRetryBtn) linkRetryBtn.addEventListener("click", () => retryLinkJob("job", null));
   const linkRetryFullBtn = $("linkRetryFullBtn");
   if (linkRetryFullBtn) linkRetryFullBtn.addEventListener("click", () => retryLinkJob("full", null));
+  const linkDeleteBtn = $("linkDeleteBtn");
+  if (linkDeleteBtn) linkDeleteBtn.addEventListener("click", () => { if (state.linkJobId) deleteLinkJobById(state.linkJobId); });
   const linkRowsBodyEl = $("linkRowsBody");
   if (linkRowsBodyEl) linkRowsBodyEl.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-retry-row]");
@@ -2432,6 +3186,7 @@ function wire() {
   const ru = $("refreshUsersBtn"); if (ru) ru.addEventListener("click", () => loadUsers().catch(()=>{}));
   bindUsageActions();
   bindWebsiteActions();
+  bindTemplateTransferActions();
 }
 
 async function bootAfterAuth() {

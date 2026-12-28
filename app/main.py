@@ -5,6 +5,7 @@ import shutil
 import threading
 import uuid
 import zipfile
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,8 @@ from .link_import import (
     build_images_zip,
     cancel_link_job,
     create_link_job,
+    delete_all_link_jobs,
+    delete_link_job,
     get_link_job,
     list_link_jobs,
     pause_link_job,
@@ -61,8 +64,19 @@ from .link_import import (
 from .website_import import (
     create_website_job as create_website_import_job,
     discover_products as discover_website_products,
+    export_discovered_products as export_website_discovered_products,
     list_website_jobs as list_website_import_jobs,
     run_website_job,
+)
+from .lyvo_template import link_job_lyvo_bytes
+from .template_transfer import (
+    TemplateTransferError,
+    delete_template_preset,
+    export_transfer,
+    inspect_transfer,
+    list_template_presets,
+    preview_transfer,
+    save_template_preset,
 )
 from .auth import (
     MIN_PASSWORD_LENGTH, authenticate, create_session, delete_session, ensure_admin_seed, get_user_by_session,
@@ -653,6 +667,29 @@ async def create_link_job_api(
     return {"job_id": job["job_id"], "status": "queued", "total_rows": job.get("total_rows"), "limit": lim, "use_ai": bool(use_ai)}
 
 
+@app.delete("/api/link-jobs")
+def delete_all_link_jobs_api() -> dict[str, Any]:
+    """Delete all Link Import / Website Import jobs and their files."""
+    return delete_all_link_jobs()
+
+
+@app.delete("/api/link-jobs/{job_id}")
+def delete_link_job_api(job_id: int) -> dict[str, Any]:
+    if not delete_link_job(job_id):
+        raise HTTPException(404, "Link job not found")
+    return {"deleted": int(job_id)}
+
+
+@app.delete("/api/website-import/jobs/{job_id}")
+def delete_website_import_job_api(job_id: int) -> dict[str, Any]:
+    job = get_link_job(job_id)
+    if not job or (job.get("summary") or {}).get("job_type") != "website":
+        raise HTTPException(404, "Website job not found")
+    if not delete_link_job(job_id):
+        raise HTTPException(404, "Website job not found")
+    return {"deleted": int(job_id)}
+
+
 @app.post("/api/link-jobs/{job_id}/cancel")
 def cancel_link_job_api(job_id: int) -> dict[str, Any]:
     job = get_link_job(job_id)
@@ -928,10 +965,17 @@ def list_link_retries(limit: int = 100) -> dict[str, Any]:
 
 
 @app.get("/api/link-jobs/{job_id}/export")
-def export_link_job(job_id: int) -> FileResponse:
+def export_link_job(job_id: int, template: str | None = None):
     job = get_link_job(job_id)
     if not job:
         raise HTTPException(404, "Link job not found")
+    if str(template or "").strip().lower() in ("lyvo", "lyvo_template"):
+        data = link_job_lyvo_bytes(job)
+        return StreamingResponse(
+            BytesIO(data),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="link_import_{job_id}_lyvo.xlsx"'},
+        )
     summary = job.get("summary") or {}
     path = Path(summary.get("output_xlsx") or "")
     if not path.exists():
@@ -1009,6 +1053,127 @@ def _website_error(exc: Exception) -> HTTPException:
     return HTTPException(400, code)
 
 
+def _template_transfer_error(exc: TemplateTransferError) -> HTTPException:
+    return HTTPException(400, str(exc))
+
+
+async def _read_upload_pair(source_file: UploadFile, template_file: UploadFile) -> tuple[bytes, str, bytes, str]:
+    source_data = await source_file.read()
+    template_data = await template_file.read()
+    return source_data, source_file.filename or "", template_data, template_file.filename or ""
+
+
+@app.post("/api/template-transfer/inspect")
+async def template_transfer_inspect_api(
+    source_file: UploadFile = File(...),
+    template_file: UploadFile = File(...),
+    source_sheet: str = Form(""),
+    source_header_row: str = Form(""),
+    template_sheet: str = Form(""),
+    template_header_row: str = Form(""),
+) -> dict[str, Any]:
+    source_data, source_name, template_data, template_name = await _read_upload_pair(source_file, template_file)
+    try:
+        return inspect_transfer(
+            source_data,
+            source_name,
+            template_data,
+            template_name,
+            source_sheet=source_sheet or None,
+            source_header_row=source_header_row or None,
+            template_sheet=template_sheet or None,
+            template_header_row=template_header_row or None,
+        )
+    except TemplateTransferError as exc:
+        raise _template_transfer_error(exc)
+
+
+@app.post("/api/template-transfer/preview")
+async def template_transfer_preview_api(
+    source_file: UploadFile = File(...),
+    template_file: UploadFile = File(...),
+    source_sheet: str = Form(""),
+    template_sheet: str = Form(""),
+    source_header_row: str = Form("1"),
+    template_header_row: str = Form("1"),
+    mapping: str = Form("[]"),
+    preview_limit: int = Form(15),
+) -> dict[str, Any]:
+    source_data, source_name, template_data, template_name = await _read_upload_pair(source_file, template_file)
+    try:
+        return preview_transfer(
+            source_data,
+            source_name,
+            template_data,
+            template_name,
+            source_sheet=source_sheet or None,
+            source_header_row=source_header_row,
+            template_sheet=template_sheet or None,
+            template_header_row=template_header_row,
+            mapping=mapping,
+            preview_limit=preview_limit,
+        )
+    except TemplateTransferError as exc:
+        raise _template_transfer_error(exc)
+
+
+@app.post("/api/template-transfer/export")
+async def template_transfer_export_api(
+    source_file: UploadFile = File(...),
+    template_file: UploadFile = File(...),
+    source_sheet: str = Form(""),
+    template_sheet: str = Form(""),
+    source_header_row: str = Form("1"),
+    template_header_row: str = Form("1"),
+    mapping: str = Form("[]"),
+) -> StreamingResponse:
+    source_data, source_name, template_data, template_name = await _read_upload_pair(source_file, template_file)
+    try:
+        data, _meta = export_transfer(
+            source_data,
+            source_name,
+            template_data,
+            template_name,
+            source_sheet=source_sheet or None,
+            source_header_row=source_header_row,
+            template_sheet=template_sheet or None,
+            template_header_row=template_header_row,
+            mapping=mapping,
+        )
+    except TemplateTransferError as exc:
+        raise _template_transfer_error(exc)
+    ext = ".xlsm" if template_name.lower().endswith(".xlsm") else ".xlsx"
+    return StreamingResponse(
+        BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="template_transfer{ext}"'},
+    )
+
+
+@app.get("/api/template-transfer/presets")
+def template_transfer_presets_list_api() -> dict[str, Any]:
+    return {"presets": list_template_presets()}
+
+
+@app.post("/api/template-transfer/presets")
+def template_transfer_presets_save_api(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return save_template_preset(
+            body.get("name"),
+            body.get("template_headers"),
+            body.get("entries"),
+        )
+    except TemplateTransferError as exc:
+        raise _template_transfer_error(exc)
+
+
+@app.delete("/api/template-transfer/presets/{preset_id}")
+def template_transfer_presets_delete_api(preset_id: int) -> dict[str, Any]:
+    if not delete_template_preset(preset_id):
+        raise HTTPException(404, "preset_not_found")
+    return {"deleted": preset_id}
+
+
 @app.post("/api/website-import/discover")
 def website_import_discover(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     url = str(body.get("url") or "").strip()
@@ -1027,6 +1192,30 @@ def website_import_discover(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         raise HTTPException(502, f"Discovery failed: {e}")
 
 
+@app.post("/api/website-import/export")
+def website_import_export_api(body: dict[str, Any] = Body(...)) -> StreamingResponse:
+    products = body.get("products") if isinstance(body.get("products"), list) else []
+    if not products:
+        raise HTTPException(400, "No discovered products to export")
+    if len(products) > 20000:
+        raise HTTPException(400, "Too many products to export")
+    template = str(body.get("template") or body.get("format") or "standard").strip().lower()
+    filename = "discovered_products_lyvo.xlsx" if template in ("lyvo", "lyvo_template") else "discovered_products.xlsx"
+    try:
+        data = export_website_discovered_products(
+            products,
+            site_url=str(body.get("url") or "") or None,
+            template=template,
+        )
+    except Exception as e:
+        raise HTTPException(500, f"Export failed: {e}")
+    return StreamingResponse(
+        BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.post("/api/website-import/jobs")
 def create_website_import_job_api(
     background_tasks: BackgroundTasks,
@@ -1039,12 +1228,15 @@ def create_website_import_job_api(
         raise HTTPException(400, "Website URL is required")
     limit = max(0, _website_int(body.get("limit"), 0))
     use_ai = bool(body.get("use_ai"))
+    mode_raw = str(body.get("website_mode") or body.get("mode") or "").strip().lower()
+    discovered_only = bool(body.get("discovered_only")) or mode_raw in ("discovered", "direct", "discovered_only")
     platform = body.get("platform")
     try:
         job = create_website_import_job(
             url,
             limit=limit,
             use_ai=use_ai,
+            discovered_only=discovered_only,
             product_urls=product_urls,
             products=products,
             platform=str(platform) if platform else None,

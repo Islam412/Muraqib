@@ -257,6 +257,26 @@ td.empty { text-align: center; color: var(--muted); padding: 28px; }
 .mapping-grid select, .mapping-grid input { width: 100%; }
 .mini-table { font-size: .82rem; }
 
+.tt-sheet-grid { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.tt-preset-bar {
+  display: grid; grid-template-columns: minmax(180px, 1.2fr) auto minmax(180px, 1fr) auto auto;
+  gap: 10px; align-items: end; margin-top: 16px; padding: 12px;
+  border: 1px solid var(--hairline); border-radius: var(--radius-md); background: var(--pearl);
+}
+.tt-preset-bar label { display: grid; gap: 4px; font-size: .85rem; color: var(--muted); }
+.tt-preset-bar select, .tt-preset-bar input { width: 100%; min-width: 0; }
+.tt-mapping-table td { vertical-align: middle; }
+.tt-mapping-table select.tt-map-select { width: 100%; min-width: 200px; min-height: 38px; }
+.tt-preview-table { min-width: 100%; }
+.tt-preview-table td { max-width: 360px; overflow-wrap: anywhere; }
+@media (max-width: 980px) {
+  .tt-preset-bar { grid-template-columns: 1fr 1fr; }
+  .tt-preset-bar label { grid-column: span 1; }
+}
+@media (max-width: 620px) {
+  .tt-preset-bar { grid-template-columns: 1fr; }
+}
+
 .recent-list { display: grid; gap: 8px; }
 .recent-item { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--hairline); border-radius: var(--radius-md); }
 .skeleton-block { min-height: 60px; background: linear-gradient(90deg, var(--divider), var(--parchment), var(--divider)); background-size: 200% 100%; animation: shimmer 1.2s infinite; border-radius: var(--radius-md); }

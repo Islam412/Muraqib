@@ -45,6 +45,13 @@
           <span class="tab-label" data-i18n="navWebsiteImport">Website Import</span>
         </button>
 
+        <button class="tab" data-page="template-transfer" type="button">
+          <span class="tab-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/><path d="M10 12h4m0 0-2-2m2 2-2 2"/></svg>
+          </span>
+          <span class="tab-label" data-i18n="navTemplateTransfer">Template Transfer</span>
+        </button>
+
         <button class="tab" data-page="usage" type="button">
           <span class="tab-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19h16M7 16V9m5 7V5m5 11v-7"/></svg>
@@ -226,10 +233,12 @@
               <button id="linkPauseBtn" class="btn-secondary hidden" type="button" data-i18n="linkPause">Pause</button>
               <button id="linkResumeBtn" class="btn-secondary hidden" type="button" data-i18n="linkResume">Resume</button>
               <button id="linkExportBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadExcel">Download result Excel</button>
+              <button id="linkExportLyvoBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadLyvoExcel">Download Excel (LYVO template)</button>
               <button id="linkImagesBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadImages">Download images (ZIP)</button>
               <button id="linkLogBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadLog">Download log CSV</button>
               <button id="linkRetryBtn" class="btn-secondary hidden" type="button" data-i18n="linkRetryJob">Retry missing items</button>
               <button id="linkRetryFullBtn" class="btn-secondary hidden" type="button" data-i18n="linkRetryFull">Retry whole job</button>
+              <button id="linkDeleteBtn" class="btn-secondary hidden" type="button" data-i18n="linkDeleteJob">Delete job</button>
               <span id="linkJobStatus" class="muted small"></span>
             </div>
             <div style="margin-top:10px">
@@ -298,8 +307,10 @@
                 <input id="webLimit" class="pill input" type="number" min="0" value="0" />
               </label>
               <label class="small muted" style="display:flex;gap:8px;align-items:center"><input id="webUseAi" type="checkbox" /> <span data-i18n="websiteUseAi">Use AI (optional) for translation/marketing — scraping works without AI</span></label>
+              <label class="small muted" style="display:flex;gap:8px;align-items:center"><input id="webUseDiscovered" type="checkbox" /> <span data-i18n="websiteUseDiscovered">Import discovered data directly (name/price/image from discovery) + enrich missing descriptions + translate AR/EN</span></label>
             </div>
             <p class="muted small" data-i18n="websiteLimitHint">الاكتشاف يدعم Shopify وWooCommerce وSitemap والزحف المحدود لأي موقع. الاستيراد الافتراضي بدون AI.</p>
+            <p class="muted small" data-i18n="websiteModeHint">الافتراضي: يفتح صفحة المنتج أولًا ويستخدم بيانات الاكتشاف لو الصفحة ناقصة. عند تحديد الخيار: يستخدم بيانات الاكتشاف مباشرة ويستكمل الوصف الناقص من الصفحة.</p>
             <div class="actions">
               <button id="webDiscoverBtn" class="btn-secondary" type="button" data-i18n="websiteDiscoverBtn">Discover products</button>
               <button id="webStartBtn" class="primary" type="button" data-i18n="websiteStartBtn">Import products</button>
@@ -307,10 +318,12 @@
               <button id="webPauseBtn" class="btn-secondary hidden" type="button" data-i18n="linkPause">Pause</button>
               <button id="webResumeBtn" class="btn-secondary hidden" type="button" data-i18n="linkResume">Resume</button>
               <button id="webExportBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadExcel">Download result Excel</button>
+              <button id="webExportLyvoBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadLyvoExcel">Download Excel (LYVO template)</button>
               <button id="webImagesBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadImages">Download images (ZIP)</button>
               <button id="webLogBtn" class="btn-secondary hidden" type="button" data-i18n="linkDownloadLog">Download log CSV</button>
               <button id="webRetryBtn" class="btn-secondary hidden" type="button" data-i18n="linkRetryJob">Retry missing items</button>
               <button id="webRetryFullBtn" class="btn-secondary hidden" type="button" data-i18n="linkRetryFull">Retry whole job</button>
+              <button id="webDeleteBtn" class="btn-secondary hidden" type="button" data-i18n="linkDeleteJob">Delete job</button>
               <span id="webJobStatus" class="muted small"></span>
             </div>
             <div style="margin-top:10px">
@@ -327,6 +340,8 @@
                 <span class="muted small" id="webPreviewMeta"></span>
               </div>
               <div class="filters">
+                <button id="webExportPreviewBtn" class="btn-secondary hidden" type="button" data-i18n="websiteExportPreview">Download discovered products (Excel)</button>
+                <button id="webExportPreviewLyvoBtn" class="btn-secondary hidden" type="button" data-i18n="websiteExportPreviewLyvo">Download discovered products (LYVO template)</button>
                 <label class="small muted" style="display:flex;gap:6px;align-items:center"><input id="webSelectAll" type="checkbox" checked /> <span data-i18n="websiteSelectAll">Select all</span></label>
               </div>
             </div>
@@ -384,6 +399,110 @@
           </div>
         </section>
 
+        <section id="page-template-transfer" class="page-section">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="templateTransferTitle">Template Transfer</h2>
+                <p class="muted small" data-i18n="templateTransferHint">ارفع شيت المصدر + ملف القالب → حدد الأعمدة → عاين النتيجة → حمّل Excel بنفس شكل القالب (تنسيق/أعمدة ثابتة/فورمولات محفوظة).</p>
+              </div>
+            </div>
+            <div class="upload-row">
+              <label class="upload-box" id="ttSourceDrop">
+                <span class="upload-title" data-i18n="templateSourceFile">Source data sheet</span>
+                <span class="upload-hint" id="ttSourceName">.xlsx / .xlsm</span>
+                <input id="ttSourceInput" type="file" accept=".xlsx,.xlsm" />
+              </label>
+              <label class="upload-box" id="ttTemplateDrop">
+                <span class="upload-title" data-i18n="templateTargetFile">Template file (target)</span>
+                <span class="upload-hint" id="ttTemplateName">.xlsx / .xlsm</span>
+                <input id="ttTemplateInput" type="file" accept=".xlsx,.xlsm" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="ttInspectBtn" class="btn-secondary" type="button" data-i18n="templateInspectBtn">Read both files</button>
+              <span id="ttStatus" class="muted small"></span>
+            </div>
+          </div>
+
+          <div class="card hidden" id="ttConfigCard">
+            <div class="form-grid tt-sheet-grid">
+              <label><span data-i18n="templateSourceSheet">Source sheet</span>
+                <select id="ttSourceSheet" class="pill select"></select>
+              </label>
+              <label><span data-i18n="templateHeaderRow">Header row number</span>
+                <input id="ttSourceHeaderRow" class="pill input" type="number" min="1" max="1000" value="1" />
+              </label>
+              <label><span data-i18n="templateTargetSheet">Template sheet</span>
+                <select id="ttTemplateSheet" class="pill select"></select>
+              </label>
+              <label><span data-i18n="templateHeaderRow">Header row number</span>
+                <input id="ttTemplateHeaderRow" class="pill input" type="number" min="1" max="1000" value="1" />
+              </label>
+            </div>
+            <p class="muted small" id="ttInspectMeta" style="margin-top:8px"></p>
+
+            <div class="tt-preset-bar">
+              <label><span data-i18n="templatePresets">Mapping presets</span>
+                <select id="ttPresetSelect" class="pill select"></select>
+              </label>
+              <button id="ttApplyPresetBtn" class="btn-secondary" type="button" data-i18n="templateApplyPreset">Apply</button>
+              <label><span data-i18n="templatePresetName">Preset name</span>
+                <input id="ttPresetName" class="pill input" type="text" maxlength="120" data-i18n-placeholder="templatePresetName" />
+              </label>
+              <button id="ttSavePresetBtn" class="btn-secondary" type="button" data-i18n="templateSavePreset">Save preset</button>
+              <button id="ttDeletePresetBtn" class="btn-secondary" type="button" data-i18n="templateDeletePreset">Delete preset</button>
+            </div>
+
+            <div class="table-head" style="margin-top:16px">
+              <div>
+                <h3 data-i18n="templateMappingTitle">Column mapping</h3>
+                <p class="muted small" data-i18n="templateMappingHint">لكل عمود في القالب اختر عمود المصدر. اللي تسيبه فاضي يفضل زي ما هو في القالب (ثابت/فورمولا).</p>
+              </div>
+              <div class="filters">
+                <button id="ttAutoMapBtn" class="pill" type="button" data-i18n="templateAutoMapBtn">Auto match</button>
+                <button id="ttClearMapBtn" class="pill" type="button" data-i18n="templateClearMapBtn">Clear mapping</button>
+                <span id="ttMappingMeta" class="muted small"></span>
+              </div>
+            </div>
+            <div class="table-wrap" style="max-height:420px;overflow:auto">
+              <table class="results tt-mapping-table">
+                <thead><tr>
+                  <th data-i18n="templateTargetCol">Template column</th>
+                  <th data-i18n="templateSourceCol">Source column</th>
+                </tr></thead>
+                <tbody id="ttMappingBody">
+                  <tr><td colspan="2" class="empty" data-i18n="noData">No data yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="actions">
+              <button id="ttPreviewBtn" class="btn-secondary" type="button" disabled data-i18n="templatePreviewBtn">Preview</button>
+              <button id="ttExportBtn" class="primary" type="button" disabled data-i18n="templateExportBtn">Download Excel</button>
+              <span id="ttActionStatus" class="muted small"></span>
+            </div>
+          </div>
+
+          <div class="card hidden" id="ttPreviewCard">
+            <div class="table-head">
+              <div>
+                <h3 data-i18n="templatePreviewTitle">Result preview</h3>
+                <span class="muted small" id="ttPreviewMeta"></span>
+              </div>
+            </div>
+            <div id="ttPreviewWarnings" class="small muted"></div>
+            <div class="table-wrap" style="max-height:460px;overflow:auto;margin-top:8px">
+              <table class="results tt-preview-table">
+                <thead id="ttPreviewHead"></thead>
+                <tbody id="ttPreviewBody">
+                  <tr><td class="empty" data-i18n="noData">No data yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
         <section id="page-usage" class="page-section">
           <div class="card">
             <div class="card-head">
@@ -391,7 +510,10 @@
                 <h2 data-i18n="usageTitle">Usage & cost</h2>
                 <p class="muted small" data-i18n="usageHint">Track every Link Import job, token usage, estimated cost, and download outputs anytime.</p>
               </div>
-              <button id="usageRefreshBtn" class="btn-secondary" type="button" data-i18n="refresh">Refresh</button>
+              <div class="actions" style="gap:8px">
+                <button id="usageRefreshBtn" class="btn-secondary" type="button" data-i18n="refresh">Refresh</button>
+                <button id="usageClearAllBtn" class="btn-secondary" type="button" data-i18n="usageDeleteAll">Delete all jobs</button>
+              </div>
             </div>
 
             <div class="usage-filters" style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin:12px 0">

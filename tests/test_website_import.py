@@ -53,6 +53,7 @@ def test_discover_shopify_paginates_and_fills_currency(monkeypatch):
         {
             "handle": f"item-{i:03d}",
             "title": f"Item {i}",
+            "body_html": f"<p>Item {i} desc</p>",
             "variants": [{"price": "12.50", "sku": f"SKU-{i}", "featured_image": {"src": f"https://cdn.shop.test/{i}.jpg"}}],
             "images": [{"src": f"https://cdn.shop.test/{i}.jpg"}],
         }
@@ -87,6 +88,7 @@ def test_discover_shopify_paginates_and_fills_currency(monkeypatch):
     assert res["products"][0]["price"] == 12.5
     assert res["products"][0]["currency"] == "EGP"
     assert res["products"][0]["image"] == "https://cdn.shop.test/0.jpg"
+    assert res["products"][0]["description"] == "Item 0 desc"
     assert res["products"][-1]["url"] == "https://shop.test/products/item-250"
     assert any("products.json?limit=250&page=1" in u for u in calls)
     assert any("products.json?limit=250&page=2" in u for u in calls)
@@ -141,6 +143,8 @@ def test_discover_woocommerce_store_api(monkeypatch):
                 "sku": "WOO-77",
                 "prices": {"price": "19900", "currency_code": "USD", "currency_minor_unit": 2},
                 "images": [{"src": "https://woo.test/img/widget.jpg"}],
+                "description": "<p>Woo Widget desc</p>",
+                "short_description": "<p>Short</p>",
             }]
         raise AssertionError(url)
 
@@ -157,6 +161,7 @@ def test_discover_woocommerce_store_api(monkeypatch):
     assert p["price"] == 199.0
     assert p["currency"] == "USD"
     assert p["image"] == "https://woo.test/img/widget.jpg"
+    assert p["description"] == "Woo Widget desc"
 
 
 def test_discover_sitemap_with_index_and_filters(monkeypatch):
@@ -250,6 +255,9 @@ def test_discover_generic_crawl_follows_listing_and_dedups(monkeypatch):
     assert by_url["https://plain.test/products/widget-a"]["name"] == "Widget A"
     assert by_url["https://plain.test/products/widget-a"]["image"] == "https://plain.test/img/a.jpg"
     assert by_url["https://plain.test/product/widget-b"]["name"] == "Widget B"
+    assert "description" in by_url["https://plain.test/products/widget-a"]
+    assert wi._is_generic_anchor_text("خصم 35 %")
+    assert wi._is_generic_anchor_text("عرض على المنتج")
     assert any("collections/all" in u for u in calls)
 
 
@@ -257,7 +265,7 @@ def test_create_website_job_builds_synthetic_excel_and_metadata(tmp_db, tmp_path
     jobs_dir = tmp_path / "jobs"
     monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
     products = [
-        {"url": "https://shop.test/products/red-shoe", "name": "Red Shoe", "price": 25.0, "currency": "USD", "sku": "RED-1"},
+        {"url": "https://shop.test/products/red-shoe", "name": "Red Shoe", "price": 25.0, "currency": "USD", "sku": "RED-1", "image": "https://cdn.shop.test/red.jpg", "description": "Comfy red shoe"},
         {"url": "https://shop.test/products/blue-hat", "name": "Blue Hat", "price": 10.0, "currency": "USD"},
         {"url": "https://shop.test/products/red-shoe", "name": "Red Shoe dup", "price": 25.0, "currency": "USD"},
         {"url": "https://shop.test/products/green-bag", "name": "Green Bag", "price": 30.0, "currency": "USD"},
@@ -270,12 +278,16 @@ def test_create_website_job_builds_synthetic_excel_and_metadata(tmp_db, tmp_path
     assert out["discovered_total"] == 3
     assert out["total_rows"] == 2
     assert out["truncated"] is True
+    assert out["website_mode"] == "fallback"
+    assert out["discovered_only"] is False
 
     job = wi.li.get_link_job(out["job_id"])
     assert job["summary"]["job_type"] == "website"
     assert job["summary"]["site_url"] == "https://shop.test/"
     assert job["summary"]["platform"] == "shopify"
     assert job["summary"]["use_ai"] is False
+    assert job["summary"]["website_mode"] == "fallback"
+    assert job["summary"]["discovered_only"] is False
     assert job["summary"]["selected_total"] == 2
     assert job["summary"]["discovered_total"] == 3
     xlsx = Path(job["input_path"])
@@ -286,12 +298,14 @@ def test_create_website_job_builds_synthetic_excel_and_metadata(tmp_db, tmp_path
     ws = wb.active
     rows = list(ws.iter_rows(values_only=True))
     wb.close()
-    assert rows[0] == ("SKU", "Product URL", "Name", "Price", "Currency")
+    assert rows[0] == ("SKU", "Product URL", "Name", "Price", "Currency", "Image", "Description")
     assert len(rows) == 3
     assert rows[1][1] == "https://shop.test/products/red-shoe"
     assert rows[1][2] == "Red Shoe"
     assert rows[1][3] == 25.0
     assert rows[1][4] == "USD"
+    assert rows[1][5] == "https://cdn.shop.test/red.jpg"
+    assert rows[1][6] == "Comfy red shoe"
     assert rows[2][1] == "https://shop.test/products/blue-hat"
 
 
@@ -451,6 +465,550 @@ def test_website_job_end_to_end_without_ai_and_full_retry(tmp_db, tmp_path, monk
     assert main.get_link_job_rows(job_id, 0, 10)["total"] == 2
 
 
+def test_website_direct_mode_uses_discovery_and_translates_without_scraping(tmp_db, tmp_path, monkeypatch):
+    from app import free_translate
+    from app import link_import as li
+    import app.main as main
+
+    jobs_dir = tmp_path / "jobs"
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
+
+    def fail_scrape(url):
+        raise AssertionError(f"direct mode should not scrape product pages: {url}")
+
+    downloaded = []
+
+    def fake_download(urls, img_dir, sku):
+        downloaded.append((sku, list(urls)))
+        img_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i, u in enumerate(urls):
+            p = img_dir / f"{sku}_{i + 1}.jpg"
+            p.write_bytes(b"\xff\xd8\xff\xd9")
+            out.append({"url": u, "path": str(p), "name": p.name})
+        return out
+
+    name_calls = []
+
+    def fake_translate_name(name):
+        name_calls.append(name)
+        return {"name_en": "English Name", "name_ar": "اسم المنتج"}
+
+    desc_calls = []
+
+    def fake_translate_long(text, src, dst):
+        desc_calls.append((text, src, dst))
+        return "Lovely red description" if dst == "en" else "وصف عربي"
+
+    monkeypatch.setattr(li, "scrape_product_page", fail_scrape)
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", fake_translate_name)
+    monkeypatch.setattr(free_translate, "translate_long_text", fake_translate_long)
+    monkeypatch.setattr(li, "_ai_extract_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI called")))
+    monkeypatch.setattr(li, "_ai_extract_or_translate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI called")))
+
+    created = wi.create_website_job(
+        "https://shop.test/",
+        products=[{
+            "url": "https://shop.test/products/red-shirt",
+            "name": "Red Shirt",
+            "description": "وصف أحمر رائع",
+            "price": 20.0,
+            "currency": "USD",
+            "image": "https://cdn.shop.test/red.jpg",
+        }],
+        platform="shopify",
+        discovered_only=True,
+        use_ai=False,
+    )
+    assert created["website_mode"] == "discovered"
+    assert created["discovered_only"] is True
+    job_id = created["job_id"]
+    assert li.get_link_job(job_id)["summary"]["website_mode"] == "discovered"
+
+    result = wi.run_website_job(job_id)
+    assert result["status"] == "done"
+    assert result["ok"] == 1
+    assert result["errors"] == 0
+    assert result["ai_requests"] == 0
+    assert downloaded == [("RED-SHIRT", ["https://cdn.shop.test/red.jpg"])]
+    assert desc_calls == [("وصف أحمر رائع", "ar", "en")]
+    assert name_calls == ["Red Shirt"]
+
+    job = li.get_link_job(job_id)
+    summary = job["summary"]
+    assert summary["website_mode"] == "discovered"
+    assert summary["failed_items_total"] == 0
+    row = job["rows"][0]
+    res = row["result"]
+    assert row["status"] == "ok"
+    assert res["name_en"] == "Red Shirt"
+    assert res["name_ar"] == "اسم المنتج"
+    assert res["desc_ar"] == "وصف أحمر رائع"
+    assert res["desc_en"] == "Lovely red description"
+    assert res["price"] == 20.0
+    assert res["source_price"] == 20.0
+    assert res["page_price"] == 20.0
+    assert res["currency"] == "USD"
+    assert res["extraction_source"] == "discovered"
+    assert res["downloaded_images"][0]["url"] == "https://cdn.shop.test/red.jpg"
+    rows_api = main.get_link_job_rows(job_id, 0, 10)
+    assert rows_api["rows"][0]["desc_ar"] == "وصف أحمر رائع"
+    assert rows_api["rows"][0]["desc_en"] == "Lovely red description"
+    assert rows_api["rows"][0]["failures"] == []
+
+    # Full retry keeps the direct-discovery mode and still avoids page scraping.
+    retry_res = li.retry_link_job(job_id, full=True)
+    assert retry_res["status"] == "done"
+    again = li.get_link_job(job_id)
+    assert again["summary"]["website_mode"] == "discovered"
+    assert again["summary"]["retry_count"] == 1
+    assert again["rows"][0]["result"]["desc_en"] == "Lovely red description"
+
+
+def test_website_direct_mode_enriches_missing_description_from_page(tmp_db, tmp_path, monkeypatch):
+    from app import free_translate
+    from app import link_import as li
+
+    jobs_dir = tmp_path / "jobs"
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
+
+    scrape_calls = []
+
+    def fake_scrape(url):
+        scrape_calls.append(url)
+        return {
+            "url_type": "product_page",
+            "domain": "shop.test",
+            "product_id": "blue-hat",
+            "scraped_name": "Page Name Should Not Win",
+            "scraped_description": "Soft blue hat",
+            "scraped_price": 99.0,
+            "currency": "EUR",
+            "brand": "Acme",
+            "scraped_images": ["https://page.test/blue-main.jpg"],
+            "extraction_source": "jsonld/next/meta",
+        }
+
+    downloaded = []
+
+    def fake_download(urls, img_dir, sku):
+        downloaded.append(list(urls))
+        img_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i, u in enumerate(urls):
+            p = img_dir / f"{sku}_{i + 1}.jpg"
+            p.write_bytes(b"\xff\xd8\xff\xd9")
+            out.append({"url": u, "path": str(p), "name": p.name})
+        return out
+
+    monkeypatch.setattr(li, "scrape_product_page", fake_scrape)
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "English Name", "name_ar": "اسم المنتج"})
+    monkeypatch.setattr(free_translate, "translate_long_text", lambda text, src, dst: "قبعة زرقاء ناعمة" if dst == "ar" else "English desc")
+    monkeypatch.setattr(li, "_ai_extract_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI called")))
+    monkeypatch.setattr(li, "_ai_extract_or_translate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI called")))
+
+    created = wi.create_website_job(
+        "https://shop.test/",
+        products=[{
+            "url": "https://shop.test/products/blue-hat",
+            "name": "Blue Hat",
+            "price": 10.0,
+            "currency": "USD",
+            "image": "https://cdn.shop.test/blue.jpg",
+        }],
+        platform="shopify",
+        discovered_only=True,
+        use_ai=False,
+    )
+    job_id = created["job_id"]
+    result = wi.run_website_job(job_id)
+    assert result["status"] == "done"
+    assert scrape_calls == ["https://shop.test/products/blue-hat"]
+    assert downloaded == [["https://cdn.shop.test/blue.jpg"]]
+
+    job = li.get_link_job(job_id)
+    res = job["rows"][0]["result"]
+    # Discovered name/price/image win; only the missing description is enriched.
+    assert res["name_en"] == "Blue Hat"
+    assert res["name_ar"] == "اسم المنتج"
+    assert res["desc_en"] == "Soft blue hat"
+    assert res["desc_ar"] == "قبعة زرقاء ناعمة"
+    assert res["price"] == 10.0
+    assert res["page_price"] == 10.0
+    assert res["currency"] == "USD"
+    assert res["brand"] == "Acme"
+    assert res["extraction_source"] == "discovered+jsonld/next/meta"
+    assert res["downloaded_images"][0]["url"] == "https://cdn.shop.test/blue.jpg"
+    assert job["summary"]["failed_items_total"] == 0
+
+
+def test_website_fallback_scrapes_page_and_fills_gaps_from_discovery(tmp_db, tmp_path, monkeypatch):
+    from app import free_translate
+    from app import link_import as li
+
+    jobs_dir = tmp_path / "jobs"
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
+
+    scraped_urls = []
+
+    def fake_scrape(url):
+        scraped_urls.append(url)
+        if "red-shirt" in url:
+            return {
+                "url_type": "product_page",
+                "domain": "shop.test",
+                "product_id": "red-shirt",
+                "error": "fetch_failed:ReadTimeout",
+            }
+        return {
+            "url_type": "product_page",
+            "domain": "shop.test",
+            "product_id": "blue-hat",
+            "scraped_name": "Page Blue Hat",
+            "scraped_price": 18.0,
+            "currency": "USD",
+            "scraped_images": [],
+            "extraction_source": "html",
+        }
+
+    downloaded = []
+
+    def fake_download(urls, img_dir, sku):
+        downloaded.append((sku, list(urls)))
+        img_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i, u in enumerate(urls):
+            p = img_dir / f"{sku}_{i + 1}.jpg"
+            p.write_bytes(b"\xff\xd8\xff\xd9")
+            out.append({"url": u, "path": str(p), "name": p.name})
+        return out
+
+    desc_calls = []
+
+    def fake_translate_long(text, src, dst):
+        desc_calls.append((text, src, dst))
+        return "English desc" if dst == "en" else "وصف عربي"
+
+    monkeypatch.setattr(li, "scrape_product_page", fake_scrape)
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "English Name", "name_ar": "اسم المنتج"})
+    monkeypatch.setattr(free_translate, "translate_long_text", fake_translate_long)
+    monkeypatch.setattr(li, "_ai_extract_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI called")))
+    monkeypatch.setattr(li, "_ai_extract_or_translate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI called")))
+
+    created = wi.create_website_job(
+        "https://shop.test/",
+        products=[
+            {
+                "url": "https://shop.test/products/red-shirt",
+                "name": "Discovered Red Shirt",
+                "description": "Discovery red description",
+                "price": 15.0,
+                "currency": "USD",
+                "image": "https://cdn.shop.test/red.jpg",
+            },
+            {
+                "url": "https://shop.test/products/blue-hat",
+                "name": "Discovered Blue Hat",
+                "description": "Discovery blue description",
+                "price": 12.0,
+                "currency": "USD",
+                "image": "https://cdn.shop.test/blue.jpg",
+            },
+        ],
+        platform="shopify",
+        use_ai=False,
+    )
+    assert created["website_mode"] == "fallback"
+    job_id = created["job_id"]
+    result = wi.run_website_job(job_id)
+    assert result["status"] == "done"
+    assert result["ok"] == 2
+    assert result["errors"] == 0
+    assert sorted(scraped_urls) == [
+        "https://shop.test/products/blue-hat",
+        "https://shop.test/products/red-shirt",
+    ]
+    assert sorted(downloaded) == [
+        ("BLUE-HAT", ["https://cdn.shop.test/blue.jpg"]),
+        ("RED-SHIRT", ["https://cdn.shop.test/red.jpg"]),
+    ]
+
+    job = li.get_link_job(job_id)
+    # Only the failed page price remains open for retry; discovery supplied the rest.
+    assert job["summary"]["failed_items_total"] == 1
+    assert job["summary"]["failed_prices"] == 1
+    assert job["summary"]["failed_translations"] == 0
+    assert job["summary"]["failed_images"] == 0
+    by_url = {r["result"]["source_url"]: r["result"] for r in job["rows"]}
+
+    red = by_url["https://shop.test/products/red-shirt"]
+    assert red["name_en"] == "Discovered Red Shirt"
+    assert red["desc_en"] == "Discovery red description"
+    assert red["desc_ar"] == "وصف عربي"
+    assert red["price"] == 15.0
+    assert red["page_price"] is None
+    assert red["extraction_source"] == "discovered_fallback"
+    assert red["downloaded_images"][0]["url"] == "https://cdn.shop.test/red.jpg"
+    assert "scrape_warning:fetch_failed:ReadTimeout" in (red.get("notes") or "")
+
+    blue = by_url["https://shop.test/products/blue-hat"]
+    # Page values win where the page has them; discovery fills desc/image/name gaps.
+    assert blue["name_en"] == "Page Blue Hat"
+    assert blue["desc_en"] == "Discovery blue description"
+    assert blue["desc_ar"] == "وصف عربي"
+    assert blue["price"] == 18.0
+    assert blue["page_price"] == 18.0
+    assert blue["source_price"] == 12.0
+    assert blue["extraction_source"] == "html+discovered_fallback"
+    assert blue["downloaded_images"][0]["url"] == "https://cdn.shop.test/blue.jpg"
+
+
+def test_export_discovered_products_excel_and_endpoint(tmp_db, monkeypatch):
+    import asyncio
+    from io import BytesIO
+
+    import app.main as main
+
+    products = [
+        {
+            "url": "https://site.test/product/red-shoe/",
+            "name": "Red Shoe",
+            "price": 25.0,
+            "currency": "usd",
+            "image": "https://site.test/img/red.jpg",
+            "description": "Comfy",
+        },
+        "https://site.test/product/blue-hat/",
+        {"url": "not a url", "name": "skip"},
+        {"url": "https://site.test/product/red-shoe/", "name": "Red Shoe dup"},
+    ]
+    data = wi.export_discovered_products(products)
+    wb = load_workbook(BytesIO(data), read_only=True)
+    try:
+        ws = wb["Products"]
+        rows = list(ws.iter_rows(values_only=True))
+    finally:
+        wb.close()
+    assert rows[0] == ("SKU", "Product URL", "Name", "Price", "Currency", "Image", "Description")
+    assert len(rows) == 4  # header + 3 valid items (invalid URL skipped)
+    assert rows[1][1] == "https://site.test/product/red-shoe"
+    assert rows[1][2] == "Red Shoe"
+    assert rows[1][3] == 25.0
+    assert rows[1][4] == "USD"
+    assert rows[1][5] == "https://site.test/img/red.jpg"
+    assert rows[1][6] == "Comfy"
+    assert rows[1][0]
+    assert rows[2][1] == "https://site.test/product/blue-hat"
+    assert rows[3][0] == f"{rows[1][0]}-2"
+
+    for bad_body in ({}, {"products": []}, {"products": "nope"}):
+        with pytest.raises(HTTPException) as e:
+            main.website_import_export_api(bad_body)
+        assert e.value.status_code == 400
+
+    resp = main.website_import_export_api({"url": "https://site.test/", "products": products[:2]})
+    assert resp.media_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert "discovered_products.xlsx" in resp.headers["content-disposition"]
+
+    async def _collect():
+        chunks = []
+        async for chunk in resp.body_iterator:
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    raw = asyncio.run(_collect())
+    wb2 = load_workbook(BytesIO(raw), read_only=True)
+    try:
+        ws2 = wb2["Products"]
+        rows2 = list(ws2.iter_rows(values_only=True))
+    finally:
+        wb2.close()
+    assert rows2[0][0] == "SKU" and len(rows2) == 3
+
+
+def test_export_discovered_products_lyvo_template_and_endpoint(tmp_db, monkeypatch):
+    import asyncio
+    from io import BytesIO
+
+    import app.main as main
+    from app import lyvo_template
+
+    def collect(resp):
+        async def _run():
+            chunks = []
+            async for chunk in resp.body_iterator:
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+        return asyncio.run(_run())
+
+    products = [
+        {
+            "url": "https://site.test/product/red-shoe/",
+            "name": "Red Shoe",
+            "price": 25,
+            "currency": "USD",
+            "image": "https://site.test/img/red.jpg",
+            "description": "Comfy",
+        },
+        "https://site.test/product/blue-hat/",
+        {
+            "url": "https://site.test/product/ar-item/",
+            "name": "منتج عربي",
+            "description": "وصف عربي",
+            "price": "1,234.5",
+        },
+        {"url": "not a url", "name": "skip"},
+    ]
+    raw = wi.export_discovered_products(products, template="lyvo")
+    wb = load_workbook(BytesIO(raw), read_only=True)
+    try:
+        ws = wb["Worksheet"]
+        rows = list(ws.iter_rows(values_only=True))
+    finally:
+        wb.close()
+    assert rows[0] == tuple(lyvo_template.LYVO_HEADERS)
+    assert len(rows) == 4  # header + 3 valid products (invalid URL skipped)
+    idx = {h: i for i, h in enumerate(rows[0])}
+    first = rows[1]
+    assert not first[idx["productid"]]
+    assert first[idx["sku"]] == "RED-SHOE"
+    assert first[idx["name_en"]] == "Red Shoe"
+    assert not first[idx["name_ar"]]
+    assert first[idx["description_en"]] == "Comfy"
+    assert first[idx["item_type"]] == "product"
+    assert first[idx["productavail"]] == "Active"
+    assert first[idx["quantity"]] == "10"
+    assert first[idx["price"]] == "25.00"
+    assert first[idx["sale_price"]] == "0.00"
+    assert first[idx["has_sale"]] == "0"
+    assert first[idx["quantavailtype"]] == "limit"
+    assert first[idx["lastquantityadded"]] == "10"
+    assert first[idx["MainImageLink"]] == "https://site.test/img/red.jpg"
+    assert first[idx["productsitelink"]] == "https://site.test/product/red-shoe"
+    second = rows[2]
+    assert second[idx["sku"]] == "BLUE-HAT"
+    assert not second[idx["name_en"]]
+    assert not second[idx["price"]]
+    assert second[idx["productsitelink"]] == "https://site.test/product/blue-hat"
+    third = rows[3]
+    assert third[idx["name_ar"]] == "منتج عربي"
+    assert third[idx["description_ar"]] == "وصف عربي"
+    assert third[idx["price"]] == "1234.50"
+    assert not second[idx["productid"]]
+    assert not third[idx["productid"]]
+
+    resp = main.website_import_export_api({
+        "url": "https://site.test/",
+        "template": "lyvo",
+        "products": products[:2],
+    })
+    assert resp.media_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert "discovered_products_lyvo.xlsx" in resp.headers["content-disposition"]
+    wb2 = load_workbook(BytesIO(collect(resp)), read_only=True)
+    try:
+        rows2 = list(wb2["Worksheet"].iter_rows(values_only=True))
+    finally:
+        wb2.close()
+    assert rows2[0] == tuple(lyvo_template.LYVO_HEADERS)
+    assert len(rows2) == 3
+
+    # The standard export remains unchanged.
+    plain = main.website_import_export_api({"url": "https://site.test/", "products": products[:1]})
+    assert "discovered_products.xlsx" in plain.headers["content-disposition"]
+
+
+def test_link_job_export_lyvo_template_endpoint(tmp_db, monkeypatch):
+    import asyncio
+    from io import BytesIO
+
+    import app.main as main
+    from app import lyvo_template
+
+    job = {
+        "rows": [
+            {
+                "row_index": 1,
+                "sku": "SKU-1",
+                "source_url": "https://shop.test/p/1",
+                "status": "ok",
+                "result": {
+                    "sku": "SKU-1",
+                    "name_en": "Name EN",
+                    "name_ar": "اسم",
+                    "desc_en": "Desc EN",
+                    "desc_ar": "وصف",
+                    "marketing_desc_en": "Marketing EN",
+                    "marketing_desc_ar": "تسويق",
+                    "price": 95.0,
+                    "page_price": 95.0,
+                    "source_price": 953.0,
+                    "scraped_images": ["https://cdn.test/a.jpg"],
+                    "downloaded_images": [{"url": "https://cdn.test/a.jpg"}],
+                },
+            },
+            {
+                "row_index": 2,
+                "sku": "SKU-2",
+                "source_url": "https://shop.test/p/2",
+                "status": "ok",
+                "result": {
+                    "sku": "SKU-2",
+                    "name_en": "Only EN",
+                    "price": None,
+                    "page_price": None,
+                    "source_price": 12.5,
+                    "scraped_images": [],
+                    "downloaded_images": [{"url": "https://cdn.test/b.jpg"}],
+                },
+            },
+            {"row_index": 3, "sku": "", "source_url": "", "status": "error", "result": {}},
+        ]
+    }
+    monkeypatch.setattr(main, "get_link_job", lambda jid: job if int(jid) == 77 else None)
+    resp = main.export_link_job(77, template="lyvo")
+    assert resp.media_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert "link_import_77_lyvo.xlsx" in resp.headers["content-disposition"]
+
+    async def _collect():
+        chunks = []
+        async for chunk in resp.body_iterator:
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    wb = load_workbook(BytesIO(asyncio.run(_collect())), read_only=True)
+    try:
+        rows = list(wb["Worksheet"].iter_rows(values_only=True))
+    finally:
+        wb.close()
+    assert rows[0] == tuple(lyvo_template.LYVO_HEADERS)
+    assert len(rows) == 3  # header + 2 non-empty rows
+    idx = {h: i for i, h in enumerate(rows[0])}
+    first, second = rows[1], rows[2]
+    assert first[idx["sku"]] == "SKU-1"
+    assert first[idx["name_en"]] == "Name EN"
+    assert first[idx["name_ar"]] == "اسم"
+    assert first[idx["description_en"]] == "Desc EN"
+    assert first[idx["description_ar"]] == "وصف"
+    assert first[idx["short_description_en"]] == "Marketing EN"
+    assert first[idx["short_description_ar"]] == "تسويق"
+    assert first[idx["price"]] == "95.00"
+    assert first[idx["MainImageLink"]] == "https://cdn.test/a.jpg"
+    assert first[idx["productsitelink"]] == "https://shop.test/p/1"
+    assert not first[idx["productid"]]
+    assert second[idx["sku"]] == "SKU-2"
+    assert second[idx["price"]] == "12.50"
+    assert not second[idx["description_en"]]
+    assert second[idx["MainImageLink"]] == "https://cdn.test/b.jpg"
+    assert not second[idx["productid"]]
+
+
 def test_website_api_endpoints_and_job_listing(tmp_db, tmp_path, monkeypatch):
     import app.main as main
 
@@ -493,10 +1051,21 @@ def test_website_api_endpoints_and_job_listing(tmp_db, tmp_path, monkeypatch):
     bg = FakeBackground()
     # Use the real endpoint with URL discovery monkeypatched to return our known job is
     # unnecessary; instead verify direct dispatch of the creator output shape.
-    monkeypatch.setattr(main, "create_website_import_job", lambda *a, **k: dict(created))
-    resp = main.create_website_import_job_api(bg, {"url": "https://x.test/", "limit": 0, "use_ai": False})
+    captured = {}
+
+    def fake_create(*a, **k):
+        captured.clear()
+        captured.update(k)
+        return dict(created)
+
+    monkeypatch.setattr(main, "create_website_import_job", fake_create)
+    resp = main.create_website_import_job_api(
+        bg,
+        {"url": "https://x.test/", "limit": 0, "use_ai": False, "website_mode": "discovered"},
+    )
     assert resp["job_id"] == created["job_id"]
     assert resp["status"] == "queued"
+    assert captured["discovered_only"] is True
     assert len(bg.tasks) == 1
     assert bg.tasks[0][0] is main.run_website_job
     assert bg.tasks[0][1] == (created["job_id"], None)

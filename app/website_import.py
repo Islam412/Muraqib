@@ -371,6 +371,7 @@ def _normalize_product_item(
     currency: Any = None,
     image: Any = None,
     sku: Any = None,
+    description: Any = None,
     source: str | None = None,
 ) -> dict[str, Any] | None:
     clean = _clean_url(url)
@@ -382,12 +383,14 @@ def _normalize_product_item(
     img = str(image or "").strip()
     if not img.startswith("http"):
         img = None
+    desc = li._clean_text(description)
     return {
         "url": clean,
         "name": li._clean_text(name),
         "price": parse_price(price),
         "currency": cur,
         "image": img,
+        "description": desc,
         "sku": str(sku or "").strip() or None,
         "source": source,
     }
@@ -452,6 +455,7 @@ def _discover_shopify(site_url: str, base: str, cap: int, warnings: list[str]) -
                     price=v0.get("price"),
                     image=img0.get("src") or v0.get("featured_image", {}).get("src") if isinstance(v0.get("featured_image"), dict) else img0.get("src"),
                     sku=v0.get("sku") or handle,
+                    description=li._strip_html(p.get("body_html")),
                     source="shopify_products_json",
                 )
                 if item and item["url"] not in seen:
@@ -521,6 +525,7 @@ def _discover_woocommerce(base: str, cap: int, warnings: list[str]) -> tuple[lis
                 currency=cur,
                 image=img0,
                 sku=it.get("sku") or it.get("id"),
+                description=li._strip_html(it.get("description") or it.get("short_description")),
                 source="woo_store_api",
             )
             if item and item["url"] not in seen:
@@ -622,7 +627,14 @@ def _is_generic_anchor_text(text: str) -> bool:
         "more", "next", "prev", "previous", "add to cart", "buy now", "عرض",
         "عرض المنتج", "التفاصيل", "المزيد", "التالي", "السابق", "أضف للسلة",
     }
-    return t in generic
+    if t in generic:
+        return True
+    # Discount/badge labels are not product names.
+    if re.fullmatch(r"(?:خصم|تخفيض|discount|save)\s*\d+\s*%?", t):
+        return True
+    if t.startswith("عرض على"):
+        return True
+    return False
 
 
 def _discover_generic(
@@ -845,8 +857,9 @@ def _coerce_item(raw: Any, idx: int) -> dict[str, Any] | None:
         name=raw.get("name") or raw.get("title") or raw.get("source_name"),
         price=raw.get("price"),
         currency=raw.get("currency"),
-        image=raw.get("image"),
+        image=raw.get("image") or raw.get("image_url"),
         sku=raw.get("sku"),
+        description=raw.get("description") or raw.get("desc") or raw.get("body_html"),
         source=str(raw.get("source") or "selected"),
     )
     if item:
@@ -854,12 +867,11 @@ def _coerce_item(raw: Any, idx: int) -> dict[str, Any] | None:
     return item
 
 
-def _build_synthetic_excel(dest: Path, items: list[dict[str, Any]]) -> int:
-    wb = Workbook()
-    ws = wb.active
+def _write_products_sheet(ws, items: list[dict[str, Any]]) -> int:
     ws.title = "Products"
-    ws.append(["SKU", "Product URL", "Name", "Price", "Currency"])
+    ws.append(["SKU", "Product URL", "Name", "Price", "Currency", "Image", "Description"])
     used: set[str] = set()
+    count = 0
     for idx, item in enumerate(items, start=1):
         sku = _unique_sku(_derive_sku(item.get("url") or "", idx, item.get("sku")), used)
         item["sku"] = sku
@@ -869,7 +881,10 @@ def _build_synthetic_excel(dest: Path, items: list[dict[str, Any]]) -> int:
             item.get("name") or "",
             item.get("price") if item.get("price") is not None else "",
             item.get("currency") or "",
+            item.get("image") or "",
+            item.get("description") or "",
         ])
+        count += 1
     for col in ws.columns:
         letter = col[0].column_letter
         max_len = 12
@@ -877,9 +892,49 @@ def _build_synthetic_excel(dest: Path, items: list[dict[str, Any]]) -> int:
             val = "" if cell.value is None else str(cell.value)
             max_len = min(70, max(max_len, len(val)))
         ws.column_dimensions[letter].width = max_len
+    return count
+
+
+def _build_synthetic_excel(dest: Path, items: list[dict[str, Any]]) -> int:
+    wb = Workbook()
+    ws = wb.active
+    _write_products_sheet(ws, items)
     dest.parent.mkdir(parents=True, exist_ok=True)
     wb.save(dest)
     return len(items)
+
+
+def export_discovered_products(
+    products: list[Any],
+    site_url: str | None = None,
+    template: str = "standard",
+) -> bytes:
+    """Build an Excel workbook for discovered (sitemap/API/preview) products.
+
+    ``template="standard"`` uses the same columns as the synthetic import sheet
+    so the exported file can be inspected directly or re-uploaded to Link Import
+    later. ``template="lyvo"`` writes the LYVO "Products" template layout.
+    """
+    from io import BytesIO
+
+    items: list[dict[str, Any]] = []
+    for idx, raw in enumerate(products or [], start=1):
+        item = _coerce_item(raw, idx)
+        if item:
+            items.append(item)
+    used: set[str] = set()
+    for idx, item in enumerate(items, start=1):
+        item["sku"] = _unique_sku(_derive_sku(item.get("url") or "", idx, item.get("sku")), used)
+    if str(template or "standard").strip().lower() in ("lyvo", "lyvo_template"):
+        from .lyvo_template import discovered_items_to_lyvo_rows, lyvo_excel_bytes
+
+        return lyvo_excel_bytes(discovered_items_to_lyvo_rows(items))
+    wb = Workbook()
+    ws = wb.active
+    _write_products_sheet(ws, items)
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
 
 
 def create_website_job(
@@ -887,6 +942,7 @@ def create_website_job(
     *,
     limit: int = 0,
     use_ai: bool = False,
+    discovered_only: bool = False,
     product_urls: list[Any] | None = None,
     products: list[Any] | None = None,
     platform: str | None = None,
@@ -960,6 +1016,8 @@ def create_website_job(
                 "base_url": base,
                 "platform": platform_name,
                 "use_ai": bool(use_ai),
+                "website_mode": "discovered" if discovered_only else "fallback",
+                "discovered_only": bool(discovered_only),
                 "limit": lim or None,
                 "discovered_total": discovered_total,
                 "selected_total": len(items),
@@ -995,6 +1053,8 @@ def create_website_job(
         "job_type": "website",
         "site_url": norm_site,
         "platform": platform_name,
+        "website_mode": "discovered" if discovered_only else "fallback",
+        "discovered_only": bool(discovered_only),
         "total_rows": count,
         "discovered_total": discovered_total,
         "truncated": bool(lim and discovered_total > len(items)),

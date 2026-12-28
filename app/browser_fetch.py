@@ -10,6 +10,7 @@ Settings (all optional, read lazily from the environment):
   LINK_PLAYWRIGHT_CHANNEL=auto     auto | chrome | msedge | chromium | <channel>
   LINK_PLAYWRIGHT_TIMEOUT_MS=25000 navigation timeout
   LINK_PLAYWRIGHT_CONCURRENCY=2    max browser sessions at once
+  LINK_PLAYWRIGHT_SETTLE_MS=700    wait after DOMContentLoaded for hydrated prices
   LINK_PLAYWRIGHT_HEADLESS=1       set 0 to show the browser window
   LINK_PLAYWRIGHT_EXECUTABLE=      explicit browser executable path
 """
@@ -46,6 +47,15 @@ def _concurrency() -> int:
         return max(1, min(8, int(float(os.environ.get("LINK_PLAYWRIGHT_CONCURRENCY", "2")))))
     except Exception:
         return 2
+
+
+def _settle_ms() -> int:
+    # Short wait after DOMContentLoaded so client-side frameworks can hydrate
+    # and paint prices fetched from their API.
+    try:
+        return max(0, min(10000, int(float(os.environ.get("LINK_PLAYWRIGHT_SETTLE_MS", "700")))))
+    except Exception:
+        return 700
 
 
 def _get_semaphore() -> threading.BoundedSemaphore:
@@ -140,6 +150,12 @@ def fetch_html(url: str, timeout_ms: int | None = None) -> tuple[str, dict[str, 
 
                         page.route("**/*", _route)
                         resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+                        settle = _settle_ms()
+                        if settle:
+                            try:
+                                page.wait_for_timeout(settle)
+                            except Exception:
+                                pass
                         html = page.content() or ""
                         info["blocked_resources"] = blocked["n"]
                         info["status"] = getattr(resp, "status", None) if resp is not None else None
