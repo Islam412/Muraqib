@@ -154,3 +154,216 @@ def test_download_uses_proxy_fallback(monkeypatch, tmp_path):
     out = li.download_images(["https://blocked.example/a.png"], tmp_path / "imgs", "SKU1")
     assert len(out) == 1
     assert Path(out[0]["path"]).exists()
+
+
+# --------------------------------------------------------------------------- #
+# Image hygiene: placeholder/SVG filtering + SKU naming order
+# --------------------------------------------------------------------------- #
+def test_placeholder_and_svg_url_filters():
+    placeholder = "https://f.nooncdn.com/s/app/com/noon/images/media-placeholder.svg"
+    assert li._is_placeholder_image_url(placeholder)
+    assert li._is_placeholder_image_url("https://cdn.test/img/placeholder.png")
+    assert li._is_placeholder_image_url("https://cdn.test/img/no-image.jpg")
+    assert li._is_placeholder_image_url("https://cdn.test/img/icon.SVG?x=1")
+    assert li._is_placeholder_image_url("data:image/png;base64,AAAA")
+    assert li._is_placeholder_image_url("")
+    assert not li._is_placeholder_image_url("https://f.nooncdn.com/p/x.jpg")
+
+    raw = "https://a.test/1.jpg\nhttps://a.test/2.jpg | https://a.test/3.jpg"
+    assert li._split_image_cell(raw) == [
+        "https://a.test/1.jpg",
+        "https://a.test/2.jpg",
+        "https://a.test/3.jpg",
+    ]
+    cleaned = li._clean_image_urls([
+        placeholder,
+        "https://a.test/2.jpg",
+        "https://a.test/1.jpg",
+        "https://a.test/2.jpg",
+        "not-a-url",
+    ])
+    assert cleaned == ["https://a.test/2.jpg", "https://a.test/1.jpg"]
+
+
+def test_process_rejects_svg_and_tiny_placeholder():
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"></svg>'
+    assert li._process_image_bytes(svg, ".svg")[0] is None
+    assert li._process_image_bytes(_png(22, 22), ".png")[0] is None
+    proc, ext = li._process_image_bytes(_png(120, 120), ".png")
+    assert proc and ext == ".jpg"
+
+
+def test_download_images_skips_placeholders_and_names_sku_sequence(monkeypatch, tmp_path):
+    payload = _png(200, 200)
+
+    class FakeResp:
+        content = payload
+        headers = {"content-type": "image/png"}
+
+    monkeypatch.setattr(li, "_fetch", lambda url, timeout=None: FakeResp())
+    urls = [
+        "https://f.nooncdn.com/s/app/com/noon/images/media-placeholder.svg",
+        "https://cdn.test/img/main.jpg",
+        "https://cdn.test/img/placeholder.png",
+        "https://cdn.test/img/second.jpg",
+        "https://cdn.test/img/third.jpg",
+    ]
+    out = li.download_images(urls, tmp_path / "imgs", "ABC-1")
+    assert [o["name"] for o in out] == ["ABC-1.jpg", "ABC-1_1.jpg", "ABC-1_2.jpg"]
+    assert [o["url"] for o in out] == [
+        "https://cdn.test/img/main.jpg",
+        "https://cdn.test/img/second.jpg",
+        "https://cdn.test/img/third.jpg",
+    ]
+    assert all(Path(o["path"]).exists() for o in out)
+
+
+def test_build_images_zip_and_rows_skip_legacy_placeholder(tmp_db, tmp_path, monkeypatch):
+    import zipfile
+
+    import app.main as main
+
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(li, "LINK_UPLOADS_DIR", tmp_path / "uploads")
+    upload = tmp_path / "links.xlsx"
+    upload.write_bytes(b"x")
+    created = li.create_link_job(upload)
+    job_id = int(created["job_id"])
+    job_dir = tmp_path / "jobs" / created["dir"]
+    img_dir = job_dir / "images" / "SKU-9"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    placeholder_file = img_dir / "placeholder.png"
+    placeholder_file.write_bytes(b"placeholder")
+    names = []
+    for raw in ("a.jpg", "b.jpg", "c.jpg"):
+        (img_dir / raw).write_bytes(b"img-" + raw.encode())
+        names.append(raw)
+    downloaded = [
+        {
+            "url": "https://f.nooncdn.com/s/app/com/noon/images/media-placeholder.svg",
+            "path": str(placeholder_file),
+            "name": "placeholder.png",
+        },
+    ]
+    for raw in names:
+        downloaded.append({"url": f"https://cdn.test/{raw}", "path": str(img_dir / raw), "name": raw})
+    result = {
+        "sku": "SKU-9",
+        "scraped_images": [
+            "https://f.nooncdn.com/s/app/com/noon/images/media-placeholder.svg",
+            "https://cdn.test/a.jpg",
+        ],
+        "downloaded_images": downloaded,
+    }
+    conn = tmp_db.get_conn()
+    tmp_db.link_row_upsert(conn, job_id, 1, "SKU-9", "https://shop.test/p/9", None, result, "ok")
+    conn.commit()
+    conn.close()
+
+    api = main.get_link_job_rows(job_id, 0, 10)
+    row_api = api["rows"][0]
+    assert row_api["image_count"] == 3
+    assert row_api["image_url"].endswith("a.jpg")
+
+    zip_path = li.build_images_zip(job_id)
+    with zipfile.ZipFile(zip_path) as zf:
+        assert zf.namelist() == ["SKU-9.jpg", "SKU-9_1.jpg", "SKU-9_2.jpg"]
+
+    from app import lyvo_template
+
+    assert lyvo_template._main_image(result) == "https://cdn.test/a.jpg"
+    assert lyvo_template._main_image({
+        "scraped_images": ["https://f.nooncdn.com/s/app/com/noon/images/media-placeholder.svg"],
+        "downloaded_images": [{"url": "https://cdn.test/placeholder.png"}],
+    }) == ""
+
+
+def test_prepare_link_row_prefers_page_images_over_sheet_placeholder(monkeypatch, tmp_path):
+    from app import free_translate
+
+    downloaded_calls: list[list[str]] = []
+
+    def fake_scrape(url):
+        return {
+            "url_type": "product_page",
+            "domain": "shop.test",
+            "product_id": "x",
+            "scraped_name": "Page Product",
+            "scraped_description": "Page description",
+            "scraped_price": 10.0,
+            "currency": "EGP",
+            "scraped_images": [
+                "https://cdn.test/p1.jpg",
+                "https://cdn.test/p2.jpg",
+                "https://cdn.test/placeholder.png",
+            ],
+            "extraction_source": "jsonld",
+        }
+
+    def fake_download(urls, img_dir, sku):
+        downloaded_calls.append(list(urls))
+        img_dir.mkdir(parents=True, exist_ok=True)
+        return []
+
+    monkeypatch.setattr(li, "scrape_product_page", fake_scrape)
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "Page Product", "name_ar": "اسم"})
+    monkeypatch.setattr(free_translate, "translate_long_text", lambda text, src, dst: "وصف" if dst == "ar" else "desc")
+
+    placeholder = "https://f.nooncdn.com/s/app/com/noon/images/media-placeholder.svg"
+    row = {
+        "row_index": 1,
+        "sku": "SKU-1",
+        "source_name": "Sheet Name",
+        "source_price": 50.0,
+        "source_url": "https://shop.test/products/x",
+        "image_url": placeholder,
+        "image_urls": [placeholder],
+    }
+    prep = li._prepare_link_row(tmp_path, row, use_ai=False)
+    assert prep["ok"] is True
+    assert prep["scraped_images"] == ["https://cdn.test/p1.jpg", "https://cdn.test/p2.jpg"]
+    assert downloaded_calls == [["https://cdn.test/p1.jpg", "https://cdn.test/p2.jpg"]]
+
+
+def test_prepare_link_row_uses_sheet_image_only_when_page_has_none(monkeypatch, tmp_path):
+    from app import free_translate
+
+    downloaded_calls: list[list[str]] = []
+
+    def fake_scrape(url):
+        return {
+            "url_type": "product_page",
+            "domain": "shop.test",
+            "product_id": "x",
+            "scraped_name": "Page Product",
+            "scraped_description": "Page description",
+            "scraped_price": 10.0,
+            "currency": "EGP",
+            "scraped_images": [],
+            "extraction_source": "jsonld",
+        }
+
+    def fake_download(urls, img_dir, sku):
+        downloaded_calls.append(list(urls))
+        img_dir.mkdir(parents=True, exist_ok=True)
+        return []
+
+    monkeypatch.setattr(li, "scrape_product_page", fake_scrape)
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "Page Product", "name_ar": "اسم"})
+    monkeypatch.setattr(free_translate, "translate_long_text", lambda text, src, dst: "وصف" if dst == "ar" else "desc")
+
+    row = {
+        "row_index": 1,
+        "sku": "SKU-2",
+        "source_name": "Sheet Name",
+        "source_price": 50.0,
+        "source_url": "https://shop.test/products/x",
+        "image_url": "https://cdn.sheet.test/sheet.jpg",
+        "image_urls": ["https://cdn.sheet.test/sheet.jpg"],
+    }
+    prep = li._prepare_link_row(tmp_path, row, use_ai=True)
+    assert prep["ok"] is True
+    assert prep["scraped_images"] == ["https://cdn.sheet.test/sheet.jpg"]
+    assert downloaded_calls == [["https://cdn.sheet.test/sheet.jpg"]]

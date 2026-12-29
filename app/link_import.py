@@ -15,7 +15,7 @@ from html import unescape
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 from openpyxl import Workbook, load_workbook
@@ -220,11 +220,95 @@ def _safe_name(value: str) -> str:
     return v[:120] or "item"
 
 
+_MIN_IMAGE_DIM = 40
+_PLACEHOLDER_IMAGE_TOKENS = (
+    "placeholder",
+    "no-image",
+    "noimage",
+    "no_image",
+    "spacer.",
+    "transparent.",
+    "blank.gif",
+    "blank.png",
+    "pixel.gif",
+    "1x1.",
+    "default-image",
+    "default_image",
+)
+
+
+def _is_placeholder_image_url(url: Any) -> bool:
+    """True for placeholder/SVG image URLs that must never be downloaded."""
+    if not isinstance(url, str):
+        return True
+    raw = url.strip()
+    if not raw:
+        return True
+    low = raw.lower()
+    if low.startswith("data:"):
+        return True
+    try:
+        path = unquote(urlparse(low).path or "")
+    except Exception:
+        path = low
+    if path.endswith((".svg", ".svgz")):
+        return True
+    return any(tok in path for tok in _PLACEHOLDER_IMAGE_TOKENS)
+
+
+def _split_image_cell(value: Any) -> list[str]:
+    """Split a cell/list value that may carry several image URLs."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        out: list[str] = []
+        for item in value:
+            out.extend(_split_image_cell(item))
+        return out
+    if isinstance(value, dict):
+        return _split_image_cell(value.get("src") or value.get("url") or value.get("image") or "")
+    text = str(value).strip()
+    if not text:
+        return []
+    out: list[str] = []
+    # Multiple URLs can be separated by newlines or pipes in the Excel cell;
+    # whitespace is also accepted between URLs on the same line.
+    for line in re.split(r"[\r\n|]+", text):
+        for part in re.split(r"\s+", line.strip()):
+            if part:
+                out.append(part)
+    return out
+
+
+def _clean_image_urls(values: Any, limit: int | None = None) -> list[str]:
+    """Return valid, deduplicated, non-placeholder http(s) image URLs."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in _split_image_cell(values):
+        url = raw.strip()
+        if not url.startswith(("http://", "https://")):
+            continue
+        if _is_placeholder_image_url(url):
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append(url)
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+def _is_svg_payload(content: bytes) -> bool:
+    head = (content or b"")[:1024].lstrip().lower()
+    return head.startswith(b"<svg") or (head.startswith((b"<?xml", b"<!--")) and b"<svg" in head)
+
+
 def build_images_zip(job_id: int) -> Path:
     """Build a ZIP of downloaded images named by SKU.
 
-    Naming: <SKU>.<ext>; when a SKU has multiple images: <SKU>_1.<ext>, <SKU>_2...
-    This keeps the downloaded files easy to match back to the Excel rows.
+    Naming: first image <SKU>.<ext>, then <SKU>_1.<ext>, <SKU>_2.<ext>...
+    This matches the files saved inside the job's images/<SKU>/ folder.
     """
     import zipfile
 
@@ -245,18 +329,22 @@ def build_images_zip(job_id: int) -> Path:
             # normalize to local paths (supports list[str] or list[{path,...}])
             paths: list[Path] = []
             for item in images:
+                if isinstance(item, dict):
+                    src_url = item.get("url")
+                    if isinstance(src_url, str) and src_url and _is_placeholder_image_url(src_url):
+                        continue
                 raw = item.get("path") if isinstance(item, dict) else item
                 if not raw:
                     continue
                 p = Path(str(raw))
                 if p.exists() and p.is_file():
                     paths.append(p)
-            total = len(paths)
             for seq, p in enumerate(paths, start=1):
                 ext = p.suffix.lower() or ".jpg"
                 if ext not in IMG_EXTS:
                     ext = ".jpg"
-                base = sku if total == 1 else f"{sku}_{seq}"
+                # First image: <SKU>.<ext>; additional images: <SKU>_1, <SKU>_2...
+                base = sku if seq == 1 else f"{sku}_{seq - 1}"
                 name = f"{base}{ext}"
                 # guard against duplicate SKUs / collisions
                 key = name.lower()
@@ -383,18 +471,24 @@ def read_link_rows(excel_path: Path) -> dict[str, Any]:
                 return row[cidx]
 
             source_url = str(get("url") or "").strip() or None
-            image_url = str(get("image") or "").strip() or None
+            image_urls = _clean_image_urls(_split_image_cell(get("image")), limit=_max_images())
+            image_url = image_urls[0] if image_urls else None
             if not source_url:
                 for v in row:
                     s = str(v or "").strip()
                     if s.startswith("http") and _url_kind(s) != "image_url":
                         source_url = s
                         break
-            if not image_url:
+            if not image_urls:
                 for v in row:
-                    s = str(v or "").strip()
-                    if s.startswith("http") and _url_kind(s) == "image_url":
-                        image_url = s
+                    for s in _split_image_cell(v):
+                        if not s.startswith("http"):
+                            continue
+                        if _url_kind(s) == "image_url" and not _is_placeholder_image_url(s):
+                            image_urls = [s]
+                            image_url = s
+                            break
+                    if image_urls:
                         break
             sku = normalize_sku(get("sku")) or normalize_sku(_product_id_from_url(source_url or "")) or f"ROW_{row_pos}"
             name = str(get("name") or "").strip() or None
@@ -414,6 +508,7 @@ def read_link_rows(excel_path: Path) -> dict[str, Any]:
                 "has_currency_column": "currency" in columns,
                 "source_url": source_url,
                 "image_url": image_url,
+                "image_urls": image_urls,
             }
 
         items: list[dict[str, Any]] = []
@@ -561,6 +656,7 @@ def _scrape_noon_api(url: str) -> dict[str, Any] | None:
             flat_images.append(img)
         elif isinstance(img, str) and len(img) > 10:
             flat_images.append("https://f.nooncdn.com/" + img.lstrip("/"))
+    flat_images = _clean_image_urls(flat_images, limit=_max_images())
 
     desc = _strip_html(product.get("long_description") or product.get("description"))
     specs = _noon_specs_text(product.get("specifications"))
@@ -1117,22 +1213,14 @@ def _html_page_fields(html: str, url: str) -> dict[str, Any]:
     desc = product.get("description") or nd.get("description") or _meta_content(html, "og:description") or _meta_content(html, "description")
     images = (product.get("images") or []) + (nd.get("images") or [])
     og_img = _meta_content(html, "og:image")
-    if og_img and og_img.startswith("http"):
+    if og_img and og_img.startswith("http") and not _is_placeholder_image_url(og_img):
         images = [og_img] + [i for i in images if i != og_img]
-    seen: set[str] = set()
-    uniq: list[str] = []
-    for img in images:
-        if not isinstance(img, str) or not img.startswith("http"):
-            continue
-        if img in seen:
-            continue
-        seen.add(img)
-        uniq.append(img)
+    uniq = _clean_image_urls(images, limit=_max_images())
     hp = _html_price(html, url)
     return {
         "scraped_name": _clean_text(name),
         "scraped_description": _clean_text(desc),
-        "scraped_images": uniq[:5],
+        "scraped_images": uniq,
         "scraped_price": hp.get("price"),
         "currency": hp.get("currency"),
         "brand": _clean_text(product.get("brand") or nd.get("brand")),
@@ -1319,9 +1407,14 @@ def _process_image_bytes(content: bytes, ext: str) -> tuple[bytes | None, str]:
     """
     if not content:
         return None, ext
+    if _is_svg_payload(content):
+        return None, ext
     try:
         with Image.open(BytesIO(content)) as im:
             im.load()
+            # Tiny placeholder/icon payloads (e.g. 22x22 placeholder PNGs) are not product photos.
+            if min(im.size) < _MIN_IMAGE_DIM:
+                return None, ext
             if getattr(im, "is_animated", False):
                 return content, ext
             if not _image_process_enabled():
@@ -1348,17 +1441,7 @@ def _process_image_bytes(content: bytes, ext: str) -> tuple[bytes | None, str]:
 def download_images(urls: list[str], dest_dir: Path, sku: str, max_images: int | None = None) -> list[dict[str, Any]]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     limit = max_images or _max_images()
-    seen: set[str] = set()
-    queue: list[str] = []
-    for url in urls:
-        if not isinstance(url, str) or not url.startswith("http"):
-            continue
-        if url in seen:
-            continue
-        seen.add(url)
-        queue.append(url)
-        if len(queue) >= limit:
-            break
+    queue = _clean_image_urls(urls, limit=limit)
     if not queue:
         return []
 
@@ -2136,7 +2219,6 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
     row_index = int(row.get("row_index") or 0)
     sku = str(row.get("sku") or f"ROW_{row_index}")
     source_url = row.get("source_url")
-    image_url = row.get("image_url")
     try:
         mode = str(website_mode or row.get("_website_mode") or "").strip().lower() or None
         if mode not in ("discovered", "fallback"):
@@ -2145,7 +2227,13 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
         disc_desc = _clean_text(row.get("source_description")) or None
         disc_price = row.get("source_price")
         disc_currency = row.get("source_currency")
-        disc_image = image_url if isinstance(image_url, str) and image_url.startswith("http") else None
+        # All valid images (newline-separated in the Excel Image cell or list field).
+        image_urls = _clean_image_urls(
+            row.get("image_urls") if row.get("image_urls") is not None else _split_image_cell(row.get("image_url")),
+            limit=_max_images(),
+        )
+        image_url = image_urls[0] if image_urls else None
+        disc_image = image_url
 
         # Fast path: skip page scrape when there is no product page to scrape,
         # or when source row already carries enough data (saves time/cost).
@@ -2163,7 +2251,7 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                 "product_id": _product_id_from_url(source_url or ""),
                 "scraped_name": disc_name,
                 "scraped_description": disc_desc,
-                "scraped_images": [disc_image] if disc_image else [],
+                "scraped_images": list(image_urls),
                 "scraped_price": disc_price,
                 "currency": disc_currency,
                 "extraction_source": "discovered",
@@ -2171,7 +2259,7 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
             needs_enrich = bool(
                 source_url
                 and not no_product_page
-                and (not disc_name or not disc_desc or not disc_image or disc_price is None)
+                and (not disc_name or not disc_desc or not image_urls or disc_price is None)
             )
             if needs_enrich:
                 try:
@@ -2187,7 +2275,7 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                         scraped["scraped_description"] = page["scraped_description"]
                         used_page = True
                     if not scraped.get("scraped_images") and page.get("scraped_images"):
-                        scraped["scraped_images"] = list(page["scraped_images"])
+                        scraped["scraped_images"] = _clean_image_urls(page["scraped_images"])
                         used_page = True
                     if disc_price is None and page.get("scraped_price") is not None:
                         scraped["scraped_price"] = page["scraped_price"]
@@ -2222,7 +2310,7 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                 "url_type": _url_kind(source_url or image_url or ""),
                 "domain": _domain(source_url or image_url or ""),
                 "product_id": _product_id_from_url(source_url or ""),
-                "scraped_images": [image_url] if image_url else [],
+                "scraped_images": list(image_urls),
                 "extraction_source": "source_row",
             }
             if mode == "fallback":
@@ -2258,8 +2346,8 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                 if not _clean_text(scraped.get("scraped_description")) and disc_desc:
                     scraped["scraped_description"] = disc_desc
                     used_discovery = True
-                if not (scraped.get("scraped_images") or []) and disc_image:
-                    scraped["scraped_images"] = [disc_image]
+                if not (scraped.get("scraped_images") or []) and image_urls:
+                    scraped["scraped_images"] = list(image_urls)
                     used_discovery = True
                 if used_discovery:
                     src = str(scraped.get("extraction_source") or "").strip()
@@ -2270,13 +2358,17 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                     elif not src:
                         scraped["extraction_source"] = "discovered_fallback"
 
-        scraped_images = list(scraped.get("scraped_images") or [])
-        if mode == "fallback" and scraped_images:
-            # Page images win in fallback mode; use the discovered image only when the page has none.
-            pass
-        elif image_url and image_url.startswith("http") and image_url not in scraped_images:
-            scraped_images.insert(0, image_url)
+        scraped_images = _clean_image_urls(scraped.get("scraped_images") or [])
+        if mode == "fallback":
+            # Page images win in fallback mode; discovery images fill/extend the list.
+            for u in image_urls:
+                if u not in scraped_images:
+                    scraped_images.append(u)
+        elif not scraped_images:
+            # Sheet/discovery image is only a fallback when the page/API has no image.
+            scraped_images = list(image_urls)
         scraped_images = scraped_images[: _max_images()]
+        scraped["scraped_images"] = scraped_images
 
         img_dir = job_dir / "images" / _safe_name(sku)
         downloaded = download_images(scraped_images, img_dir, sku)
@@ -2555,15 +2647,7 @@ def _expected_image_urls(result: dict[str, Any]) -> list[str]:
     scraped = result.get("scraped_images")
     if not isinstance(scraped, list):
         return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for u in scraped:
-        if isinstance(u, str) and u.startswith("http") and u not in seen:
-            seen.add(u)
-            out.append(u)
-        if len(out) >= _max_images():
-            break
-    return out
+    return _clean_image_urls(scraped, limit=_max_images())
 
 
 def _missing_image_urls(result: dict[str, Any]) -> list[str]:
@@ -3493,10 +3577,10 @@ def retry_link_job(
                 if not str(cur.get("scraped_description") or "").strip() and scraped_new.get("scraped_description"):
                     cur["scraped_description"] = scraped_new.get("scraped_description")
                 if "images" in stages:
-                    existing_imgs = list(cur.get("scraped_images") or [])
+                    existing_imgs = _clean_image_urls(cur.get("scraped_images") or [])
                     seen_imgs = set(existing_imgs)
-                    for u in (scraped_new.get("scraped_images") or []):
-                        if isinstance(u, str) and u.startswith("http") and u not in seen_imgs:
+                    for u in _clean_image_urls(scraped_new.get("scraped_images") or []):
+                        if u not in seen_imgs:
                             existing_imgs.append(u)
                             seen_imgs.add(u)
                     cur["scraped_images"] = existing_imgs[: _max_images()]

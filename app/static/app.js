@@ -5,7 +5,7 @@ const MAPPING_FIELDS = ["sku","name_en","name_ar","desc_en","desc_ar","price","s
 const state = {
   lang: localStorage.getItem("muraqib.lang") || "ar",
   theme: localStorage.getItem("muraqib.theme") || "light",
-  page: "upload",
+  page: "link-import",
   excelFile: null,
   imageFiles: [],
   batchId: null,
@@ -959,8 +959,8 @@ function updateTopbar() {
   const title = $("pageTitle");
   const eyebrow = $("pageEyebrow");
   const subtitle = $("pageSubtitle");
-  const pageKey = { upload: "navUpload", "link-import": "navLinkImport", "website-import": "navWebsiteImport", "template-transfer": "navTemplateTransfer", usage: "navUsage", progress: "navProgress", results: "navResults", review: "navReview", evaluate: "navEvaluate", settings: "navSettings" }[state.page] || "navUpload";
-  const subKey = { upload: "heroBody", "link-import": "linkImportHint", "website-import": "websiteImportHint", "template-transfer": "templateTransferHint", usage: "usageHint", progress: "progressHint", results: "insightsHint", review: "reviewHint", evaluate: "evaluateHint", settings: "settingsHint" }[state.page] || "heroBody";
+  const pageKey = { "link-import": "navLinkImport", "website-import": "navWebsiteImport", "template-transfer": "navTemplateTransfer", usage: "navUsage", settings: "navSettings" }[state.page] || "navLinkImport";
+  const subKey = { "link-import": "linkImportHint", "website-import": "websiteImportHint", "template-transfer": "templateTransferHint", usage: "usageHint", settings: "settingsHint" }[state.page] || "linkImportHint";
   if (title) title.textContent = t(pageKey);
   if (eyebrow) eyebrow.textContent = t("eyebrow");
   if (subtitle) subtitle.textContent = t(subKey);
@@ -973,7 +973,10 @@ function syncSidebarStatus(message) {
   if (el) el.textContent = message;
 }
 
+const VISIBLE_PAGES = new Set(["link-import", "website-import", "template-transfer", "usage", "settings"]);
+
 function showPage(page) {
+  if (!VISIBLE_PAGES.has(page)) page = "link-import";
   state.page = page;
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
   document.querySelectorAll(".page-section").forEach((s) => s.classList.toggle("active", s.id === "page-" + page));

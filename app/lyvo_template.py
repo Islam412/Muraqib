@@ -117,15 +117,17 @@ def _make_row(
 
 
 def _main_image(result: dict[str, Any]) -> str:
+    from .link_import import _is_placeholder_image_url
+
     for img in result.get("scraped_images") or []:
-        if isinstance(img, str) and img.startswith("http"):
+        if isinstance(img, str) and img.startswith("http") and not _is_placeholder_image_url(img):
             return img
-        if isinstance(img, dict) and img.get("url"):
+        if isinstance(img, dict) and img.get("url") and not _is_placeholder_image_url(img["url"]):
             return str(img["url"])
     for item in result.get("downloaded_images") or []:
-        if isinstance(item, str) and item.startswith("http"):
+        if isinstance(item, str) and item.startswith("http") and not _is_placeholder_image_url(item):
             return item
-        if isinstance(item, dict) and item.get("url"):
+        if isinstance(item, dict) and item.get("url") and not _is_placeholder_image_url(item["url"]):
             return str(item["url"])
     return ""
 

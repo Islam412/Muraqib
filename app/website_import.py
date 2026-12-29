@@ -289,9 +289,8 @@ def _extract_page_links(html: str, page_url: str) -> list[tuple[str, str, str | 
             if p.scheme.lower() not in ("http", "https") or not p.netloc:
                 continue
             text = re.sub(r"\s+", " ", a.get_text(" ", strip=True) or "")[:200]
-            img_url = None
-            img = a.find("img")
-            if img is not None:
+            img_urls: list[str] = []
+            for img in a.find_all("img"):
                 for attr in ("src", "data-src", "data-lazy-src", "data-original", "srcset"):
                     val = img.get(attr)
                     if not val:
@@ -299,12 +298,14 @@ def _extract_page_links(html: str, page_url: str) -> list[tuple[str, str, str | 
                     if attr == "srcset":
                         val = str(val).split(",")[0].strip().split(" ")[0]
                     try:
-                        img_url = urljoin(page_url, str(val).strip())
+                        resolved = urljoin(page_url, str(val).strip())
                     except Exception:
-                        img_url = None
-                    if img_url:
+                        resolved = ""
+                    if resolved and resolved not in img_urls and not li._is_placeholder_image_url(resolved):
+                        img_urls.append(resolved)
                         break
-            out.append((absu, text, img_url))
+                    # Placeholder/lazy src: keep checking data-src etc.
+            out.append((absu, text, "\n".join(img_urls) if img_urls else None))
     # JSON-LD Product / ItemList URLs are often not visible in anchors.
     try:
         blocks = li._extract_jsonld(html)
@@ -370,6 +371,7 @@ def _normalize_product_item(
     price: Any = None,
     currency: Any = None,
     image: Any = None,
+    images: Any = None,
     sku: Any = None,
     description: Any = None,
     source: str | None = None,
@@ -380,9 +382,13 @@ def _normalize_product_item(
     cur = str(currency or "").strip().upper()
     if not re.fullmatch(r"[A-Z]{3}", cur):
         cur = None
-    img = str(image or "").strip()
-    if not img.startswith("http"):
-        img = None
+    raw_images: list[Any] = []
+    if images is not None:
+        raw_images.append(images)
+    if image is not None:
+        raw_images.append(image)
+    all_images = li._clean_image_urls(raw_images, limit=li._max_images())
+    img = all_images[0] if all_images else None
     desc = li._clean_text(description)
     return {
         "url": clean,
@@ -390,6 +396,7 @@ def _normalize_product_item(
         "price": parse_price(price),
         "currency": cur,
         "image": img,
+        "images": all_images,
         "description": desc,
         "sku": str(sku or "").strip() or None,
         "source": source,
@@ -448,12 +455,20 @@ def _discover_shopify(site_url: str, base: str, cap: int, warnings: list[str]) -
                 variants = p.get("variants") or []
                 v0 = variants[0] if variants and isinstance(variants[0], dict) else {}
                 images = p.get("images") or []
-                img0 = images[0] if images and isinstance(images[0], dict) else {}
+                shop_images: list[Any] = []
+                for im in images if isinstance(images, list) else []:
+                    if isinstance(im, dict) and im.get("src"):
+                        shop_images.append(im.get("src"))
+                    elif isinstance(im, str) and im.strip():
+                        shop_images.append(im)
+                featured = v0.get("featured_image")
+                if isinstance(featured, dict) and featured.get("src"):
+                    shop_images.append(featured.get("src"))
                 item = _normalize_product_item(
                     prod_url,
                     name=p.get("title"),
                     price=v0.get("price"),
-                    image=img0.get("src") or v0.get("featured_image", {}).get("src") if isinstance(v0.get("featured_image"), dict) else img0.get("src"),
+                    images=shop_images,
                     sku=v0.get("sku") or handle,
                     description=li._strip_html(p.get("body_html")),
                     source="shopify_products_json",
@@ -511,19 +526,21 @@ def _discover_woocommerce(base: str, cap: int, warnings: list[str]) -> tuple[lis
             if price is not None and minor > 0 and "." not in str(raw_price):
                 price = price / (10 ** minor)
             images = it.get("images") or []
-            img0 = None
-            if images and isinstance(images, list):
-                first = images[0]
-                if isinstance(first, dict):
-                    img0 = first.get("src") or first.get("thumbnail")
-                elif isinstance(first, str):
-                    img0 = first
+            woo_images: list[Any] = []
+            if isinstance(images, list):
+                for im in images:
+                    if isinstance(im, dict):
+                        src = im.get("src") or im.get("thumbnail")
+                        if src:
+                            woo_images.append(src)
+                    elif isinstance(im, str) and im.strip():
+                        woo_images.append(im)
             item = _normalize_product_item(
                 link,
                 name=it.get("name"),
                 price=price,
                 currency=cur,
-                image=img0,
+                images=woo_images,
                 sku=it.get("sku") or it.get("id"),
                 description=li._strip_html(it.get("description") or it.get("short_description")),
                 source="woo_store_api",
@@ -858,6 +875,7 @@ def _coerce_item(raw: Any, idx: int) -> dict[str, Any] | None:
         price=raw.get("price"),
         currency=raw.get("currency"),
         image=raw.get("image") or raw.get("image_url"),
+        images=raw.get("images"),
         sku=raw.get("sku"),
         description=raw.get("description") or raw.get("desc") or raw.get("body_html"),
         source=str(raw.get("source") or "selected"),
@@ -875,13 +893,16 @@ def _write_products_sheet(ws, items: list[dict[str, Any]]) -> int:
     for idx, item in enumerate(items, start=1):
         sku = _unique_sku(_derive_sku(item.get("url") or "", idx, item.get("sku")), used)
         item["sku"] = sku
+        img_list = item.get("images")
+        if not isinstance(img_list, list) or not img_list:
+            img_list = [item.get("image")] if item.get("image") else []
         ws.append([
             sku,
             item.get("url"),
             item.get("name") or "",
             item.get("price") if item.get("price") is not None else "",
             item.get("currency") or "",
-            item.get("image") or "",
+            "\n".join(str(u) for u in img_list if u),
             item.get("description") or "",
         ])
         count += 1

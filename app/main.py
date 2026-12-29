@@ -46,6 +46,7 @@ from .db import get_conn, init_db, link_failure_counts, link_failures_list, link
 from .evaluate import evaluate_batch, list_golden, save_golden
 from .providers import circuits_snapshot, has_llm, has_search, has_vision_llm, llm_health
 from .link_import import (
+    _is_placeholder_image_url,
     build_images_zip,
     cancel_link_job,
     create_link_job,
@@ -814,8 +815,18 @@ def get_link_job_rows(job_id: int, offset: int = 0, limit: int = 50) -> dict[str
     rows = []
     for r in page_rows:
         res = r.get("result") or {}
-        imgs = res.get("downloaded_images") or []
-        # expose a safe image URL for the first local image
+        imgs_all = res.get("downloaded_images") or []
+        # Ignore legacy placeholder downloads (e.g. old Noon media-placeholder.png)
+        imgs = [
+            it for it in imgs_all
+            if not (
+                isinstance(it, dict)
+                and isinstance(it.get("url"), str)
+                and it.get("url")
+                and _is_placeholder_image_url(it.get("url"))
+            )
+        ]
+        # expose a safe image URL for the first real local image
         first_img = None
         for it in imgs:
             p = (it.get("path") if isinstance(it, dict) else it)

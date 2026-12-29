@@ -1083,3 +1083,253 @@ def test_website_api_endpoints_and_job_listing(tmp_db, tmp_path, monkeypatch):
     assert entry["site_url"] == "https://x.test/"
     assert entry["platform"] == "shopify"
     assert entry["summary"]["job_type"] == "website"
+
+
+def test_discovery_collects_all_images_for_shopify_woo_and_generic(monkeypatch):
+    def fake_shopify(url, timeout=None):
+        return {
+            "products": [{
+                "handle": "combo",
+                "title": "Combo",
+                "body_html": "<p>Combo desc</p>",
+                "variants": [{
+                    "price": "20",
+                    "sku": "COMBO-1",
+                    "featured_image": {"src": "https://cdn.shop.test/combo-extra.jpg"},
+                }],
+                "images": [
+                    {"src": "https://cdn.shop.test/combo-a.jpg"},
+                    {"src": "https://cdn.shop.test/placeholder.svg"},
+                    {"src": "https://cdn.shop.test/combo-b.jpg"},
+                    {"src": "https://cdn.shop.test/combo-a.jpg"},
+                ],
+            }]
+        }
+
+    monkeypatch.setattr(wi, "_http_json", fake_shopify)
+    items, _sources = wi._discover_shopify("https://shop.test/", "https://shop.test", 10, [])
+    assert len(items) == 1
+    assert items[0]["image"] == "https://cdn.shop.test/combo-a.jpg"
+    assert items[0]["images"] == [
+        "https://cdn.shop.test/combo-a.jpg",
+        "https://cdn.shop.test/combo-b.jpg",
+        "https://cdn.shop.test/combo-extra.jpg",
+    ]
+
+    def fake_woo(url, timeout=None):
+        return [{
+            "id": 5,
+            "name": "Woo Multi",
+            "permalink": "https://woo.test/product/woo-multi/",
+            "sku": "WOO-5",
+            "prices": {"price": "1250", "currency_code": "USD", "currency_minor_unit": 2},
+            "images": [
+                {"src": "https://woo.test/img/1.jpg"},
+                {"src": "https://woo.test/img/no-image.png"},
+                {"src": "https://woo.test/img/2.jpg"},
+                {"src": "https://woo.test/img/3.jpg"},
+            ],
+            "description": "<p>Woo desc</p>",
+        }]
+
+    monkeypatch.setattr(wi, "_http_json", fake_woo)
+    items, _sources = wi._discover_woocommerce("https://woo.test", 10, [])
+    assert len(items) == 1
+    assert items[0]["image"] == "https://woo.test/img/1.jpg"
+    assert items[0]["images"] == [
+        "https://woo.test/img/1.jpg",
+        "https://woo.test/img/2.jpg",
+        "https://woo.test/img/3.jpg",
+    ]
+
+    html = (
+        '<html><body><a href="/products/multi">'
+        '<img data-src="/img/a.jpg" src="/img/placeholder.svg">'
+        '<img src="/img/b.jpg">'
+        'Multi Product</a></body></html>'
+    )
+    links = wi._extract_page_links(html, "https://plain.test/")
+    by_url = {u: (name, img) for u, name, img in links}
+    assert by_url["https://plain.test/products/multi"][1] == (
+        "https://plain.test/img/a.jpg\nhttps://plain.test/img/b.jpg"
+    )
+
+
+def test_website_job_excel_keeps_all_images_and_read_link_rows_parses_them(
+    tmp_db, tmp_path, monkeypatch
+):
+    from app import link_import as li
+
+    jobs_dir = tmp_path / "jobs"
+    monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(li, "LINK_UPLOADS_DIR", tmp_path / "uploads")
+
+    created = wi.create_website_job(
+        "https://shop.test/",
+        products=[{
+            "url": "https://shop.test/products/multi",
+            "name": "Multi",
+            "price": 15,
+            "currency": "USD",
+            "images": [
+                "https://cdn.shop.test/a.jpg",
+                "https://cdn.shop.test/placeholder.svg",
+                "https://cdn.shop.test/b.jpg",
+            ],
+        }],
+        platform="shopify",
+    )
+    job = li.get_link_job(created["job_id"])
+    xlsx = Path(job["input_path"])
+    wb = load_workbook(xlsx, read_only=True)
+    try:
+        rows = list(wb.active.iter_rows(values_only=True))
+    finally:
+        wb.close()
+    assert rows[1][5] == "https://cdn.shop.test/a.jpg\nhttps://cdn.shop.test/b.jpg"
+
+    parsed = li.read_link_rows(xlsx)
+    item = parsed["items"][0]
+    assert item["image_url"] == "https://cdn.shop.test/a.jpg"
+    assert item["image_urls"] == [
+        "https://cdn.shop.test/a.jpg",
+        "https://cdn.shop.test/b.jpg",
+    ]
+
+
+def test_website_direct_mode_downloads_all_discovered_images(tmp_db, tmp_path, monkeypatch):
+    from app import free_translate
+    from app import link_import as li
+
+    jobs_dir = tmp_path / "jobs"
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
+
+    monkeypatch.setattr(
+        li,
+        "scrape_product_page",
+        lambda url: (_ for _ in ()).throw(AssertionError(f"unexpected scrape: {url}")),
+    )
+    downloaded: list[tuple[str, list[str]]] = []
+
+    def fake_download(urls, img_dir, sku):
+        downloaded.append((sku, list(urls)))
+        img_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i, u in enumerate(urls):
+            p = img_dir / (f"{sku}.jpg" if i == 0 else f"{sku}_{i}.jpg")
+            p.write_bytes(b"\xff\xd8\xff\xd9")
+            out.append({"url": u, "path": str(p), "name": p.name})
+        return out
+
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "Multi", "name_ar": "متعدد"})
+    monkeypatch.setattr(
+        free_translate,
+        "translate_long_text",
+        lambda text, src, dst: "وصف" if dst == "ar" else "English desc",
+    )
+    monkeypatch.setattr(li, "_ai_extract_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI")))
+    monkeypatch.setattr(li, "_ai_extract_or_translate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI")))
+
+    urls = [
+        "https://cdn.shop.test/a.jpg",
+        "https://cdn.shop.test/b.jpg",
+        "https://cdn.shop.test/c.jpg",
+    ]
+    created = wi.create_website_job(
+        "https://shop.test/",
+        products=[{
+            "url": "https://shop.test/products/multi",
+            "name": "Multi",
+            "description": "Multi description",
+            "price": 20.0,
+            "currency": "USD",
+            "images": urls,
+        }],
+        platform="shopify",
+        discovered_only=True,
+        use_ai=False,
+    )
+    result = wi.run_website_job(created["job_id"])
+    assert result["status"] == "done"
+    assert result["ok"] == 1
+    assert downloaded == [("MULTI", urls)]
+    job = li.get_link_job(created["job_id"])
+    res = job["rows"][0]["result"]
+    assert res["scraped_images"] == urls
+    assert [it["url"] for it in res["downloaded_images"]] == urls
+    assert [it["name"] for it in res["downloaded_images"]] == [
+        "MULTI.jpg",
+        "MULTI_1.jpg",
+        "MULTI_2.jpg",
+    ]
+
+
+def test_website_fallback_merges_page_and_all_discovered_images(tmp_db, tmp_path, monkeypatch):
+    from app import free_translate
+    from app import link_import as li
+
+    jobs_dir = tmp_path / "jobs"
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
+
+    def fake_scrape(url):
+        return {
+            "url_type": "product_page",
+            "domain": "shop.test",
+            "product_id": "multi",
+            "scraped_name": "Page Multi",
+            "scraped_description": "Page desc",
+            "scraped_price": 99.0,
+            "currency": "USD",
+            "scraped_images": ["https://page.test/main.jpg"],
+            "extraction_source": "jsonld",
+        }
+
+    downloaded: list[list[str]] = []
+
+    def fake_download(urls, img_dir, sku):
+        downloaded.append(list(urls))
+        img_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i, u in enumerate(urls):
+            p = img_dir / (f"{sku}.jpg" if i == 0 else f"{sku}_{i}.jpg")
+            p.write_bytes(b"\xff\xd8\xff\xd9")
+            out.append({"url": u, "path": str(p), "name": p.name})
+        return out
+
+    monkeypatch.setattr(li, "scrape_product_page", fake_scrape)
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "Page Multi", "name_ar": "متعدد"})
+    monkeypatch.setattr(
+        free_translate,
+        "translate_long_text",
+        lambda text, src, dst: "وصف" if dst == "ar" else "English desc",
+    )
+    monkeypatch.setattr(li, "_ai_extract_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI")))
+    monkeypatch.setattr(li, "_ai_extract_or_translate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI")))
+
+    disc = ["https://cdn.shop.test/a.jpg", "https://cdn.shop.test/b.jpg"]
+    created = wi.create_website_job(
+        "https://shop.test/",
+        products=[{
+            "url": "https://shop.test/products/multi",
+            "name": "Multi",
+            "description": "Multi description",
+            "price": 20.0,
+            "currency": "USD",
+            "images": disc,
+        }],
+        platform="shopify",
+        use_ai=False,
+    )
+    result = wi.run_website_job(created["job_id"])
+    assert result["status"] == "done"
+    expected = ["https://page.test/main.jpg"] + disc
+    assert downloaded == [expected]
+    job = li.get_link_job(created["job_id"])
+    res = job["rows"][0]["result"]
+    assert res["scraped_images"] == expected
+    assert [it["url"] for it in res["downloaded_images"]] == expected
