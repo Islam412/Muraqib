@@ -57,6 +57,7 @@ from .link_import import (
     pause_link_job,
     queue_link_resume,
     queue_link_retry,
+    recover_interrupted_jobs,
     resume_link_job,
     retry_link_job,
     run_link_job,
@@ -163,6 +164,12 @@ def _startup() -> None:
     seeded = ensure_admin_seed()
     if seeded.get("created"):
         print(f"[muraqib] seeded admin: {seeded['email']} (set ADMIN_PASSWORD in .env to override default)", flush=True)
+    try:
+        recovered = recover_interrupted_jobs()
+        if recovered:
+            print(f"[muraqib] marked interrupted job(s) as error: {recovered}", flush=True)
+    except Exception as e:
+        print(f"[muraqib] job recovery skipped: {e}", flush=True)
 
 
 @app.get("/api/health")

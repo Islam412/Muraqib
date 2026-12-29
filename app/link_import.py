@@ -1841,13 +1841,18 @@ def _path_under(path: Path, base: Path) -> bool:
 
 
 def _remove_path_quiet(path: Path) -> None:
-    try:
-        if path.is_dir():
-            shutil.rmtree(path, ignore_errors=True)
-        elif path.exists():
-            path.unlink()
-    except Exception:
-        pass
+    # Windows can briefly keep handles on files (e.g. a worker finishing a row),
+    # so retry a few times before giving up.
+    for attempt in range(4):
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
+            return
+        except Exception:
+            if attempt < 3:
+                time.sleep(0.15)
 
 
 def _remove_job_artifacts(job: dict[str, Any]) -> None:
@@ -2008,6 +2013,128 @@ _ACTIVE_STATUSES = ("running", "pending", "queued")
 _STOPPED_STATUSES = ("paused", "cancelled", "error")
 
 
+def _pid_alive(pid: Any) -> bool:
+    """Best-effort cross-platform process liveness check (never signals)."""
+    try:
+        pid_i = int(pid)
+    except Exception:
+        return False
+    if pid_i <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid_i)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return int(code.value) == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            # Conservative: if we cannot probe, do not mark the job stale.
+            return True
+    try:
+        os.kill(pid_i, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _parse_iso_ts(value: Any):
+    from datetime import datetime, timezone
+
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def recover_interrupted_jobs(max_age_seconds: float | None = None) -> list[int]:
+    """Mark active jobs whose worker process is gone as interrupted/error.
+
+    Jobs left in running/pending/queued after a server crash or force-kill stay
+    stuck forever otherwise (cannot retry, UI keeps polling). We only recover a
+    job when its recorded ``worker_pid`` is no longer alive, or (for legacy jobs
+    without a pid) when there has been no activity timestamp for a while.
+    """
+    from datetime import datetime, timezone
+
+    init_db()
+    if max_age_seconds is None:
+        try:
+            max_age_seconds = float(os.environ.get("LINK_STALE_JOB_SECONDS", "300"))
+        except Exception:
+            max_age_seconds = 300.0
+    conn = get_conn()
+    recovered: list[int] = []
+    try:
+        rows = [dict(r) for r in q(conn, "SELECT * FROM link_jobs WHERE status IN ('running','pending','queued')")]
+        if not rows:
+            return []
+        now = datetime.now(timezone.utc)
+        for job in rows:
+            jid = int(job["id"])
+            try:
+                summary = json.loads(job.get("summary_json") or "{}")
+                if not isinstance(summary, dict):
+                    summary = {}
+            except Exception:
+                summary = {}
+            pid = summary.get("worker_pid")
+            stale = False
+            if pid is not None:
+                stale = not _pid_alive(pid)
+            else:
+                last = None
+                for key in ("heartbeat_at", "pause_requested_at", "retry_started_at", "started_at", "created_at"):
+                    ts = _parse_iso_ts(summary.get(key))
+                    if ts is not None and (last is None or ts > last):
+                        last = ts
+                if last is None:
+                    last = _parse_iso_ts(job.get("created_at"))
+                if last is None or (now - last).total_seconds() >= max_age_seconds:
+                    stale = True
+            if not stale:
+                continue
+            now_iso = utc_now()
+            summary.update({
+                "phase": "interrupted",
+                "error": "worker interrupted (server stopped while job was running)",
+                "interrupted_at": now_iso,
+                "finished_at": now_iso,
+                "worker_pid": None,
+            })
+            conn.execute(
+                "UPDATE link_jobs SET status='error', summary_json=? WHERE id=?",
+                (json.dumps(summary, ensure_ascii=False, default=str), jid),
+            )
+            conn.execute(
+                "UPDATE link_retry_events SET status='error', finished_at=?, error=? WHERE job_id=? AND status IN ('queued','running')",
+                (now_iso, "interrupted", jid),
+            )
+            recovered.append(jid)
+        conn.commit()
+        return recovered
+    finally:
+        conn.close()
+
+
 def _set_control(job_id: int, action: str) -> None:
     jid = int(job_id)
     with _control_lock:
@@ -2131,6 +2258,8 @@ def queue_link_resume(job_id: int) -> dict[str, Any]:
                 "phase": "resuming",
                 "resume_started_at": utc_now(),
                 "resume_from_status": status,
+                "worker_pid": os.getpid(),
+                "heartbeat_at": utc_now(),
             },
         )
         conn.commit()
@@ -3123,6 +3252,8 @@ def queue_link_retry(job_id: int, only_row_index: int | None = None, full: bool 
                 "retry_total": len(targets),
                 "retry_processed": 0,
                 "retry_current_row": None,
+                "worker_pid": os.getpid(),
+                "heartbeat_at": utc_now(),
             },
         )
         conn.commit()
@@ -3244,6 +3375,8 @@ def _retry_full_link_job(
                     "full_retry_meta": meta,
                     "full_retry_event_id": int(event_id),
                     "paused_from": "full",
+                    "worker_pid": os.getpid(),
+                    "heartbeat_at": utc_now(),
                 },
             )
             conn.commit()
@@ -3515,6 +3648,8 @@ def retry_link_job(
                 "retry_total": display_total,
                 "retry_processed": base_rows,
                 "retry_current_row": None,
+                "worker_pid": os.getpid(),
+                "heartbeat_at": utc_now(),
             },
         )
         conn.commit()
@@ -3742,6 +3877,7 @@ def retry_link_job(
                         "retry_processed": base_rows + retried_rows,
                         "retry_total": display_total,
                         "retry_current_row": ri,
+                        "heartbeat_at": utc_now(),
                     },
                 )
                 conn.commit()
@@ -3933,6 +4069,11 @@ def _save_row_progress(
     sku = str(prep.get("sku") or f"ROW_{row_index}")
     source_url = prep.get("source_url")
     image_url = prep.get("image_url")
+    # The job may have been deleted while this row was being scraped (e.g. the
+    # delete request hit another worker process). Stop instead of writing rows
+    # against a missing job (which leaves orphan files / lock contention).
+    if not q1(conn, "SELECT id FROM link_jobs WHERE id=?", (int(job_id),)):
+        raise ValueError("job_deleted")
     row_id = link_row_upsert(conn, job_id, row_index, sku or None, source_url, image_url, result, row_status, row_error)
     # Ledger tracks canonical rows only (duplicates inherit the primary failures).
     if isinstance(result, dict) and result.get("dedup_of_row_index") is None:
@@ -3990,6 +4131,8 @@ def _save_row_progress(
             "completion_tokens": ct,
             "total_tokens": tt,
             "estimated_cost_usd": _estimated_cost_usd(pt, ct),
+            "worker_pid": os.getpid(),
+            "heartbeat_at": utc_now(),
             **failure_summary,
         },
     )
@@ -4029,6 +4172,7 @@ def run_link_job(
             pass
 
     state: dict[str, Any] = {"processed": 0, "ok": 0, "errors": 0, "durations": [], "ai_requests": 0, "ai_rows": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "deduped": 0}
+    work_conn = None
     if resume and existing_by_ri:
         state["processed"] = len(existing_by_ri)
         state["ok"] = sum(1 for r in existing_by_ri.values() if str(r.get("status") or "") == "ok")
@@ -4054,7 +4198,12 @@ def run_link_job(
 
         # Parse Excel in background (keeps upload response fast).
         conn = get_conn()
-        link_job_update(conn, job_id, status="running", summary={"phase": "parsing", "started_at": started_at})
+        link_job_update(conn, job_id, status="running", summary={
+            "phase": "parsing",
+            "started_at": started_at,
+            "worker_pid": os.getpid(),
+            "heartbeat_at": utc_now(),
+        })
         conn.commit()
         conn.close()
         if progress_cb:
@@ -4080,6 +4229,8 @@ def run_link_job(
             "sheet_name": parsed.get("sheet_name"),
             "columns": parsed.get("columns"),
             "headers": parsed.get("headers"),
+            "worker_pid": os.getpid(),
+            "heartbeat_at": utc_now(),
         })
         conn.commit()
         conn.close()
@@ -4113,6 +4264,7 @@ def run_link_job(
         batch_size = _ai_batch_size()
         ai_workers = _ai_batch_concurrency()
         conn = get_conn()
+        work_conn = conn
         finalized_by_ri: dict[int, tuple[dict[str, Any], str, str | None]] = {}
         for ri, r in existing_by_ri.items():
             finalized_by_ri[ri] = (r.get("result") or {}, str(r.get("status") or "ok"), r.get("error"))
@@ -4322,6 +4474,7 @@ def run_link_job(
             fake_prep = {"row_index": ri, "sku": copied.get("sku"), "source_url": copied.get("source_url"), "image_url": copied.get("image_url")}
             _save_row_progress(conn, job_id, fake_prep, copied, base_status, base_err, state, total, progress_cb, use_ai=use_ai)
         conn.close()
+        work_conn = None
 
         ctrl = _job_control(job_id)
         if ctrl in ("pause", "cancel") and not stop_reason:
@@ -4403,21 +4556,49 @@ def run_link_job(
     except Exception as e:
         # Never leave a job stuck in "running" forever.
         _clear_control(job_id)
+        # Release any in-flight write transaction/connection first; otherwise a
+        # failed commit can keep the SQLite write lock and block the whole app
+        # (including login, listing and deleting jobs) until the server dies.
+        for _conn in (work_conn, locals().get("conn")):
+            if _conn is None:
+                continue
+            try:
+                _conn.rollback()
+            except Exception:
+                pass
+            try:
+                _conn.close()
+            except Exception:
+                pass
+        work_conn = None
+        job_exists = True
         conn = get_conn()
         try:
-            link_job_update(
-                conn,
-                job_id,
-                status="error",
-                summary={
-                    "processed": state.get("processed", 0),
-                    "ok": state.get("ok", 0),
-                    "errors": state.get("errors", 0),
-                    "error": str(e),
-                    "finished_at": utc_now(),
-                },
-            )
-            conn.commit()
+            if not q1(conn, "SELECT id FROM link_jobs WHERE id=?", (int(job_id),)):
+                job_exists = False
+            else:
+                link_job_update(
+                    conn,
+                    job_id,
+                    status="error",
+                    summary={
+                        "processed": state.get("processed", 0),
+                        "ok": state.get("ok", 0),
+                        "errors": state.get("errors", 0),
+                        "error": str(e),
+                        "finished_at": utc_now(),
+                        "worker_pid": None,
+                    },
+                )
+                conn.commit()
         finally:
             conn.close()
+        if not job_exists:
+            # Job was deleted while this worker was still running: remove any
+            # artifacts it recreated and stop quietly.
+            try:
+                _remove_job_artifacts(job)
+            except Exception:
+                pass
+            return {"job_id": job_id, "status": "deleted"}
         raise

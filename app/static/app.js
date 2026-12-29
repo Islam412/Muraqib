@@ -1561,7 +1561,10 @@ async function deleteLinkJobById(id) {
   try {
     const res = await fetch(`/api/link-jobs/${jid}`, { method: "DELETE" });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || t("jobDeleteFailed"));
+    if (!res.ok) {
+      const fallback = res.status === 404 ? t("jobDeleteFailed") : (res.statusText || t("jobDeleteFailed"));
+      throw new Error(data.detail || fallback);
+    }
     if (state.linkJobId === jid) resetLinkJobView();
     if (state.webJobId === jid) resetWebJobView();
     if (state.page === "usage") await loadUsage().catch(() => {});

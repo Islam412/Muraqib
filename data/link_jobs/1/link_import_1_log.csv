@@ -1,3 +1,0 @@
-﻿row_index,sku,source_url,status,error,extraction_source,confidence,notes
-2,N39168154A,https://www.noon.com/egypt-ar/writing-tablet-with-stylus-eco-friendly-durable-material-eye-protecting-8-5-lcd/N39168154A/p/?o=a76a222303c8127a,ok,,noon_api+html,,"ai_error:deepseek:http | missing:marketing_name_ar,marketing_name_en,marketing_desc_ar,marketing_desc_en"
-3,N30517603A,https://www.noon.com/egypt-ar/crocodile-mouth-dentist-portable-lightweight-rich-unique-design-bite-finger-toy-16-2x15-5x12-2cm/N30517603A/p/?o=e869250e281dc7cd,ok,,noon_api+html,,"ai_error:deepseek:http | missing:marketing_name_ar,marketing_name_en,marketing_desc_ar,marketing_desc_en"

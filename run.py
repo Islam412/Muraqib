@@ -163,6 +163,32 @@ def _pip_install_if_needed(py: Path) -> None:
         pass
 
 
+def _is_muraqib_health(url: str) -> bool:
+    try:
+        import json
+        import urllib.request
+
+        with urllib.request.urlopen(url, timeout=1.5) as r:
+            if not (200 <= r.status < 500):
+                return False
+            data = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+            return str(data.get("name") or "") == "Muraqib"
+    except Exception:
+        return False
+
+
+def _port_in_use(host: str, port: int) -> bool:
+    import socket
+
+    probe = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.4)
+            return s.connect_ex((probe, int(port))) == 0
+    except Exception:
+        return False
+
+
 def wait_for_server(url: str, timeout_s: float = 25.0) -> bool:
     try:
         import urllib.request
@@ -190,8 +216,22 @@ def open_browser_when_ready() -> None:
 
 def main() -> int:
     os.chdir(ROOT)
+    url = f"http://{HOST}:{PORT}"
+    # Windows allows multiple processes to bind the same port with SO_REUSEADDR,
+    # which leaves stale workers and SQLite write locks behind. Never start a
+    # second instance on a port that is already serving (or occupied).
+    if _is_muraqib_health(url + "/api/health"):
+        _print(f"Muraqib is already running on {url}; opening the existing instance.")
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+        return 0
+    if _port_in_use(HOST, PORT):
+        _print(f"Port {PORT} is already in use by another process; stop it before starting Muraqib.")
+        return 1
     py = ensure_venv()
-    _print(f"Starting Muraqib on http://{HOST}:{PORT}")
+    _print(f"Starting Muraqib on {url}")
     threading.Thread(target=open_browser_when_ready, daemon=True).start()
     cmd = [str(py), "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(PORT)]
     try:
