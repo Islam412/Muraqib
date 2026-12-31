@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from starlette.formparsers import MultiPartParser
 from starlette.requests import Request as StarletteRequest
 
@@ -1017,6 +1018,13 @@ def export_link_job_log(job_id: int) -> FileResponse:
     return FileResponse(path, filename=path.name, media_type="text/csv")
 
 
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 @app.get("/api/link-jobs/{job_id}/images")
 def export_link_job_images(job_id: int) -> FileResponse:
     job = get_link_job(job_id)
@@ -1026,7 +1034,12 @@ def export_link_job_images(job_id: int) -> FileResponse:
         path = build_images_zip(job_id)
     except ValueError as e:
         raise HTTPException(404, str(e))
-    return FileResponse(path, filename=path.name, media_type="application/zip")
+    # A concurrent download can force build_images_zip to return a unique
+    # temporary file; delete it once this response finishes streaming.
+    cleanup = None
+    if path.name.endswith(".tmp"):
+        cleanup = BackgroundTask(_unlink_quiet, path)
+    return FileResponse(path, filename=f"link_import_{int(job_id)}_images.zip", media_type="application/zip", background=cleanup)
 
 
 @app.get("/api/link-jobs/{job_id}/image")

@@ -1333,3 +1333,263 @@ def test_website_fallback_merges_page_and_all_discovered_images(tmp_db, tmp_path
     res = job["rows"][0]["result"]
     assert res["scraped_images"] == expected
     assert [it["url"] for it in res["downloaded_images"]] == expected
+
+
+def test_load_json_text_accepts_pre_wrapper_and_code_fence():
+    from app import link_import as li
+    from html import escape
+
+    payload = '{"products":[{"handle":"a","title":"A"}]}'
+    wrapped = "<html><body><pre>" + escape(payload) + "</pre></body></html>"
+    assert li._load_json_text(wrapped)["products"][0]["handle"] == "a"
+    assert li._load_json_text("```json\n" + payload + "\n```")["products"][0]["title"] == "A"
+    assert li._load_json_text("not json") is None
+
+
+def test_discover_shopify_falls_back_to_browser_when_products_json_rate_limited(monkeypatch):
+    from html import escape
+    import json
+
+    from app import link_import as li
+
+    homepage = '<html><head><script>Shopify.currency = {"active":"EGP"};</script></head></html>'
+    products = {
+        "products": [
+            {
+                "handle": "white-scrub",
+                "title": "White Scrub",
+                "body_html": "<p>Comfortable <b>white</b> scrub.</p>",
+                "variants": [
+                    {"price": "900.00", "sku": "W-2", "available": False},
+                    {"price": "700.00", "sku": "W-1", "available": True},
+                ],
+                "images": [
+                    {"src": "https://cdn.shop.test/white-a.jpg"},
+                    {"src": "https://cdn.shop.test/white-b.jpg"},
+                ],
+            },
+            {
+                "handle": "blue-shirt",
+                "title": "Blue Shirt",
+                "body_html": "<p>Under shirt</p>",
+                "variants": [{"price": "500.00", "sku": "B-1", "available": True}],
+                "images": [{"src": "https://cdn.shop.test/blue.jpg"}],
+            },
+        ]
+    }
+    wrapped = "<html><body><pre>" + escape(json.dumps(products)) + "</pre></body></html>"
+    direct_calls = {"n": 0}
+    browser_calls: list[str] = []
+    reader_calls: list[str] = []
+
+    def fake_json(url, timeout=None):
+        direct_calls["n"] += 1
+        raise _http_status_error(429, url)
+
+    def fake_playwright_text(url, timeout_ms=None):
+        browser_calls.append(url)
+        return wrapped, {"error": None, "status": 200}
+
+    monkeypatch.setattr(wi, "_http_text", lambda url, timeout=None: homepage)
+    monkeypatch.setattr(wi, "_http_json", fake_json)
+    monkeypatch.setattr(wi.time, "sleep", lambda s: None)
+    monkeypatch.setattr(li, "_reader_proxy_json", lambda url, timeout=None: (reader_calls.append(url), None)[1])
+    monkeypatch.setattr(li, "_playwright_fetch_text", fake_playwright_text)
+
+    res = wi.discover_products("https://apex.test/", limit=0, max_products=10)
+    assert res["platform"] == "shopify"
+    assert res["currency"] == "EGP"
+    assert res["sources"] == ["shopify_products_json"]
+    assert res["total"] == 2
+    assert direct_calls["n"] == 2  # initial 429 + one retry, then browser fallback
+    assert any("products.json?limit=250&page=1" in u for u in browser_calls)
+    assert any("products.json?limit=250&page=1" in u for u in reader_calls)
+
+    first = res["products"][0]
+    assert first["url"] == "https://apex.test/products/white-scrub"
+    assert first["name"] == "White Scrub"
+    assert first["description"] == "Comfortable white scrub."
+    assert first["price"] == 700.0
+    assert first["currency"] == "EGP"
+    assert first["image"] == "https://cdn.shop.test/white-a.jpg"
+    assert first["images"] == [
+        "https://cdn.shop.test/white-a.jpg",
+        "https://cdn.shop.test/white-b.jpg",
+    ]
+
+
+def test_discover_sitemap_reads_image_title_and_loc(monkeypatch):
+    xml = (
+        '<?xml version="1.0"?>'
+        '<urlset xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">'
+        "<url>"
+        "<loc>https://site.test/products/white-scrub</loc>"
+        "<image:image>"
+        "<image:loc>https://cdn.site.test/white-a.jpg</image:loc>"
+        "<image:title>White Scrub</image:title>"
+        "</image:image>"
+        "<image:image>"
+        "<image:loc>https://cdn.site.test/white-b.jpg</image:loc>"
+        "<image:title>White Scrub</image:title>"
+        "</image:image>"
+        "</url>"
+        "</urlset>"
+    )
+
+    def fake_text(url, timeout=None):
+        if url.endswith("/sitemap_products_1.xml"):
+            return xml
+        return ""
+
+    monkeypatch.setattr(wi, "_http_text", fake_text)
+    products, sources = wi._discover_sitemap("https://site.test/", "https://site.test", 50, [])
+    assert sources == ["sitemap"]
+    assert len(products) == 1
+    p = products[0]
+    assert p["url"] == "https://site.test/products/white-scrub"
+    assert p["name"] == "White Scrub"
+    assert p["image"] == "https://cdn.site.test/white-a.jpg"
+    assert p["images"] == [
+        "https://cdn.site.test/white-a.jpg",
+        "https://cdn.site.test/white-b.jpg",
+    ]
+
+
+def test_website_fallback_uses_discovery_when_host_blocked_and_metadata_complete(
+    tmp_db, tmp_path, monkeypatch
+):
+    from app import free_translate
+    from app import link_import as li
+
+    jobs_dir = tmp_path / "jobs"
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(li, "_host_is_blocked", lambda host: True)
+
+    def fail_scrape(url):
+        raise AssertionError(f"blocked host with complete discovery should not scrape: {url}")
+
+    def fake_download(urls, img_dir, sku):
+        img_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i, u in enumerate(urls):
+            p = img_dir / (f"{sku}.jpg" if i == 0 else f"{sku}_{i}.jpg")
+            p.write_bytes(b"\xff\xd8\xff\xd9")
+            out.append({"url": u, "path": str(p), "name": p.name})
+        return out
+
+    monkeypatch.setattr(li, "scrape_product_page", fail_scrape)
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "White Scrub", "name_ar": "سكراب أبيض"})
+    monkeypatch.setattr(
+        free_translate,
+        "translate_long_text",
+        lambda text, src, dst: "وصف" if dst == "ar" else "English description",
+    )
+    monkeypatch.setattr(li, "_ai_extract_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI")))
+    monkeypatch.setattr(li, "_ai_extract_or_translate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI")))
+
+    created = wi.create_website_job(
+        "https://blocked.test/",
+        products=[{
+            "url": "https://blocked.test/products/white-scrub",
+            "name": "White Scrub",
+            "description": "Comfortable scrub.",
+            "price": 40.0,
+            "currency": "EGP",
+            "image": "https://cdn.blocked.test/white.jpg",
+        }],
+        platform="shopify",
+        use_ai=False,
+    )
+    result = wi.run_website_job(created["job_id"])
+    assert result["status"] == "done"
+    assert result["ok"] == 1
+    assert result["errors"] == 0
+    job = li.get_link_job(created["job_id"])
+    res = job["rows"][0]["result"]
+    assert res["name_en"] == "White Scrub"
+    assert res["name_ar"] == "سكراب أبيض"
+    assert res["desc_en"] == "Comfortable scrub."
+    assert res["desc_ar"] == "وصف"
+    assert res["price"] == 40.0
+    assert res["page_price"] == 40.0
+    assert res["currency"] == "EGP"
+    assert res["extraction_source"] == "discovered_fallback"
+    assert res["downloaded_images"][0]["url"] == "https://cdn.blocked.test/white.jpg"
+
+
+def test_website_fallback_complete_discovery_skips_slow_page_fallbacks(
+    tmp_db, tmp_path, monkeypatch
+):
+    from app import free_translate
+    from app import link_import as li
+
+    jobs_dir = tmp_path / "jobs"
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(li, "_host_state", {})
+
+    monkeypatch.setattr(li, "_fetch", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("blocked")))
+    monkeypatch.setattr(
+        li,
+        "_reader_proxy_page",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("reader proxy should not run")),
+    )
+    monkeypatch.setattr(
+        li,
+        "_playwright_fetch_html",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("playwright should not run")),
+    )
+    monkeypatch.setattr(
+        li,
+        "_fetch_shopify_product_fields",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("shopify fallback should not run")),
+    )
+
+    def fake_download(urls, img_dir, sku):
+        img_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i, u in enumerate(urls):
+            p = img_dir / (f"{sku}.jpg" if i == 0 else f"{sku}_{i}.jpg")
+            p.write_bytes(b"\xff\xd8\xff\xd9")
+            out.append({"url": u, "path": str(p), "name": p.name})
+        return out
+
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "Red Scrub", "name_ar": "سكراب أحمر"})
+    monkeypatch.setattr(
+        free_translate,
+        "translate_long_text",
+        lambda text, src, dst: "وصف" if dst == "ar" else "English description",
+    )
+    monkeypatch.setattr(li, "_ai_extract_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI")))
+    monkeypatch.setattr(li, "_ai_extract_or_translate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI")))
+
+    created = wi.create_website_job(
+        "https://blocked.test/",
+        products=[{
+            "url": "https://blocked.test/products/red-scrub",
+            "name": "Red Scrub",
+            "description": "Full discovery description.",
+            "price": 55.0,
+            "currency": "EGP",
+            "image": "https://cdn.blocked.test/red.jpg",
+        }],
+        platform="shopify",
+        use_ai=False,
+    )
+    result = wi.run_website_job(created["job_id"])
+    assert result["status"] == "done"
+    assert result["ok"] == 1
+    job = li.get_link_job(created["job_id"])
+    res = job["rows"][0]["result"]
+    assert res["name_en"] == "Red Scrub"
+    assert res["desc_en"] == "Full discovery description."
+    assert res["desc_ar"] == "وصف"
+    assert res["price"] == 55.0
+    assert res["page_price"] == 55.0
+    assert res["currency"] == "EGP"
+    assert res["extraction_source"] == "discovered_fallback"
+    assert res["downloaded_images"][0]["url"] == "https://cdn.blocked.test/red.jpg"
+    assert job["summary"]["failed_items_total"] == 0

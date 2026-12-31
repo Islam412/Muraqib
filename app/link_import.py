@@ -165,6 +165,20 @@ def _get_client() -> httpx.Client:
 _host_state: dict[str, dict[str, Any]] = {}
 _host_lock = threading.Lock()
 
+# Per-thread scrape context. Website Import fallback rows whose discovery data
+# is complete set ``quick_only`` so a failed/blocked direct fetch returns fast
+# instead of waiting on the reader proxy and headless browser (discovery will
+# fill every field).
+_scrape_ctx = threading.local()
+
+
+def _set_scrape_quick_only(value: bool) -> None:
+    _scrape_ctx.quick_only = bool(value)
+
+
+def _scrape_quick_only() -> bool:
+    return bool(getattr(_scrape_ctx, "quick_only", False))
+
 
 def _host_of(url: str) -> str:
     try:
@@ -317,9 +331,12 @@ def build_images_zip(job_id: int) -> Path:
         raise ValueError("Link job not found")
     rows = job.get("rows") or []
     out = _job_dir(int(job_id)) / f"link_import_{int(job_id)}_images.zip"
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     used: dict[str, int] = {}
     added = 0
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    # Images are already compressed (JPEG/PNG/WebP): store them as-is to make
+    # the ZIP build fast instead of deflating hundreds of megabytes.
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
         for row in rows:
             result = row.get("result") or {}
             sku = _safe_name(str(row.get("sku") or result.get("sku") or f"row_{row.get('row_index') or ''}"))
@@ -357,11 +374,17 @@ def build_images_zip(job_id: int) -> Path:
                 added += 1
     if added == 0:
         try:
-            out.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
         except Exception:
             pass
         raise ValueError("No downloaded images found for this job")
-    return out
+    try:
+        os.replace(tmp, out)
+        return out
+    except Exception:
+        # Another response may still be streaming the previous file (Windows).
+        # Serve this request from its unique temp path instead.
+        return tmp
 
 
 def _url_kind(url: str) -> str:
@@ -532,9 +555,9 @@ def read_link_rows(excel_path: Path) -> dict[str, Any]:
             pass
 
 
-def _fetch(url: str, timeout: float | None = None) -> httpx.Response:
+def _fetch(url: str, timeout: float | None = None, headers: dict[str, str] | None = None) -> httpx.Response:
     t = httpx.Timeout(timeout or _http_timeout(), connect=min(10.0, timeout or _http_timeout()))
-    resp = _get_client().get(url, timeout=t)
+    resp = _get_client().get(url, timeout=t, headers=headers or None)
     resp.raise_for_status()
     return resp
 
@@ -699,17 +722,39 @@ def _extract_jsonld(html: str) -> list[dict[str, Any]]:
     return out
 
 
+_TAG_ATTR_RE = re.compile(
+    r'([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+))'
+)
+
+
+def _html_tag_attrs(tag: str) -> dict[str, str]:
+    """Parse tag attributes linearly (avoids catastrophic regex backtracking)."""
+    attrs: dict[str, str] = {}
+    for m in _TAG_ATTR_RE.finditer(tag or ""):
+        key = m.group(1).lower()
+        value = m.group(2)
+        if value is None:
+            value = m.group(3)
+        if value is None:
+            value = m.group(4) or ""
+        attrs.setdefault(key, value)
+    return attrs
+
+
 def _meta_content(html: str, prop: str) -> str | None:
-    patterns = [
-        rf'<meta[^>]+property=["\']{re.escape(prop)}["\'][^>]+content=["\'](.*?)["\']',
-        rf'<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']{re.escape(prop)}["\']',
-        rf'<meta[^>]+name=["\']{re.escape(prop)}["\'][^>]+content=["\'](.*?)["\']',
-        rf'<meta[^>]+content=["\'](.*?)["\'][^>]+name=["\']{re.escape(prop)}["\']',
-    ]
-    for pat in patterns:
-        m = re.search(pat, html, re.I | re.S)
-        if m:
-            return unescape(m.group(1)).strip() or None
+    target = (prop or "").strip().lower()
+    if not html or not target:
+        return None
+    for m in re.finditer(r"<meta\b[^>]*>", html, re.I):
+        attrs = _html_tag_attrs(m.group(0))
+        keys = (attrs.get("property"), attrs.get("name"))
+        if not any((k or "").strip().lower() == target for k in keys):
+            continue
+        content = attrs.get("content")
+        if content is not None:
+            content = unescape(content).strip()
+            if content:
+                return content
     return None
 
 
@@ -985,17 +1030,24 @@ def _state_price_candidates(blob: Any, expected: str | None, wanted_offer: str |
 
 def _itemprop_value(html: str, prop: str) -> str | None:
     """Read a schema.org microdata property (meta content, attr or inner text)."""
-    p = re.escape(prop)
-    patterns = (
-        rf'<meta[^>]+itemprop=["\']{p}["\'][^>]+content=["\']([^"\']+)["\']',
-        rf'<[a-z0-9]+[^>]+itemprop=["\']{p}["\'][^>]+content=["\']([^"\']+)["\']',
-        rf'<[a-z0-9]+[^>]+content=["\']([^"\']+)["\'][^>]+itemprop=["\']{p}["\']',
-        rf'<[a-z0-9]+[^>]+itemprop=["\']{p}["\'][^>]*>(.*?)</[a-z0-9]+>',
-    )
-    for pat in patterns:
-        m = re.search(pat, html, re.I | re.S)
-        if m:
-            val = _clean_text(unescape(m.group(1)))
+    target = (prop or "").strip().lower()
+    if not html or not target:
+        return None
+    for m in re.finditer(r"<([A-Za-z][A-Za-z0-9:-]*)\b([^>]*)>", html):
+        attrs = _html_tag_attrs(m.group(2))
+        if (attrs.get("itemprop") or "").strip().lower() != target:
+            continue
+        content = attrs.get("content")
+        if content is not None and content.strip():
+            val = _clean_text(unescape(content))
+            if val:
+                return val
+        tag = m.group(1).lower()
+        if tag in ("meta", "link", "img", "input", "br", "hr", "source"):
+            continue
+        close = html.lower().find(f"</{tag}>", m.end())
+        if close != -1 and close - m.end() <= 4000:
+            val = _clean_text(html[m.end():close])
             if val:
                 return val
     return None
@@ -1123,14 +1175,22 @@ def _noon_html_urls(url: str) -> list[str]:
     return list(dict.fromkeys(urls))
 
 
-def _reader_proxy_page(url: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
-    """Read the product page via a free reader proxy when direct HTML is unreachable."""
+def _reader_proxy_page(url: str, timeout: float | None = None, as_html: bool = True) -> tuple[str, dict[str, Any]]:
+    """Read the product page via a free reader proxy when direct HTML is unreachable.
+
+    Requests HTML (not markdown) by default so name/description/images/JSON-LD
+    can be extracted with the normal HTML parser. Noon keeps the markdown format
+    (``as_html=False``) because its local-currency price is visible in the text.
+    """
     proxy = _html_proxy()
     empty: dict[str, Any] = {"price": None, "currency": None, "source": None, "warning": None}
     if not proxy or not url:
         return "", empty
     try:
-        resp = _fetch(proxy + url, timeout=timeout or 20.0)
+        if as_html:
+            resp = _fetch(proxy + url, timeout=timeout or 20.0, headers={"X-Return-Format": "html"})
+        else:
+            resp = _fetch(proxy + url, timeout=timeout or 20.0)
         text = resp.text or ""
     except Exception as e:
         empty["warning"] = f"reader_fetch_failed:{type(e).__name__}"
@@ -1144,6 +1204,43 @@ def _reader_proxy_page(url: str, timeout: float | None = None) -> tuple[str, dic
     return text, found
 
 
+def _load_json_text(raw: Any) -> Any:
+    """Parse JSON from a raw body, optional code fence, or HTML <pre> wrapper."""
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list)):
+        return raw
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    m = re.search(r"<pre[^>]*>(.*?)</pre>", text, re.S | re.I)
+    if m:
+        try:
+            return json.loads(unescape(m.group(1)))
+        except Exception:
+            return None
+    return None
+
+
+def _reader_proxy_json(url: str, timeout: float | None = None) -> Any:
+    """Fetch JSON through the free reader proxy (read-only GET)."""
+    proxy = _html_proxy()
+    if not proxy or not url:
+        return None
+    try:
+        resp = _fetch(proxy + url, timeout=timeout or 20.0, headers={"X-Return-Format": "text"})
+        return _load_json_text(resp.text or "")
+    except Exception:
+        return None
+
+
 def _playwright_fetch_html(url: str) -> tuple[str, dict[str, Any]]:
     """Optional headless-browser fallback (see ``app.browser_fetch``)."""
     try:
@@ -1151,6 +1248,148 @@ def _playwright_fetch_html(url: str) -> tuple[str, dict[str, Any]]:
     except Exception as e:
         return "", {"error": f"not_installed:{type(e).__name__}"}
     return fetch_html(url)
+
+
+def _playwright_fetch_text(url: str, timeout_ms: int | None = None) -> tuple[str, dict[str, Any]]:
+    """Optional headless-browser raw text/JSON fetch."""
+    try:
+        from .browser_fetch import fetch_text
+    except Exception as e:
+        return "", {"error": f"not_installed:{type(e).__name__}"}
+    return fetch_text(url, timeout_ms=timeout_ms)
+
+
+def _playwright_fetch_json(url: str, timeout_ms: int | None = None) -> Any:
+    text, _info = _playwright_fetch_text(url, timeout_ms=timeout_ms)
+    return _load_json_text(text)
+
+
+def _shopify_handle_from_url(url: str) -> str | None:
+    try:
+        path = urlparse(url or "").path or ""
+    except Exception:
+        return None
+    parts = [p for p in path.split("/") if p]
+    for i, seg in enumerate(parts[:-1]):
+        if seg.lower() == "products":
+            handle = unquote(parts[i + 1]).strip()
+            if handle.lower().endswith((".json", ".js")):
+                handle = handle.rsplit(".", 1)[0]
+            if handle:
+                return handle
+    return None
+
+
+def _shopify_raw_price(raw: Any, *, cents: bool = False) -> float | None:
+    if raw is None:
+        return None
+    if cents:
+        try:
+            if isinstance(raw, (int, float)) or (isinstance(raw, str) and re.fullmatch(r"\d+", raw.strip())):
+                value = float(raw) / 100.0
+                return value if value > 0 else None
+        except Exception:
+            pass
+    value = parse_price(raw)
+    return value if value is not None and value > 0 else None
+
+
+def _shopify_price_from_variants(variants: Any, *, cents: bool = False) -> float | None:
+    """Pick the cheapest available variant price (fallback: cheapest any variant)."""
+    if not isinstance(variants, list):
+        return None
+    priced: list[tuple[bool, float]] = []
+    for v in variants:
+        if not isinstance(v, dict):
+            continue
+        price = _shopify_raw_price(v.get("price"), cents=cents)
+        if price is None:
+            continue
+        avail = v.get("available")
+        priced.append((True if avail is True else False, price))
+    if not priced:
+        return None
+    available = [price for avail, price in priced if avail]
+    if available:
+        return min(available)
+    return min(price for _, price in priced)
+
+
+def _shopify_product_fields_from_payload(data: Any, *, cents: bool = False) -> dict[str, Any]:
+    """Normalize Shopify ``/products/<handle>.json`` / ``.js`` payload to scrape fields."""
+    if not isinstance(data, dict):
+        return {}
+    prod = data.get("product") if isinstance(data.get("product"), dict) else data
+    if not isinstance(prod, dict):
+        return {}
+    title = _clean_text(prod.get("title") or prod.get("name")) or None
+    raw_desc = prod.get("body_html") if prod.get("body_html") is not None else prod.get("description")
+    desc = _strip_html(raw_desc) if isinstance(raw_desc, str) else (_clean_text(raw_desc) or None)
+    images: list[Any] = []
+    raw_images = prod.get("images")
+    if isinstance(raw_images, list):
+        for im in raw_images:
+            if isinstance(im, dict):
+                src = im.get("src") or im.get("url")
+            else:
+                src = im
+            if isinstance(src, str) and src.strip():
+                src = src.strip()
+                if src.startswith("//"):
+                    src = "https:" + src
+                images.append(src)
+    featured = prod.get("featured_image")
+    if isinstance(featured, str) and featured.strip():
+        src = featured.strip()
+        if src.startswith("//"):
+            src = "https:" + src
+        if src.startswith(("http://", "https://")):
+            images.append(src)
+    variants = prod.get("variants") if isinstance(prod.get("variants"), list) else []
+    price = _shopify_price_from_variants(variants, cents=cents)
+    if price is None and prod.get("price") is not None:
+        price = _shopify_raw_price(prod.get("price"), cents=cents)
+    sku = None
+    for v in variants:
+        if isinstance(v, dict) and v.get("sku"):
+            sku = str(v.get("sku")).strip()
+            break
+    return {
+        "scraped_name": title,
+        "scraped_description": desc,
+        "scraped_images": _clean_image_urls(images, limit=_max_images()),
+        "scraped_price": price,
+        "brand": _clean_text(prod.get("vendor")) or None,
+        "sku": sku,
+    }
+
+
+def _fetch_shopify_product_fields(url: str) -> dict[str, Any]:
+    """Fetch Shopify product JSON for a /products/<handle> URL (direct/reader/browser)."""
+    handle = _shopify_handle_from_url(url)
+    if not handle:
+        return {}
+    p = urlparse(url)
+    origin = f"{(p.scheme or 'https').lower()}://{p.netloc}"
+    if not p.netloc:
+        return {}
+    for suffix, cents in ((".json", False), (".js", True)):
+        jurl = f"{origin}/products/{quote(handle)}{suffix}"
+        data = None
+        try:
+            resp = _fetch(jurl)
+            data = _load_json_text(resp.text or "")
+        except Exception:
+            data = None
+        if data is None:
+            data = _reader_proxy_json(jurl)
+        if data is None:
+            data = _playwright_fetch_json(jurl)
+        fields = _shopify_product_fields_from_payload(data, cents=cents)
+        if fields and (fields.get("scraped_name") or fields.get("scraped_description")):
+            fields["extraction_source"] = f"shopify{suffix}"
+            return fields
+    return {}
 
 
 def _noon_html_page(url: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
@@ -1175,7 +1414,7 @@ def _noon_html_page(url: str, timeout: float | None = None) -> tuple[str, dict[s
             empty = found
     # Direct Noon HTML frequently times out from some networks; the free reader
     # proxy serves the same storefront page with the local-currency price intact.
-    reader_html, reader_price = _reader_proxy_page(url)
+    reader_html, reader_price = _reader_proxy_page(url, as_html=False)
     if reader_price["price"] is not None:
         return reader_html, reader_price
     if reader_price.get("warning"):
@@ -1238,6 +1477,11 @@ def _is_failed_scrape(payload: dict[str, Any] | None) -> bool:
     if not isinstance(payload, dict):
         return False
     if payload.get("error") or payload.get("scraped_price") is None:
+        return True
+    # A cached page without any product identity is almost always an old
+    # reader-proxy markdown/error capture (often with a wrong price). Force a
+    # fresh structured fetch instead of reusing it forever.
+    if not payload.get("scraped_name") and not payload.get("scraped_description"):
         return True
     warning = str(payload.get("warning") or "")
     return bool(
@@ -1308,6 +1552,7 @@ def scrape_product_page(url: str) -> dict[str, Any]:
 
     host = result.get("domain") or _host_of(url)
     blocked = _host_is_blocked(host)
+    quick_only = _scrape_quick_only()
     html = ""
     source = ""
     warning = None
@@ -1317,11 +1562,12 @@ def scrape_product_page(url: str) -> dict[str, Any]:
             resp = _fetch(url)
             _note_host_result(host, True)
             html = resp.text or ""
-            source = "jsonld/next/meta"
+            if html:
+                source = "jsonld/next/meta"
         except Exception as e:
             direct_error = type(e).__name__
             _note_host_result(host, False)
-    if not html:
+    if not html and not quick_only:
         # Direct fetch failed or the host is in cooldown: try the free reader proxy.
         html, price_info = _reader_proxy_page(url)
         if html:
@@ -1329,18 +1575,58 @@ def scrape_product_page(url: str) -> dict[str, Any]:
             warning = price_info.get("warning")
             if blocked and price_info.get("price") is None:
                 warning = "host_blocked" + (f" | {warning}" if warning else "")
-        elif blocked:
-            result["error"] = "host_blocked"
-            return result
+    if not html and not quick_only:
+        # Local headless browser fallback. Many Shopify/Cloudflare storefronts
+        # reject plain HTTP clients with 429 while a real browser is served.
+        try:
+            pw_html, pw_info = _playwright_fetch_html(url)
+        except Exception as e:
+            pw_html, pw_info = "", {"error": type(e).__name__}
+        if pw_html:
+            html = pw_html
+            source = "playwright"
+            warning = None
         else:
+            if blocked:
+                result["error"] = "host_blocked"
+                return result
             result["error"] = f"fetch_failed:{direct_error or 'unknown'}"
             return result
+    if not html:
+        # quick_only (complete discovery data): skip proxy/browser fallbacks.
+        result["quick_only_failed"] = True
+        if blocked:
+            result["error"] = "host_blocked"
+        else:
+            result["error"] = f"fetch_failed:{direct_error or 'unknown'}"
+        return result
     fields = _html_page_fields(html, url)
     warning = fields.pop("price_warning", None) or warning
+    # Shopify product JSON fills gaps on themes whose HTML lacks name/description.
+    # Only attempted when the page HTML gave no product name (and never while the
+    # host circuit-breaker is open, to respect the cooldown).
+    if not fields.get("scraped_name") and not blocked and not quick_only and _shopify_handle_from_url(url):
+        sj = _fetch_shopify_product_fields(url)
+        if sj:
+            for k in ("scraped_name", "scraped_description"):
+                if not fields.get(k) and sj.get(k):
+                    fields[k] = sj[k]
+            if not fields.get("scraped_images") and sj.get("scraped_images"):
+                fields["scraped_images"] = list(sj["scraped_images"])
+            if not fields.get("brand") and sj.get("brand"):
+                fields["brand"] = sj["brand"]
+            if fields.get("scraped_price") is None and sj.get("scraped_price") is not None:
+                fields["scraped_price"] = sj["scraped_price"]
+                cur = _dominant_currency(html) or fields.get("currency") or sj.get("currency")
+                if cur:
+                    fields["currency"] = cur
+            sj_src = str(sj.get("extraction_source") or "").strip()
+            if sj_src:
+                source = (source + "+" + sj_src) if source else sj_src
     # JS-rendered prices: static HTML can have name/description/images (SEO/OG)
     # while the price is rendered client-side. Fall back to the local headless
     # browser and merge only the missing fields (price first).
-    if fields.get("scraped_price") is None and not blocked:
+    if fields.get("scraped_price") is None and not blocked and source != "playwright" and not quick_only:
         try:
             pw_html, pw_info = _playwright_fetch_html(url)
         except Exception as e:
@@ -2466,26 +2752,70 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                 })
         else:
             scrape_target = source_url or image_url
-            scraped = scrape_product_page(scrape_target) if scrape_target else {"url_type": "empty", "error": "missing_url"}
-            if mode == "fallback":
-                used_discovery = False
-                if not _clean_text(scraped.get("scraped_name")) and disc_name:
-                    scraped["scraped_name"] = disc_name
-                    used_discovery = True
-                if not _clean_text(scraped.get("scraped_description")) and disc_desc:
-                    scraped["scraped_description"] = disc_desc
-                    used_discovery = True
-                if not (scraped.get("scraped_images") or []) and image_urls:
-                    scraped["scraped_images"] = list(image_urls)
-                    used_discovery = True
-                if used_discovery:
-                    src = str(scraped.get("extraction_source") or "").strip()
-                    if scraped.get("error"):
-                        scraped["extraction_source"] = "discovered_fallback"
-                    elif src and "discovered" not in src:
-                        scraped["extraction_source"] = src + "+discovered_fallback"
-                    elif not src:
-                        scraped["extraction_source"] = "discovered_fallback"
+            discovery_complete = bool(
+                mode == "fallback"
+                and source_url
+                and disc_name
+                and disc_desc
+                and disc_price is not None
+                and image_urls
+            )
+            if discovery_complete and _host_is_blocked(_host_of(source_url or "")):
+                # Direct requests to this host are rate-limited/blocked: don't
+                # waste per-row proxy/browser calls when discovery already has
+                # the full product metadata (name, description, price, images).
+                scraped = {
+                    "url_type": _url_kind(source_url),
+                    "domain": _domain(source_url),
+                    "product_id": _product_id_from_url(source_url or ""),
+                    "scraped_name": disc_name,
+                    "scraped_description": disc_desc,
+                    "scraped_images": list(image_urls),
+                    "scraped_price": disc_price,
+                    "currency": disc_currency,
+                    "extraction_source": "discovered_fallback",
+                }
+            else:
+                quick_scrape = bool(mode == "fallback" and discovery_complete)
+                _set_scrape_quick_only(quick_scrape)
+                try:
+                    scraped = scrape_product_page(scrape_target) if scrape_target else {"url_type": "empty", "error": "missing_url"}
+                finally:
+                    _set_scrape_quick_only(False)
+                if mode == "fallback" and discovery_complete and scraped.get("quick_only_failed"):
+                    # Complete discovery metadata is authoritative when the
+                    # quick direct attempt is blocked/rate-limited (429 etc.):
+                    # do not leave a bogus missing-page-price failure behind.
+                    scraped = {
+                        "url_type": scraped.get("url_type") or _url_kind(source_url or scrape_target or ""),
+                        "domain": scraped.get("domain") or _domain(source_url or scrape_target or ""),
+                        "product_id": scraped.get("product_id") or _product_id_from_url(source_url or ""),
+                        "scraped_name": disc_name,
+                        "scraped_description": disc_desc,
+                        "scraped_images": list(image_urls),
+                        "scraped_price": disc_price,
+                        "currency": disc_currency,
+                        "extraction_source": "discovered_fallback",
+                    }
+                elif mode == "fallback":
+                    used_discovery = False
+                    if not _clean_text(scraped.get("scraped_name")) and disc_name:
+                        scraped["scraped_name"] = disc_name
+                        used_discovery = True
+                    if not _clean_text(scraped.get("scraped_description")) and disc_desc:
+                        scraped["scraped_description"] = disc_desc
+                        used_discovery = True
+                    if not (scraped.get("scraped_images") or []) and image_urls:
+                        scraped["scraped_images"] = list(image_urls)
+                        used_discovery = True
+                    if used_discovery:
+                        src = str(scraped.get("extraction_source") or "").strip()
+                        if scraped.get("error"):
+                            scraped["extraction_source"] = "discovered_fallback"
+                        elif src and "discovered" not in src:
+                            scraped["extraction_source"] = src + "+discovered_fallback"
+                        elif not src:
+                            scraped["extraction_source"] = "discovered_fallback"
 
         scraped_images = _clean_image_urls(scraped.get("scraped_images") or [])
         if mode == "fallback":

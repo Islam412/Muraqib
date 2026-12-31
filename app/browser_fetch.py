@@ -82,12 +82,7 @@ def _should_block(resource_type: str) -> bool:
     return resource_type in ("image", "media", "font")
 
 
-def fetch_html(url: str, timeout_ms: int | None = None) -> tuple[str, dict[str, Any]]:
-    """Render ``url`` in a headless browser and return ``(html, info)``.
-
-    ``info`` contains ``error`` (str | None), ``status`` (HTTP status),
-    ``channel`` (browser used) and ``blocked_resources`` (count).
-    """
+def _fetch_page(url: str, timeout_ms: int | None = None, *, want_html: bool = True) -> tuple[str, dict[str, Any]]:
     info: dict[str, Any] = {
         "error": None,
         "status": None,
@@ -150,18 +145,26 @@ def fetch_html(url: str, timeout_ms: int | None = None) -> tuple[str, dict[str, 
 
                         page.route("**/*", _route)
                         resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-                        settle = _settle_ms()
-                        if settle:
+                        if want_html:
+                            settle = _settle_ms()
+                            if settle:
+                                try:
+                                    page.wait_for_timeout(settle)
+                                except Exception:
+                                    pass
+                            out = page.content() or ""
+                        else:
+                            # Raw response body (e.g. Shopify products.json) instead of
+                            # the browser's JSON-viewer HTML wrapper.
                             try:
-                                page.wait_for_timeout(settle)
+                                out = resp.text() if resp is not None else (page.content() or "")
                             except Exception:
-                                pass
-                        html = page.content() or ""
+                                out = page.content() or ""
                         info["blocked_resources"] = blocked["n"]
                         info["status"] = getattr(resp, "status", None) if resp is not None else None
                         info["channel"] = chan or "chromium"
                         info["error"] = None
-                        return html, info
+                        return out, info
                     except Exception as e:
                         last_error = type(e).__name__
                         msg = str(e)
@@ -184,3 +187,21 @@ def fetch_html(url: str, timeout_ms: int | None = None) -> tuple[str, dict[str, 
             last_error = type(e).__name__
     info["error"] = last_error
     return "", info
+
+
+def fetch_html(url: str, timeout_ms: int | None = None) -> tuple[str, dict[str, Any]]:
+    """Render ``url`` in a headless browser and return ``(html, info)``.
+
+    ``info`` contains ``error`` (str | None), ``status`` (HTTP status),
+    ``channel`` (browser used) and ``blocked_resources`` (count).
+    """
+    return _fetch_page(url, timeout_ms, want_html=True)
+
+
+def fetch_text(url: str, timeout_ms: int | None = None) -> tuple[str, dict[str, Any]]:
+    """Fetch a non-HTML resource (JSON/text) through the local browser.
+
+    Useful for API endpoints (e.g. Shopify ``products.json``) that reject plain
+    HTTP clients with 429/403 but are still served to a real browser context.
+    """
+    return _fetch_page(url, timeout_ms, want_html=False)

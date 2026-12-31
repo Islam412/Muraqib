@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -77,6 +78,24 @@ def _http_text(url: str, timeout: float | None = None) -> str:
 def _http_json(url: str, timeout: float | None = None) -> Any:
     resp = li._fetch(url, timeout=timeout or _timeout())
     return resp.json()
+
+
+def _http_json_fallback(url: str, timeout: float | None = None) -> Any:
+    """Fetch JSON when direct HTTP is blocked (429/403): reader proxy, then browser."""
+    try:
+        data = li._reader_proxy_json(url, timeout=timeout)
+        if data is not None:
+            return data
+    except Exception:
+        pass
+    text, info = li._playwright_fetch_text(url)
+    if not text:
+        err = str((info or {}).get("error") or "browser_fetch_failed")
+        raise RuntimeError(f"browser_fetch_failed:{err}")
+    data = li._load_json_text(text)
+    if data is None:
+        raise ValueError("invalid_json")
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -360,6 +379,82 @@ def _xml_locs(xml_text: str) -> tuple[list[str], bool]:
     return list(dict.fromkeys(locs)), is_index
 
 
+def _local_xml_tag(tag: Any) -> str:
+    return str(tag or "").rsplit("}", 1)[-1].lower()
+
+
+def _xml_url_entries(xml_text: str) -> list[dict[str, Any]]:
+    """Parse a urlset sitemap into {loc, images, title} entries.
+
+    Image sitemaps (e.g. Shopify product sitemaps) carry the product image and
+    title inside each <url> block; those give useful preview metadata even when
+    the store's products.json endpoint is rate-limited.
+    """
+    entries: list[dict[str, Any]] = []
+    if not xml_text:
+        return entries
+    try:
+        import xml.etree.ElementTree as ET
+
+        root = ET.fromstring(xml_text.strip().encode("utf-8", errors="ignore"))
+        for el in root.iter():
+            if _local_xml_tag(el.tag) != "url":
+                continue
+            loc = ""
+            title = ""
+            images: list[str] = []
+            for child in list(el):
+                tag = _local_xml_tag(child.tag)
+                if tag == "loc":
+                    val = unescape((child.text or "").strip())
+                    if val and not loc:
+                        loc = val
+                elif tag == "image":
+                    img_loc = ""
+                    img_title = ""
+                    for sub in list(child):
+                        stag = _local_xml_tag(sub.tag)
+                        text = unescape((sub.text or "").strip())
+                        if stag == "loc" and text:
+                            img_loc = text
+                        elif stag == "title" and text:
+                            img_title = text
+                    if img_loc:
+                        images.append(img_loc)
+                    if img_title and not title:
+                        title = img_title
+                elif tag == "title" and not title:
+                    val = unescape((child.text or "").strip())
+                    if val:
+                        title = val
+            if loc:
+                entries.append({"loc": loc, "images": images, "title": title})
+    except Exception:
+        for m in re.finditer(r"<url\b[^>]*>(.*?)</url>", xml_text, re.S | re.I):
+            block = m.group(1)
+            lm = re.search(
+                r"<(?:[A-Za-z0-9_]+:)?loc>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</(?:[A-Za-z0-9_]+:)?loc>",
+                block,
+                re.S | re.I,
+            )
+            if not lm:
+                continue
+            loc = unescape(lm.group(1).strip())
+            images = [
+                unescape(x.strip())
+                for x in re.findall(
+                    r"<image:loc>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</image:loc>", block, re.S | re.I
+                )
+            ]
+            tm = re.search(
+                r"<image:title>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</image:title>", block, re.S | re.I
+            )
+            title = unescape(tm.group(1).strip()) if tm else ""
+            if loc:
+                entries.append({"loc": loc, "images": images, "title": title})
+    return entries
+
+
 # ---------------------------------------------------------------------------
 # Discovery sources
 # ---------------------------------------------------------------------------
@@ -431,9 +526,25 @@ def _discover_shopify(site_url: str, base: str, cap: int, warnings: list[str]) -
                     if code == 429 and attempt == 0:
                         time.sleep(1.0)
                         continue
+                    if code in (429, 403):
+                        try:
+                            fb = _http_json_fallback(url)
+                            if isinstance(fb, dict) and isinstance(fb.get("products"), list):
+                                data = fb
+                                break
+                        except Exception:
+                            pass
                     errors.append(f"shopify_products_json:{code or type(e).__name__}")
                     break
                 except Exception as e:
+                    if isinstance(e, httpx.RequestError):
+                        try:
+                            fb = _http_json_fallback(url)
+                            if isinstance(fb, dict) and isinstance(fb.get("products"), list):
+                                data = fb
+                                break
+                        except Exception:
+                            pass
                     errors.append(f"shopify_products_json:{type(e).__name__}")
                     break
             if not isinstance(data, dict) or not isinstance(data.get("products"), list):
@@ -464,10 +575,11 @@ def _discover_shopify(site_url: str, base: str, cap: int, warnings: list[str]) -
                 featured = v0.get("featured_image")
                 if isinstance(featured, dict) and featured.get("src"):
                     shop_images.append(featured.get("src"))
+                picked_price = li._shopify_price_from_variants(variants, cents=False)
                 item = _normalize_product_item(
                     prod_url,
                     name=p.get("title"),
-                    price=v0.get("price"),
+                    price=picked_price if picked_price is not None else v0.get("price"),
                     images=shop_images,
                     sku=v0.get("sku") or handle,
                     description=li._strip_html(p.get("body_html")),
@@ -582,7 +694,7 @@ def _discover_sitemap(site_url: str, base: str, cap: int, warnings: list[str]) -
     visited: set[str] = set()
     fetched = 0
     entry_path = (urlparse(site_url).path or "").rstrip("/")
-    collected: list[tuple[str, bool]] = []  # (loc, from_product_sitemap)
+    collected: list[tuple[str, bool, str, list[str]]] = []  # (loc, product_sm, title, images)
     while queue and fetched < _max_sitemap_files():
         sm_url = _clean_url(queue.pop(0))
         if not sm_url or sm_url in visited:
@@ -604,9 +716,13 @@ def _discover_sitemap(site_url: str, base: str, cap: int, warnings: list[str]) -
         is_product_sm = "product" in urlparse(sm_url).path.lower()
         if "sitemap" not in urlparse(sm_url).path.lower() and not is_product_sm:
             continue
-        for loc in locs:
-            if _same_site(loc, base):
-                collected.append((loc, is_product_sm))
+        entries = _xml_url_entries(text)
+        if not entries:
+            entries = [{"loc": loc, "title": "", "images": []} for loc in locs]
+        for ent in entries:
+            loc = str(ent.get("loc") or "")
+            if loc and _same_site(loc, base):
+                collected.append((loc, is_product_sm, str(ent.get("title") or ""), list(ent.get("images") or [])))
         if len(collected) >= cap * 4:
             break
     # Prefer locale-prefixed URLs when the user entered a locale path.
@@ -614,7 +730,7 @@ def _discover_sitemap(site_url: str, base: str, cap: int, warnings: list[str]) -
         prefixed = [x for x in collected if (urlparse(x[0]).path or "").lower().startswith(entry_path.lower() + "/")]
         if prefixed:
             collected = prefixed
-    for loc, from_product_sm in collected:
+    for loc, from_product_sm, title, images in collected:
         clean = _clean_url(loc)
         if not clean or clean in seen:
             continue
@@ -625,7 +741,15 @@ def _discover_sitemap(site_url: str, base: str, cap: int, warnings: list[str]) -
         if not ok:
             continue
         seen.add(clean)
-        item = _normalize_product_item(clean, source="sitemap")
+        clean_title = li._clean_text(title)
+        if clean_title and _is_generic_anchor_text(clean_title):
+            clean_title = None
+        item = _normalize_product_item(
+            clean,
+            name=clean_title,
+            images=images or None,
+            source="sitemap",
+        )
         if item:
             products.append(item)
             if len(products) >= cap:

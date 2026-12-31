@@ -51,6 +51,30 @@ def test_html_price_reads_og_meta_microdata_jsonld_and_state_json():
     assert out["price"] == 123.0 and out["currency"] == "EGP" and out["source"] == "state_json"
 
 
+def test_meta_content_is_linear_on_large_html_with_missing_property():
+    import time
+
+    from app import link_import as li
+
+    # Regression: attribute-order fallback regexes used to backtrack across the
+    # whole document when a requested meta property was absent (hanging a scrape
+    # worker for minutes and starving the API event loop on large pages).
+    filler = "<div>" + ('text "quoted" more ' * 12000) + "</div>"
+    html = (
+        '<meta property="og:title" content="Item">'
+        '<meta property="og:price:amount" content="325.00">'
+        '<meta property="og:price:currency" content="EGP">'
+        + filler
+    )
+    started = time.perf_counter()
+    assert li._meta_content(html, "product:price:amount") is None
+    assert li._meta_content(html, "og:price:amount") == "325.00"
+    assert li._meta_content(html, "og:price:currency") == "EGP"
+    out = li._html_price(html, "https://shop.test/products/p")
+    assert out["price"] == 325.0 and out["currency"] == "EGP" and out["source"] == "meta"
+    assert time.perf_counter() - started < 1.5
+
+
 def test_host_circuit_cooldown_recovers_after_time(monkeypatch):
     from app import link_import as li
 
@@ -170,3 +194,157 @@ def test_scrape_blocked_host_tries_reader_proxy_for_price(tmp_db, monkeypatch):
     assert scraped["scraped_price"] == 250.0
     assert scraped["currency"] == "EGP"
     assert scraped["extraction_source"] == "reader_proxy"
+
+
+def test_stale_reader_proxy_cache_without_identity_is_refreshed(tmp_db, monkeypatch):
+    from app import db
+    from app import link_import as li
+
+    url = "https://stale.test/products/old-scrub"
+    cache_key = "scrape:" + li.sha256_bytes(url.encode("utf-8"))
+    conn = db.get_conn()
+    db.cache_set(conn, cache_key, "scrape", {
+        "source_url": url,
+        "extracted_price": 3000.0,
+        "scraped_price": 3000.0,
+        "currency": "EGP",
+        "extraction_source": "reader_proxy",
+    })
+    conn.commit()
+    conn.close()
+
+    assert li._is_failed_scrape({"scraped_price": 3000.0, "extraction_source": "reader_proxy"})
+    assert not li._is_failed_scrape({
+        "scraped_name": "Old Scrub",
+        "scraped_price": 700.0,
+        "extraction_source": "playwright",
+    })
+
+    html = (
+        "<html><head>"
+        "<title>Old Scrub</title>"
+        '<meta property="og:title" content="Old Scrub">'
+        '<meta property="og:description" content="Fresh description">'
+        '<meta property="og:price:amount" content="700.00">'
+        '<meta property="og:price:currency" content="EGP">'
+        "</head></html>"
+    )
+
+    class _Resp:
+        text = html
+
+    monkeypatch.setattr(li, "_fetch", lambda url, timeout=None, headers=None: _Resp())
+    monkeypatch.setattr(li, "_host_state", {})
+
+    scraped = li.scrape_product_page(url)
+    assert scraped.get("cache") != "hit"
+    assert scraped["scraped_name"] == "Old Scrub"
+    assert scraped["scraped_description"] == "Fresh description"
+    assert scraped["scraped_price"] == 700.0
+
+
+def test_scrape_uses_playwright_when_direct_request_is_rate_limited(tmp_db, monkeypatch):
+    import httpx
+    from app import link_import as li
+
+    calls = {"fetch": 0, "reader": 0, "pw": 0}
+
+    def fake_fetch(url, timeout=None, headers=None):
+        calls["fetch"] += 1
+        req = httpx.Request("GET", url)
+        resp = httpx.Response(429, request=req, headers={"retry-after": "60"})
+        raise httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
+
+    def fake_reader(url, timeout=None, **kwargs):
+        calls["reader"] += 1
+        return "", {"price": None, "currency": None, "source": None, "warning": "reader_fetch_failed:HTTPStatusError"}
+
+    pw_html = (
+        "<html><head>"
+        '<script>Shopify.currency = {"active":"EGP"};</script>'
+        '<meta property="og:title" content="White Classic Scrub">'
+        '<meta property="og:description" content="Comfortable scrub for doctors and nurses.">'
+        '<meta property="og:image" content="https://cdn.test/white.png">'
+        '<meta property="og:price:amount" content="700.00">'
+        '<meta property="og:price:currency" content="EGP">'
+        "</head><body></body></html>"
+    )
+
+    def fake_pw(url):
+        calls["pw"] += 1
+        return pw_html, {"error": None, "status": 200, "channel": "chrome"}
+
+    monkeypatch.setattr(li, "_fetch", fake_fetch)
+    monkeypatch.setattr(li, "_reader_proxy_page", fake_reader)
+    monkeypatch.setattr(li, "_playwright_fetch_html", fake_pw)
+    monkeypatch.setattr(li, "_host_state", {})
+
+    url = "https://apex.test/products/white-classic-scrub"
+    scraped = li.scrape_product_page(url)
+    assert scraped.get("error") is None
+    assert scraped["scraped_name"] == "White Classic Scrub"
+    assert scraped["scraped_description"] == "Comfortable scrub for doctors and nurses."
+    assert scraped["scraped_images"] == ["https://cdn.test/white.png"]
+    assert scraped["scraped_price"] == 700.0
+    assert scraped["currency"] == "EGP"
+    assert scraped["extraction_source"] == "playwright"
+    assert scraped.get("warning") in (None, "")
+    assert calls == {"fetch": 1, "reader": 1, "pw": 1}
+
+
+def test_scrape_shopify_product_json_fills_missing_fields(tmp_db, monkeypatch):
+    import json
+
+    import httpx
+    from app import link_import as li
+
+    calls: list[str] = []
+
+    class _Resp:
+        def __init__(self, text: str):
+            self.text = text
+
+    def fake_fetch(url, timeout=None, headers=None):
+        calls.append(url)
+        if url.endswith("/products/worker-scrub.json"):
+            return _Resp(json.dumps({
+                "product": {
+                    "title": "Worker Scrub",
+                    "body_html": "<p>Durable <b>scrub</b> top</p>",
+                    "vendor": "Acme",
+                    "variants": [
+                        {"price": "32.50", "sku": "WS-1", "available": True},
+                        {"price": "40.00", "sku": "WS-2", "available": False},
+                    ],
+                    "images": [
+                        {"src": "https://cdn.shop.test/ws-a.jpg"},
+                        {"src": "https://cdn.shop.test/ws-b.jpg"},
+                    ],
+                }
+            }))
+        if url.endswith("/products/worker-scrub.js"):
+            req = httpx.Request("GET", url)
+            resp = httpx.Response(404, request=req)
+            raise httpx.HTTPStatusError("404", request=req, response=resp)
+        return _Resp('<html><head><script>{"currency":"EGP"}</script></head><body></body></html>')
+
+    monkeypatch.setattr(li, "_fetch", fake_fetch)
+    monkeypatch.setattr(li, "_playwright_fetch_html", lambda url: ("", {"error": "disabled"}))
+    monkeypatch.setattr(li, "_host_state", {})
+
+    scraped = li.scrape_product_page("https://shopjson.test/products/worker-scrub")
+    assert scraped.get("error") is None
+    assert scraped["scraped_name"] == "Worker Scrub"
+    assert scraped["scraped_description"] == "Durable scrub top"
+    assert scraped["brand"] == "Acme"
+    assert scraped["scraped_price"] == 32.5
+    assert scraped["currency"] == "EGP"
+    assert scraped["scraped_images"] == [
+        "https://cdn.shop.test/ws-a.jpg",
+        "https://cdn.shop.test/ws-b.jpg",
+    ]
+    assert "shopify.json" in scraped["extraction_source"]
+    assert calls == [
+        "https://shopjson.test/products/worker-scrub",
+        "https://shopjson.test/products/worker-scrub.json",
+    ]
