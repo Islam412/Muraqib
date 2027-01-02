@@ -298,14 +298,18 @@ def test_create_website_job_builds_synthetic_excel_and_metadata(tmp_db, tmp_path
     ws = wb.active
     rows = list(ws.iter_rows(values_only=True))
     wb.close()
-    assert rows[0] == ("SKU", "Product URL", "Name", "Price", "Currency", "Image", "Description")
+    assert rows[0] == (
+        "SKU", "Product URL", "Name", "Price", "Sale Price", "Currency",
+        "Quantity", "Stock Status", "Image", "Description",
+    )
     assert len(rows) == 3
     assert rows[1][1] == "https://shop.test/products/red-shoe"
     assert rows[1][2] == "Red Shoe"
     assert rows[1][3] == 25.0
-    assert rows[1][4] == "USD"
-    assert rows[1][5] == "https://cdn.shop.test/red.jpg"
-    assert rows[1][6] == "Comfy red shoe"
+    assert rows[1][4] is None
+    assert rows[1][5] == "USD"
+    assert rows[1][8] == "https://cdn.shop.test/red.jpg"
+    assert rows[1][9] == "Comfy red shoe"
     assert rows[2][1] == "https://shop.test/products/blue-hat"
 
 
@@ -795,14 +799,17 @@ def test_export_discovered_products_excel_and_endpoint(tmp_db, monkeypatch):
         rows = list(ws.iter_rows(values_only=True))
     finally:
         wb.close()
-    assert rows[0] == ("SKU", "Product URL", "Name", "Price", "Currency", "Image", "Description")
+    assert rows[0] == (
+        "SKU", "Product URL", "Name", "Price", "Sale Price", "Currency",
+        "Quantity", "Stock Status", "Image", "Description",
+    )
     assert len(rows) == 4  # header + 3 valid items (invalid URL skipped)
     assert rows[1][1] == "https://site.test/product/red-shoe"
     assert rows[1][2] == "Red Shoe"
     assert rows[1][3] == 25.0
-    assert rows[1][4] == "USD"
-    assert rows[1][5] == "https://site.test/img/red.jpg"
-    assert rows[1][6] == "Comfy"
+    assert rows[1][5] == "USD"
+    assert rows[1][8] == "https://site.test/img/red.jpg"
+    assert rows[1][9] == "Comfy"
     assert rows[1][0]
     assert rows[2][1] == "https://site.test/product/blue-hat"
     assert rows[3][0] == f"{rows[1][0]}-2"
@@ -1187,7 +1194,7 @@ def test_website_job_excel_keeps_all_images_and_read_link_rows_parses_them(
         rows = list(wb.active.iter_rows(values_only=True))
     finally:
         wb.close()
-    assert rows[1][5] == "https://cdn.shop.test/a.jpg\nhttps://cdn.shop.test/b.jpg"
+    assert rows[1][8] == "https://cdn.shop.test/a.jpg\nhttps://cdn.shop.test/b.jpg"
 
     parsed = li.read_link_rows(xlsx)
     item = parsed["items"][0]
@@ -1593,3 +1600,103 @@ def test_website_fallback_complete_discovery_skips_slow_page_fallbacks(
     assert res["extraction_source"] == "discovered_fallback"
     assert res["downloaded_images"][0]["url"] == "https://cdn.blocked.test/red.jpg"
     assert job["summary"]["failed_items_total"] == 0
+
+def test_discover_shopify_and_woo_expose_sale_stock_and_quantity(monkeypatch):
+    shop_products = {
+        "products": [{
+            "handle": "scrub-set",
+            "title": "Scrub Set",
+            "body_html": "<p>Comfy</p>",
+            "variants": [
+                {"price": "120.00", "compare_at_price": "150.00", "sku": "SS-1", "available": True,
+                 "inventory_management": "shopify", "inventory_quantity": 6},
+                {"price": "140.00", "compare_at_price": None, "sku": "SS-2", "available": True,
+                 "inventory_management": None},
+            ],
+            "images": [{"src": "https://cdn.shop.test/ss.jpg"}],
+        }]
+    }
+    woo_products = [{
+        "name": "Woo Shirt",
+        "permalink": "https://shop.test/product/woo-shirt/",
+        "prices": {"price": "8000", "regular_price": "10000", "sale_price": "8000",
+                   "currency_code": "EGP", "currency_minor_unit": 2},
+        "stock_status": "instock",
+        "stock_quantity": 3,
+        "images": [{"src": "https://cdn.shop.test/woo.jpg"}],
+    }]
+
+    def fake_json(url, timeout=None):
+        if "products.json" in url:
+            return shop_products if "page=1" in url else {"products": []}
+        if "wc/store" in url:
+            return woo_products if "page=1" in url else []
+        return []
+
+    monkeypatch.setattr(wi, "_http_json", fake_json)
+    shop, _ = wi._discover_shopify("https://shop.test/", "https://shop.test", 10, [])
+    assert len(shop) == 1
+    sp = shop[0]
+    assert sp["price"] == 150.0 and sp["sale_price"] == 120.0
+    assert sp["stock_status"] == "instock" and sp["quantity"] == 6
+    assert sp["currency"] is None
+
+    woo, _ = wi._discover_woocommerce("https://shop.test", 10, [])
+    assert len(woo) == 1
+    wp = woo[0]
+    assert wp["price"] == 100.0 and wp["sale_price"] == 80.0
+    assert wp["stock_status"] == "instock" and wp["quantity"] == 3
+    assert wp["currency"] == "EGP"
+
+
+def test_website_direct_mode_carries_sale_price_stock_and_quantity(tmp_db, tmp_path, monkeypatch):
+    from app import free_translate
+    from app import link_import as li
+    import app.main as main
+
+    jobs_dir = tmp_path / "jobs"
+    monkeypatch.setattr(li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(wi.li, "LINK_JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(li, "scrape_product_page", lambda url: (_ for _ in ()).throw(AssertionError("no scrape")))
+
+    def fake_download(urls, img_dir, sku):
+        img_dir.mkdir(parents=True, exist_ok=True)
+        p = img_dir / f"{sku}_1.jpg"
+        p.write_bytes(b"\xff\xd8\xff\xd9")
+        return [{"url": u, "path": str(p), "name": p.name} for u in urls]
+
+    monkeypatch.setattr(li, "download_images", fake_download)
+    monkeypatch.setattr(li, "_translate_name", lambda name: {"name_en": "English Name", "name_ar": "اسم المنتج"})
+    monkeypatch.setattr(free_translate, "translate_long_text", lambda text, src, dst: "English desc" if dst == "en" else "وصف عربي")
+    monkeypatch.setattr(li, "_ai_extract_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI called")))
+    monkeypatch.setattr(li, "_ai_extract_or_translate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AI called")))
+
+    created = wi.create_website_job(
+        "https://shop.test/",
+        products=[{
+            "url": "https://shop.test/products/scrub-set",
+            "name": "Scrub Set",
+            "description": "Comfy scrub set",
+            "price": 150.0,
+            "sale_price": 120.0,
+            "quantity": 6,
+            "stock_status": "instock",
+            "currency": "EGP",
+            "image": "https://cdn.shop.test/ss.jpg",
+        }],
+        platform="shopify",
+        discovered_only=True,
+        use_ai=False,
+    )
+    result = wi.run_website_job(created["job_id"])
+    assert result["status"] == "done" and result["ok"] == 1
+    res = li.get_link_job(created["job_id"])["rows"][0]["result"]
+    assert res["price"] == 150.0
+    assert res["sale_price"] == 120.0
+    assert res["page_price"] == 120.0
+    assert res["quantity"] == 6
+    assert res["stock_status"] == "instock"
+    rows_api = main.get_link_job_rows(created["job_id"], 0, 10)
+    assert rows_api["rows"][0]["sale_price"] == 120.0
+    assert rows_api["rows"][0]["quantity"] == 6
+    assert rows_api["rows"][0]["stock_status"] == "instock"

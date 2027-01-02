@@ -51,6 +51,111 @@ def test_html_price_reads_og_meta_microdata_jsonld_and_state_json():
     assert out["price"] == 123.0 and out["currency"] == "EGP" and out["source"] == "state_json"
 
 
+def test_html_price_extracts_original_price_stock_and_quantity():
+    from app import link_import as li
+
+    # JSON-LD: listPrice / sale price, availability and inventoryLevel.
+    ld = (
+        '<script type="application/ld+json">'
+        '{"@type":"Product","name":"Scrub","offers":[{"@type":"Offer","price":"120.00",'
+        '"priceCurrency":"EGP","priceSpecification":[{"@type":"UnitPriceSpecification",'
+        '"priceType":"https://schema.org/ListPrice","price":"150.00"},'
+        '{"@type":"UnitPriceSpecification","priceType":"https://schema.org/SalePrice","price":"120.00"}],'
+        '"availability":"https://schema.org/InStock","inventoryLevel":{"@type":"QuantitativeValue","value":7}}]}'
+        "</script>"
+    )
+    out = li._html_price(ld, "https://shop.test/p/1")
+    assert out["price"] == 120.0 and out["original_price"] == 150.0
+    assert out["stock_status"] == "instock" and out["quantity"] == 7
+
+    ld_oos = (
+        '<script type="application/ld+json">'
+        '{"@type":"Product","name":"Scrub","offers":{"@type":"Offer","price":"90","priceCurrency":"EGP",'
+        '"availability":"https://schema.org/OutOfStock"}}'
+        "</script>"
+    )
+    out = li._html_price(ld_oos, "https://shop.test/p/2")
+    assert out["price"] == 90.0 and out["original_price"] is None
+    assert out["stock_status"] == "outofstock"
+
+    # Meta tags: product:price is original, product:sale_price is effective.
+    meta = (
+        '<meta property="product:price:amount" content="150">'
+        '<meta property="product:sale_price:amount" content="120">'
+        '<meta property="product:price:currency" content="EGP">'
+        '<meta property="product:availability" content="in stock">'
+    )
+    out = li._html_price(meta, "https://shop.test/p/3")
+    assert out["price"] == 120.0 and out["original_price"] == 150.0
+    assert out["stock_status"] == "instock"
+
+    meta2 = (
+        '<meta property="og:price:amount" content="120">'
+        '<meta property="og:price:currency" content="EGP">'
+        '<meta property="og:price:original_price:amount" content="150">'
+        '<meta property="product:availability" content="out of stock">'
+    )
+    out = li._html_price(meta2, "https://shop.test/p/4")
+    assert out["price"] == 120.0 and out["original_price"] == 150.0
+    assert out["stock_status"] == "outofstock"
+
+    # Microdata availability.
+    micro = (
+        '<meta itemprop="price" content="450.5">'
+        '<meta itemprop="priceCurrency" content="SAR">'
+        '<link itemprop="availability" href="https://schema.org/OutOfStock">'
+    )
+    out = li._html_price(micro, "https://shop.test/p/5")
+    assert out["price"] == 450.5 and out["stock_status"] == "outofstock"
+
+    # State JSON: sale price + original compare-at + stock + quantity.
+    state = (
+        '<script id="__INITIAL_STATE__" type="application/json">'
+        '{"product":{"sku":"A1","product_name":"Thing","images":["https://cdn.test/a.jpg"],'
+        '"price":200.0,"sale_price":123.0,"compare_at_price":200.0,"currency":"EGP",'
+        '"stock_status":"in_stock","quantity":3}}'
+        "</script>"
+    )
+    out = li._html_price(state, "https://shop.test/p/6")
+    assert out["price"] == 123.0 and out["original_price"] == 200.0
+    assert out["stock_status"] == "instock" and out["quantity"] == 3
+
+
+def test_shopify_variants_extract_compare_at_stock_and_quantity():
+    from app import link_import as li
+
+    variants = [
+        {
+            "price": "120.00", "compare_at_price": "150.00", "available": False,
+            "inventory_management": "shopify", "inventory_quantity": 0,
+        },
+        {
+            "price": "130.00", "compare_at_price": "160.00", "available": True,
+            "inventory_management": "shopify", "inventory_quantity": 4,
+        },
+        {
+            "price": "140.00", "compare_at_price": None, "available": True,
+            "inventory_management": None, "inventory_quantity": 9,
+        },
+    ]
+    out = li._shopify_pricing_from_variants(variants, cents=False)
+    # Cheapest available variant is chosen (130), its compare-at is 160.
+    assert out["price"] == 130.0 and out["original_price"] == 160.0
+    assert out["stock_status"] == "instock" and out["quantity"] == 4
+
+    all_out = [
+        {"price": "50", "available": False, "inventory_management": "shopify", "inventory_quantity": 0},
+    ]
+    out = li._shopify_pricing_from_variants(all_out, cents=False)
+    assert out["price"] == 50.0 and out["original_price"] is None
+    assert out["stock_status"] == "outofstock" and out["quantity"] == 0
+
+    # Cents variant payload (.js endpoint) divides compare_at_price too.
+    cents = [{"price": 12000, "compare_at_price": 15000, "available": True}]
+    out = li._shopify_pricing_from_variants(cents, cents=True)
+    assert out["price"] == 120.0 and out["original_price"] == 150.0
+
+
 def test_meta_content_is_linear_on_large_html_with_missing_property():
     import time
 

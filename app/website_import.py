@@ -464,6 +464,9 @@ def _normalize_product_item(
     *,
     name: Any = None,
     price: Any = None,
+    sale_price: Any = None,
+    quantity: Any = None,
+    stock_status: Any = None,
     currency: Any = None,
     image: Any = None,
     images: Any = None,
@@ -485,11 +488,22 @@ def _normalize_product_item(
     all_images = li._clean_image_urls(raw_images, limit=li._max_images())
     img = all_images[0] if all_images else None
     desc = li._clean_text(description)
+    p = parse_price(price)
+    sp = parse_price(sale_price)
+    if p is not None and sp is not None and sp < p:
+        item_price, item_sale = p, sp
+    elif p is not None:
+        item_price, item_sale = p, None
+    else:
+        item_price, item_sale = sp, None
     return {
         "url": clean,
         "name": li._clean_text(name),
-        "price": parse_price(price),
+        "price": item_price,
+        "sale_price": item_sale,
         "currency": cur,
+        "quantity": li._normalize_quantity(quantity),
+        "stock_status": li._normalize_stock_status(stock_status),
         "image": img,
         "images": all_images,
         "description": desc,
@@ -575,11 +589,25 @@ def _discover_shopify(site_url: str, base: str, cap: int, warnings: list[str]) -
                 featured = v0.get("featured_image")
                 if isinstance(featured, dict) and featured.get("src"):
                     shop_images.append(featured.get("src"))
-                picked_price = li._shopify_price_from_variants(variants, cents=False)
+                pricing = li._shopify_pricing_from_variants(variants, cents=False)
+                picked_effective = pricing.get("price")
+                if picked_effective is None:
+                    picked_effective = li._shopify_raw_price(v0.get("price"), cents=False)
+                picked_original = pricing.get("original_price")
+                if picked_original is not None and picked_effective is not None and picked_original > picked_effective:
+                    item_price, item_sale = picked_original, picked_effective
+                else:
+                    item_price, item_sale = picked_effective, None
+                stock = pricing.get("stock_status")
+                if stock is None and isinstance(p.get("available"), bool):
+                    stock = li.STOCK_INSTOCK if p.get("available") else li.STOCK_OUTOFSTOCK
                 item = _normalize_product_item(
                     prod_url,
                     name=p.get("title"),
-                    price=picked_price if picked_price is not None else v0.get("price"),
+                    price=item_price,
+                    sale_price=item_sale,
+                    quantity=pricing.get("quantity"),
+                    stock_status=stock,
                     images=shop_images,
                     sku=v0.get("sku") or handle,
                     description=li._strip_html(p.get("body_html")),
@@ -633,10 +661,36 @@ def _discover_woocommerce(base: str, cap: int, warnings: list[str]) -> tuple[lis
             except Exception:
                 minor = 2
             cur = prices.get("currency_code") or prices.get("currency")
-            raw_price = prices.get("price") or prices.get("regular_price")
-            price = parse_price(raw_price)
-            if price is not None and minor > 0 and "." not in str(raw_price):
-                price = price / (10 ** minor)
+
+            def _woo_amount(raw: Any) -> float | None:
+                val = parse_price(raw)
+                if val is not None and minor > 0 and "." not in str(raw or ""):
+                    val = val / (10 ** minor)
+                return val
+
+            current = _woo_amount(prices.get("price"))
+            regular = _woo_amount(prices.get("regular_price"))
+            sale = _woo_amount(prices.get("sale_price"))
+            if regular is not None and current is not None and current < regular:
+                item_price, item_sale = regular, current
+            elif regular is not None and sale is not None and sale < regular:
+                item_price, item_sale = regular, sale
+            elif current is not None:
+                item_price, item_sale = current, None
+            elif regular is not None:
+                item_price, item_sale = regular, None
+            else:
+                item_price, item_sale = sale, None
+            stock = li._normalize_stock_status(it.get("stock_status"))
+            if stock is None and "is_in_stock" in it:
+                stock = li._normalize_stock_status(it.get("is_in_stock"))
+            if stock is None and isinstance(it.get("stock_availability"), dict):
+                cls = str(it["stock_availability"].get("class") or "").lower()
+                if "out" in cls or "sold" in cls:
+                    stock = li.STOCK_OUTOFSTOCK
+                elif "in" in cls:
+                    stock = li.STOCK_INSTOCK
+            woo_qty = li._normalize_quantity(it.get("stock_quantity"))
             images = it.get("images") or []
             woo_images: list[Any] = []
             if isinstance(images, list):
@@ -650,7 +704,10 @@ def _discover_woocommerce(base: str, cap: int, warnings: list[str]) -> tuple[lis
             item = _normalize_product_item(
                 link,
                 name=it.get("name"),
-                price=price,
+                price=item_price,
+                sale_price=item_sale,
+                quantity=woo_qty,
+                stock_status=stock,
                 currency=cur,
                 images=woo_images,
                 sku=it.get("sku") or it.get("id"),
@@ -997,6 +1054,9 @@ def _coerce_item(raw: Any, idx: int) -> dict[str, Any] | None:
         url,
         name=raw.get("name") or raw.get("title") or raw.get("source_name"),
         price=raw.get("price"),
+        sale_price=raw.get("sale_price"),
+        quantity=raw.get("quantity"),
+        stock_status=raw.get("stock_status"),
         currency=raw.get("currency"),
         image=raw.get("image") or raw.get("image_url"),
         images=raw.get("images"),
@@ -1011,7 +1071,10 @@ def _coerce_item(raw: Any, idx: int) -> dict[str, Any] | None:
 
 def _write_products_sheet(ws, items: list[dict[str, Any]]) -> int:
     ws.title = "Products"
-    ws.append(["SKU", "Product URL", "Name", "Price", "Currency", "Image", "Description"])
+    ws.append([
+        "SKU", "Product URL", "Name", "Price", "Sale Price", "Currency",
+        "Quantity", "Stock Status", "Image", "Description",
+    ])
     used: set[str] = set()
     count = 0
     for idx, item in enumerate(items, start=1):
@@ -1025,7 +1088,10 @@ def _write_products_sheet(ws, items: list[dict[str, Any]]) -> int:
             item.get("url"),
             item.get("name") or "",
             item.get("price") if item.get("price") is not None else "",
+            item.get("sale_price") if item.get("sale_price") is not None else "",
             item.get("currency") or "",
+            item.get("quantity") if item.get("quantity") is not None else "",
+            item.get("stock_status") or "",
             "\n".join(str(u) for u in img_list if u),
             item.get("description") or "",
         ])

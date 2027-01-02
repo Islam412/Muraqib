@@ -1149,7 +1149,7 @@ async function startLinkJob() {
     state.linkRowsOffset = 0;
     state.linkRowsLimit = 20;
     state.linkRowsTotal = 0;
-    const lrb = $("linkRowsBody"); if (lrb) lrb.innerHTML = `<tr><td colspan="14" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
+    const lrb = $("linkRowsBody"); if (lrb) lrb.innerHTML = `<tr><td colspan="17" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
     $("linkJobStatus").textContent = `Job #${data.job_id} queued`;
     const rowsLabel = (data.total_rows == null) ? '...' : data.total_rows;
     $("linkJobMeta").textContent = `Rows: ${rowsLabel} (limit=${data.limit ?? 'all'}, ai=${data.use_ai ? 'on' : 'off'})`;
@@ -1182,6 +1182,22 @@ function failureStageLabel(stage) {
     images: "failureImages",
   };
   return t(map[stage] || stage);
+}
+
+function stockStatusLabel(v) {
+  const s = String(v || "").trim().toLowerCase();
+  if (!s) return "";
+  if (s === "instock") return t("stockInstock") || "In stock";
+  if (s === "outofstock") return t("stockOutofstock") || "Out of stock";
+  return v;
+}
+
+function stockStatusCell(v) {
+  if (v == null || v === "") return '<span class="muted">-</span>';
+  const s = String(v).trim().toLowerCase();
+  const label = esc(stockStatusLabel(v));
+  const color = s === "instock" ? "#15803d" : (s === "outofstock" ? "#b91c1c" : "inherit");
+  return `<span style="color:${color};font-weight:600">${label}</span>`;
 }
 
 function renderRowFailures(r, running = state.linkRunning) {
@@ -1296,12 +1312,12 @@ async function loadLinkRows() {
     data = await res.json().catch(() => ({}));
   } catch (e) {
     const body = $("linkRowsBody");
-    if (body) body.innerHTML = `<tr><td colspan="14" class="empty">Failed to load rows (is server running?)</td></tr>`;
+    if (body) body.innerHTML = `<tr><td colspan="17" class="empty">Failed to load rows (is server running?)</td></tr>`;
     return;
   }
   if (!res.ok) {
     const body = $("linkRowsBody");
-    if (body) body.innerHTML = `<tr><td colspan="14" class="empty">${esc(data.detail || 'Failed to load rows')}</td></tr>`;
+    if (body) body.innerHTML = `<tr><td colspan="17" class="empty">${esc(data.detail || 'Failed to load rows')}</td></tr>`;
     return;
   }
   const allRows = data.rows || [];
@@ -1311,7 +1327,7 @@ async function loadLinkRows() {
   state.linkRowsTotal = total;
   const body = $("linkRowsBody");
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="14" class="empty">${esc(t("noData"))}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="17" class="empty">${esc(t("noData"))}</td></tr>`;
   } else {
     body.innerHTML = rows.map(r => {
       let imgUrl = r.image_url || '';
@@ -1344,7 +1360,10 @@ async function loadLinkRows() {
         <td title="${esc(r.marketing_desc_ar || '')}" style="max-width:260px;white-space:normal">${mDescAr || '<span class="muted">-</span>'}</td>
         <td title="${esc(r.marketing_desc_en || '')}" style="max-width:260px;white-space:normal">${mDescEn || '<span class="muted">-</span>'}</td>
         <td>${r.price != null ? esc(r.price) : '<span class="muted">-</span>'}</td>
+        <td>${r.sale_price != null ? esc(r.sale_price) : '<span class="muted">-</span>'}</td>
         <td>${r.page_price != null ? esc(r.page_price) : '<span class="muted">-</span>'}</td>
+        <td>${r.quantity != null ? esc(r.quantity) : '<span class="muted">-</span>'}</td>
+        <td>${stockStatusCell(r.stock_status)}</td>
         <td>${status}</td>
         <td style="min-width:150px">${failuresCell}</td>
       </tr>`;
@@ -1526,7 +1545,7 @@ function resetLinkJobView() {
   setLinkProcessProgress(0, "Processing: 0%");
   if ($("linkJobStatus")) $("linkJobStatus").textContent = "";
   if ($("linkJobMeta")) $("linkJobMeta").textContent = "";
-  if ($("linkRowsBody")) $("linkRowsBody").innerHTML = `<tr><td colspan="14" class="empty">${esc(t("noData"))}</td></tr>`;
+  if ($("linkRowsBody")) $("linkRowsBody").innerHTML = `<tr><td colspan="17" class="empty">${esc(t("noData"))}</td></tr>`;
   if ($("linkRowsMeta")) $("linkRowsMeta").textContent = "";
   if ($("linkPageInfo")) $("linkPageInfo").textContent = "";
 }
@@ -1549,7 +1568,7 @@ function resetWebJobView() {
   setWebProcessProgress(0, "Processing: 0%");
   if ($("webJobStatus")) $("webJobStatus").textContent = "";
   if ($("webJobMeta")) $("webJobMeta").textContent = "";
-  if ($("webRowsBody")) $("webRowsBody").innerHTML = `<tr><td colspan="11" class="empty">${esc(t("noData"))}</td></tr>`;
+  if ($("webRowsBody")) $("webRowsBody").innerHTML = `<tr><td colspan="14" class="empty">${esc(t("noData"))}</td></tr>`;
   if ($("webRowsMeta")) $("webRowsMeta").textContent = "";
   if ($("webPageInfo")) $("webPageInfo").textContent = "";
 }
@@ -1994,7 +2013,7 @@ function renderWebPreview() {
     warn.textContent = parts.join(" · ");
   }
   if (!products.length) {
-    body.innerHTML = `<tr><td colspan="5" class="empty">${esc(t("websiteNoProducts"))}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="8" class="empty">${esc(t("websiteNoProducts"))}</td></tr>`;
     updateWebSelectAllState();
     return;
   }
@@ -2006,11 +2025,16 @@ function renderWebPreview() {
     const url = String(p.url || "");
     const name = p.name || url;
     const price = p.price != null ? `${esc(p.price)} ${esc(p.currency || data.currency || "")}` : '<span class="muted">-</span>';
+    const salePrice = p.sale_price != null ? `${esc(p.sale_price)} ${esc(p.currency || data.currency || "")}` : '<span class="muted">-</span>';
+    const qty = p.quantity != null ? esc(p.quantity) : '<span class="muted">-</span>';
     return `<tr>
       <td><input type="checkbox" data-web-idx="${i}" ${checked} /></td>
       <td>${img}</td>
       <td style="max-width:320px;white-space:normal" title="${esc(name)}">${esc(name)}</td>
       <td style="white-space:nowrap">${price}</td>
+      <td style="white-space:nowrap">${salePrice}</td>
+      <td>${qty}</td>
+      <td>${stockStatusCell(p.stock_status)}</td>
       <td style="max-width:360px;white-space:normal"><a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a></td>
     </tr>`;
   }).join("");
@@ -2158,7 +2182,7 @@ async function startWebsiteJob() {
     state.webRowsTotal = 0;
     state._webRowsLastFetch = 0;
     const body = $("webRowsBody");
-    if (body) body.innerHTML = `<tr><td colspan="11" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
+    if (body) body.innerHTML = `<tr><td colspan="14" class="empty">${esc(t("loading") || "Loading...")}</td></tr>`;
     $("webJobStatus").textContent = `Job #${data.job_id} queued`;
     $("webJobMeta").textContent = `${t("websiteDiscoveredTotal")}: ${data.discovered_total ?? data.total_rows ?? "?"} | ${t("websitePlatform")}: ${data.platform || "-"} | ai=${useAi ? "on" : "off"} | ${t(useDiscovered ? "websiteModeDirect" : "websiteModeFallback")}`;
     setStatus(t("websiteStarted"));
@@ -2189,12 +2213,12 @@ async function loadWebRows() {
     data = await res.json().catch(() => ({}));
   } catch (e) {
     const body = $("webRowsBody");
-    if (body) body.innerHTML = `<tr><td colspan="11" class="empty">Failed to load rows (is server running?)</td></tr>`;
+    if (body) body.innerHTML = `<tr><td colspan="14" class="empty">Failed to load rows (is server running?)</td></tr>`;
     return;
   }
   if (!res.ok) {
     const body = $("webRowsBody");
-    if (body) body.innerHTML = `<tr><td colspan="11" class="empty">${esc(data.detail || "Failed to load rows")}</td></tr>`;
+    if (body) body.innerHTML = `<tr><td colspan="14" class="empty">${esc(data.detail || "Failed to load rows")}</td></tr>`;
     return;
   }
   const allRows = data.rows || [];
@@ -2204,7 +2228,7 @@ async function loadWebRows() {
   const body = $("webRowsBody");
   if (!body) return;
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="11" class="empty">${esc(t("noData"))}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="14" class="empty">${esc(t("noData"))}</td></tr>`;
   } else {
     body.innerHTML = rows.map((r) => {
       let imgUrl = r.image_url || "";
@@ -2236,7 +2260,10 @@ async function loadWebRows() {
         <td title="${esc(r.desc_ar || "")}" style="max-width:240px;white-space:normal">${descAr || '<span class="muted">-</span>'}</td>
         <td title="${esc(r.desc_en || "")}" style="max-width:240px;white-space:normal">${descEn || '<span class="muted">-</span>'}</td>
         <td>${r.price != null ? esc(r.price) : '<span class="muted">-</span>'}</td>
+        <td>${r.sale_price != null ? esc(r.sale_price) : '<span class="muted">-</span>'}</td>
         <td>${r.page_price != null ? esc(r.page_price) : '<span class="muted">-</span>'}</td>
+        <td>${r.quantity != null ? esc(r.quantity) : '<span class="muted">-</span>'}</td>
+        <td>${stockStatusCell(r.stock_status)}</td>
         <td>${status}</td>
         <td style="min-width:150px">${failuresCell}</td>
       </tr>`;

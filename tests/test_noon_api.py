@@ -542,6 +542,136 @@ def test_noon_html_reports_playwright_failure_without_caching(tmp_db, monkeypatc
     assert scraped2["scraped_price"] is None
 
 
+def test_finalize_sale_price_stock_quantity_and_excel_rows(tmp_db, tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+    import app.main as main
+
+    monkeypatch.setattr(li, "_job_dir", lambda job_id: tmp_path)
+    conn = tmp_db.get_conn()
+    job_id = tmp_db.link_job_create(conn, "links.xlsx", str(tmp_path / "links.xlsx"))
+
+    # Discounted page price: price = original, sale_price = effective, page_price = effective.
+    prep_discount = {
+        "ok": True, "row_index": 1, "sku": "SKU1",
+        "source_url": "https://shop.test/products/scrub",
+        "source_name": "Scrub", "source_price": 90.0,
+        "scraped": {
+            "url_type": "product_url", "domain": "shop.test",
+            "scraped_name": "Scrub", "scraped_price": 120.0,
+            "scraped_original_price": 150.0,
+            "scraped_stock_status": "instock", "scraped_quantity": 7,
+            "currency": "EGP", "extraction_source": "jsonld",
+        },
+        "scraped_images": [], "downloaded": [], "name_ar": "سكراب", "name_en": "Scrub",
+    }
+    res1, st1, _ = li._finalize_link_row(prep_discount, {})
+    assert st1 == "ok"
+    assert res1["price"] == 150.0
+    assert res1["sale_price"] == 120.0
+    assert res1["page_price"] == 120.0
+    assert res1["quantity"] == 7
+    assert res1["stock_status"] == "instock"
+
+    # No discount: price == page_price, sale_price empty; stock defaults to instock.
+    prep_plain = {
+        "ok": True, "row_index": 2, "sku": "SKU2",
+        "source_url": "https://shop.test/products/plain",
+        "source_name": "Plain", "source_price": 90.0,
+        "scraped": {
+            "url_type": "product_url", "domain": "shop.test",
+            "scraped_name": "Plain", "scraped_price": 80.0,
+            "currency": "EGP", "extraction_source": "jsonld",
+        },
+        "scraped_images": [], "downloaded": [], "name_ar": "عادي", "name_en": "Plain",
+    }
+    res2, st2, _ = li._finalize_link_row(prep_plain, {})
+    assert st2 == "ok"
+    assert res2["price"] == 80.0 and res2["page_price"] == 80.0
+    assert res2["sale_price"] is None
+    assert res2["quantity"] is None
+    assert res2["stock_status"] == "instock"
+
+    # No page price: fallback to sheet price/sale_price/quantity/stock.
+    prep_sheet = {
+        "ok": True, "row_index": 3, "sku": "SKU3",
+        "source_url": "https://shop.test/products/sheet",
+        "source_name": "Sheet", "source_price": 200.0,
+        "source_sale_price": 100.0, "source_quantity": 5,
+        "source_stock_status": "out_of_stock",
+        "scraped": {"url_type": "product_url", "domain": "shop.test",
+                    "scraped_name": "Sheet", "error": "fetch_failed:ReadTimeout"},
+        "scraped_images": [], "downloaded": [], "name_ar": "شيت", "name_en": "Sheet",
+    }
+    res3, st3, _ = li._finalize_link_row(prep_sheet, {})
+    assert st3 == "ok"
+    assert res3["price"] == 200.0 and res3["sale_price"] == 100.0
+    assert res3["page_price"] is None
+    assert res3["quantity"] == 5 and res3["stock_status"] == "outofstock"
+
+    # Failed row (no name/image): stock stays empty.
+    prep_err = {"ok": True, "row_index": 4, "sku": "SKU4", "source_url": "",
+                "scraped": {"error": "missing_url"}, "scraped_images": [], "downloaded": []}
+    res4, st4, _ = li._finalize_link_row(prep_err, {})
+    assert st4 == "error" and res4["stock_status"] is None
+
+    for res, st, ri, sku in [
+        (res1, st1, 1, "SKU1"), (res2, st2, 2, "SKU2"),
+        (res3, st3, 3, "SKU3"), (res4, st4, 4, "SKU4"),
+    ]:
+        tmp_db.link_row_upsert(conn, job_id, ri, sku, prep_discount["source_url"], None, res, st)
+    conn.commit()
+    conn.close()
+
+    out = li._write_outputs(job_id)
+    wb = load_workbook(out["xlsx"], read_only=True)
+    rows = list(wb["Results"].values)
+    headers = list(rows[0])
+    wb.close()
+    for col in ("price", "sale_price", "page_price", "quantity", "stock_status"):
+        assert col in headers
+    by_sku = {r[headers.index("sku")]: dict(zip(headers, r)) for r in rows[1:]}
+    assert by_sku["SKU1"]["price"] == 150.0
+    assert by_sku["SKU1"]["sale_price"] == 120.0
+    assert by_sku["SKU1"]["quantity"] == 7
+    assert by_sku["SKU1"]["stock_status"] == "instock"
+    assert by_sku["SKU2"]["sale_price"] in (None, "")
+    assert by_sku["SKU3"]["stock_status"] == "outofstock"
+
+    monkeypatch.setattr(main, "get_link_job", lambda jid: {"id": jid, "rows": [{
+        "row_index": 1, "sku": "SKU1", "source_url": "https://shop.test/products/scrub",
+        "status": "ok", "result": res1,
+    }]})
+    data = main.get_link_job_rows(job_id, 0, 10)
+    row = data["rows"][0]
+    assert row["sale_price"] == 120.0
+    assert row["quantity"] == 7
+    assert row["stock_status"] == "instock"
+
+
+def test_read_link_rows_detects_sale_quantity_and_stock_columns(tmp_path):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["SKU", "Product Name", "Price", "Sale Price", "Quantity", "Stock Status", "Product URL"])
+    ws.append(["A1", "Thing", 200, 150, 4, "out of stock", "https://shop.test/products/a"])
+    ws.append(["A2", "Other", 90, None, None, "in_stock", "https://shop.test/products/b"])
+    path = tmp_path / "sale.xlsx"
+    wb.save(path)
+
+    parsed = li.read_link_rows(path)
+    rows = parsed["items"]
+    assert len(rows) == 2
+    assert rows[0]["source_price"] == 200.0
+    assert rows[0]["source_sale_price"] == 150.0
+    assert rows[0]["source_quantity"] == 4
+    assert rows[0]["source_stock_status"] == "outofstock"
+    assert rows[1]["source_price"] == 90.0
+    assert rows[1]["source_sale_price"] is None
+    assert rows[1]["source_quantity"] is None
+    assert rows[1]["source_stock_status"] == "instock"
+
+
 def test_browser_fetch_can_be_disabled(monkeypatch):
     from app import browser_fetch as bf
 

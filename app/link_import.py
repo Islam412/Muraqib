@@ -433,21 +433,38 @@ def _detect_columns(headers: list[Any]) -> dict[str, int]:
     norm = [_norm_header(h) for h in headers]
     out: dict[str, int] = {}
 
-    def find(*keys: str) -> int | None:
+    def find(*keys: str, exclude: set[int] | None = None) -> int | None:
         for i, h in enumerate(norm):
+            if exclude and i in exclude:
+                continue
             if any(k in h for k in keys):
                 return i
         return None
 
+    sale_price = find(
+        "sale price", "sale_price", "sale-price", "special price",
+        "\u0633\u0639\u0631 \u0627\u0644\u062e\u0635\u0645", "\u0633\u0639\u0631 \u0627\u0644\u0639\u0631\u0636",
+        "\u0633\u0639\u0631 \u0628\u0639\u062f \u0627\u0644\u062e\u0635\u0645", "\u0627\u0644\u0633\u0639\u0631 \u0628\u0639\u062f \u0627\u0644\u062e\u0635\u0645",
+    )
+    exclude_sale = {sale_price} if sale_price is not None else set()
     sku = find("sku", "\u0643\u0648\u062f", "\u0631\u0645\u0632", "code")
     name = find("\u0627\u0633\u0645 \u0627\u0644\u0645\u0646\u062a\u062c", "product name", "name", "\u0627\u0633\u0645")
-    price = find("\u0627\u0644\u0633\u0639\u0631", "price")
+    price = find("\u0627\u0644\u0633\u0639\u0631", "price", exclude=exclude_sale)
     currency = find("currency", "\u0639\u0645\u0644\u0629", "\u0627\u0644\u0639\u0645\u0644\u0629")
     url = find("\u0631\u0627\u0628\u0637 \u0627\u0644\u0645\u0646\u062a\u062c", "product url", "product link", "url", "link", "\u0631\u0627\u0628\u0637")
     image = find("\u0627\u0644\u0635\u0648\u0631\u0629", "image", "img", "photo", "main image")
     description = find("\u0627\u0644\u0648\u0635\u0641", "description", "desc", "details")
+    quantity = find("quantity", "qty", "\u0627\u0644\u0643\u0645\u064a\u0629", "\u0643\u0645\u064a\u0629")
+    stock_status = find(
+        "stock status", "stock_status", "stock-status", "availability",
+        "\u062d\u0627\u0644\u0629 \u0627\u0644\u0645\u062e\u0632\u0648\u0646", "\u0627\u0644\u0645\u062e\u0632\u0648\u0646", "\u0627\u0644\u0625\u062a\u0627\u062d\u0629",
+    )
     used: set[int] = set()
-    for key, idx in [("sku", sku), ("name", name), ("price", price), ("currency", currency), ("url", url), ("image", image), ("description", description)]:
+    for key, idx in [
+        ("sku", sku), ("name", name), ("price", price), ("sale_price", sale_price),
+        ("currency", currency), ("url", url), ("image", image), ("description", description),
+        ("quantity", quantity), ("stock_status", stock_status),
+    ]:
         if idx is None or idx in used:
             continue
         out[key] = idx
@@ -517,6 +534,9 @@ def read_link_rows(excel_path: Path) -> dict[str, Any]:
             name = str(get("name") or "").strip() or None
             description = _clean_text(get("description"))
             price = parse_price(get("price"))
+            sale_price = parse_price(get("sale_price"))
+            quantity = _normalize_quantity(get("quantity"))
+            stock_status = _normalize_stock_status(get("stock_status"))
             cur_raw = str(get("currency") or "").strip().upper()
             source_currency = cur_raw if re.fullmatch(r"[A-Z]{3}", cur_raw) else None
             if not source_url and not image_url and not name and not description:
@@ -527,6 +547,9 @@ def read_link_rows(excel_path: Path) -> dict[str, Any]:
                 "source_name": name,
                 "source_description": description,
                 "source_price": price,
+                "source_sale_price": sale_price,
+                "source_quantity": quantity,
+                "source_stock_status": stock_status,
                 "source_currency": source_currency,
                 "has_currency_column": "currency" in columns,
                 "source_url": source_url,
@@ -772,6 +795,164 @@ def _looks_arabic(text: Any) -> bool:
     return bool(re.search(r"[\u0600-\u06FF]", s))
 
 
+STOCK_INSTOCK = "instock"
+STOCK_OUTOFSTOCK = "outofstock"
+_STATE_ORIGINAL_KEYS = (
+    "compare_at_price", "compareAtPrice", "compare_at", "compareAt",
+    "original_price", "originalPrice", "list_price", "listPrice",
+    "regular_price", "regularPrice", "msrp", "MSRP",
+    "strike_price", "strikePrice", "price_before_discount", "priceBeforeDiscount",
+    "old_price", "oldPrice", "before_price", "beforePrice",
+)
+_SALE_PRICE_KEYS = (
+    "sale_price", "salePrice", "selling_price", "sellingPrice",
+    "discount_price", "discountPrice", "final_price", "finalPrice",
+    "current_price", "currentPrice", "special_price", "specialPrice",
+)
+_QUANTITY_KEYS = (
+    "inventory_quantity", "inventoryQuantity", "stock_quantity", "stockQuantity",
+    "available_quantity", "availableQuantity", "inventory", "stock", "quantity", "qty",
+)
+
+
+def _normalize_stock_status(value: Any) -> str | None:
+    """Map page/API availability to the two catalog values instock/outofstock."""
+    if isinstance(value, bool):
+        return STOCK_INSTOCK if value else STOCK_OUTOFSTOCK
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    if any(
+        tok in s
+        for tok in (
+            "outofstock", "out_of_stock", "out of stock", "out-of-stock",
+            "soldout", "sold_out", "sold out", "sold-out", "discontinued",
+            "unavailable", "not available", "نفذ", "غير متوفر", "غير متاح", "مباع",
+        )
+    ):
+        return STOCK_OUTOFSTOCK
+    if any(
+        tok in s
+        for tok in (
+            "instock", "in_stock", "in stock", "in-stock", "limitedavailability",
+            "onlineonly", "instoreonly", "preorder", "pre_order", "pre-order",
+            "onbackorder", "on_backorder", "backorder", "available", "متوفر", "متاح",
+        )
+    ):
+        return STOCK_INSTOCK
+    return None
+
+
+def _normalize_quantity(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            f = float(value)
+        except Exception:
+            return None
+        if f < 0 or f != f:
+            return None
+        return int(f) if f.is_integer() else int(round(f))
+    s = str(value).strip()
+    if not s:
+        return None
+    m = re.search(r"-?\d+(?:\.\d+)?", s.replace(",", ""))
+    if not m:
+        return None
+    try:
+        f = float(m.group(0))
+    except ValueError:
+        return None
+    if f < 0:
+        return None
+    return int(f) if f.is_integer() else int(round(f))
+
+
+def _pick_original_price(effective: float | None, *candidates: Any) -> float | None:
+    vals = [parse_price(c) for c in candidates]
+    vals = [v for v in vals if v is not None]
+    if effective is not None:
+        vals = [v for v in vals if v > effective]
+    return max(vals) if vals else None
+
+
+def _discount_prices(effective: Any, original: Any = None) -> tuple[float | None, float | None, float | None]:
+    """Return ``(effective_price, original_price, sale_price)``.
+
+    ``effective`` is the price currently shown/charged on the page. When an
+    ``original`` (list/regular/compare-at) price is higher, the original price
+    is returned along with the discounted sale price; otherwise there is no
+    discount and ``sale_price`` is None.
+    """
+    eff = parse_price(effective)
+    orig = parse_price(original)
+    if eff is None and orig is not None:
+        return orig, None, None
+    if eff is None:
+        return None, None, None
+    if orig is not None and orig > eff:
+        return eff, orig, eff
+    return eff, None, None
+
+
+def _resolve_source_pricing(price: Any, sale_price: Any = None) -> tuple[float | None, float | None, float | None]:
+    """Resolve sheet/discovery ``price`` + optional ``sale_price`` columns.
+
+    Returns ``(effective, original, sale)``: when a lower sale price is given,
+    the regular price is the original and the sale price is the effective one.
+    """
+    p = parse_price(price)
+    s = parse_price(sale_price)
+    if p is not None and s is not None and s < p:
+        return s, p, s
+    eff = p if p is not None else s
+    return eff, None, None
+
+
+def _availability_from_dict(d: dict[str, Any]) -> str | None:
+    if not isinstance(d, dict):
+        return None
+    for k in ("availability", "stock_status", "stockStatus", "availability_status", "availabilityStatus"):
+        if k in d and d.get(k) is not None:
+            st = _normalize_stock_status(d.get(k))
+            if st:
+                return st
+    for k in ("in_stock", "inStock", "is_in_stock", "isInStock", "available"):
+        if k in d and isinstance(d.get(k), bool):
+            return STOCK_INSTOCK if d.get(k) else STOCK_OUTOFSTOCK
+    for k in ("out_of_stock", "outOfStock", "sold_out", "soldOut"):
+        if k in d and d.get(k) is True:
+            return STOCK_OUTOFSTOCK
+    return None
+
+
+def _quantity_from_dict(d: dict[str, Any]) -> int | None:
+    if not isinstance(d, dict):
+        return None
+    for k in _QUANTITY_KEYS:
+        if k in d and d.get(k) is not None:
+            q = _normalize_quantity(d.get(k))
+            if q is not None:
+                return q
+    return None
+
+
+def _inventory_level_qty(obj: Any) -> int | None:
+    if not isinstance(obj, dict):
+        return None
+    lvl = obj.get("inventoryLevel")
+    if isinstance(lvl, list):
+        lvl = lvl[0] if lvl else None
+    if isinstance(lvl, dict):
+        q = _normalize_quantity(lvl.get("value"))
+        if q is not None:
+            return q
+    return None
+
+
 def _jsonld_product(blocks: list[dict[str, Any]]) -> dict[str, Any]:
     for b in blocks:
         t = b.get("@type")
@@ -801,29 +982,74 @@ def _jsonld_product(blocks: list[dict[str, Any]]) -> dict[str, Any]:
         else:
             offer_list = []
         price = None
+        original_price = None
         currency = None
+        stock_status = None
+        quantity = None
+        list_types = ("listprice", "list price", "regularprice", "regular price", "msrp")
         for off in offer_list:
-            cand = off.get("price")
-            if cand is None:
-                cand = off.get("lowPrice")
-            if cand is None:
-                cand = off.get("highPrice")
             spec = off.get("priceSpecification")
-            if isinstance(spec, list):
-                spec = spec[0] if spec else None
-            if cand is None and isinstance(spec, dict):
-                cand = spec.get("price")
-            p = parse_price(cand)
+            specs = spec if isinstance(spec, list) else ([spec] if isinstance(spec, dict) else [])
+            spec_eff = None
+            spec_orig = None
+            for sp in specs:
+                if not isinstance(sp, dict):
+                    continue
+                sp_type = str(sp.get("priceType") or "").lower()
+                sp_price = parse_price(sp.get("price"))
+                if sp_price is None:
+                    continue
+                if any(tok in sp_type for tok in list_types):
+                    spec_orig = sp_price if spec_orig is None else max(spec_orig, sp_price)
+                else:
+                    if spec_eff is None:
+                        spec_eff = sp_price
+                        if not currency and sp.get("priceCurrency"):
+                            currency = sp.get("priceCurrency")
+            off_type = str(off.get("priceType") or "").lower()
+            price_is_list = any(tok in off_type for tok in list_types)
+            eff_candidates: list[Any] = []
+            orig_candidates: list[Any] = []
+            if price_is_list:
+                orig_candidates.append(off.get("price"))
+                eff_candidates.append(off.get("salePrice"))
+            else:
+                eff_candidates.append(off.get("price"))
+                if off.get("salePrice") is not None:
+                    eff_candidates.append(off.get("salePrice"))
+                orig_candidates.extend([
+                    off.get("listPrice"), off.get("regularPrice"), off.get("originalPrice"),
+                ])
+            eff_candidates.extend([off.get("lowPrice"), off.get("highPrice"), spec_eff])
+            if spec_orig is not None:
+                orig_candidates.append(spec_orig)
+            p = None
+            for cand in eff_candidates:
+                p = parse_price(cand)
+                if p is not None:
+                    break
             if p is not None:
                 price = p
-                currency = off.get("priceCurrency")
-                if not currency and isinstance(spec, dict):
-                    currency = spec.get("priceCurrency")
+                currency = off.get("priceCurrency") or currency
+                original_price = _pick_original_price(p, *orig_candidates)
+                stock_status = _availability_from_dict(off)
+                quantity = _inventory_level_qty(off)
                 break
         if price is None:
             price = parse_price(b.get("price"))
             if price is not None:
                 currency = b.get("priceCurrency")
+                original_price = _pick_original_price(price, b.get("listPrice"), b.get("regularPrice"))
+        if stock_status is None:
+            for off in offer_list:
+                st = _availability_from_dict(off)
+                if st:
+                    stock_status = st
+                    break
+        if stock_status is None:
+            stock_status = _availability_from_dict(b)
+        if quantity is None:
+            quantity = _inventory_level_qty(b)
         brand = b.get("brand")
         if isinstance(brand, dict):
             brand = brand.get("name")
@@ -832,8 +1058,11 @@ def _jsonld_product(blocks: list[dict[str, Any]]) -> dict[str, Any]:
             "description": _clean_text(b.get("description")),
             "images": [str(x).strip() for x in images if str(x).strip().startswith("http")][:5],
             "price": price,
+            "original_price": original_price,
             "currency": currency,
             "brand": _clean_text(brand),
+            "stock_status": stock_status,
+            "quantity": quantity,
         }
     return {}
 
@@ -858,7 +1087,16 @@ def _next_data_product(html: str) -> dict[str, Any]:
                 desc = cur.get("long_description") or cur.get("longDescription") or cur.get("description") or cur.get("short_description") or cur.get("feature_bullets")
                 if isinstance(desc, list):
                     desc = " ".join(str(x) for x in desc if x)
-                price = parse_price(cur.get("sale_price") or cur.get("salePrice") or cur.get("price") or cur.get("list_price") or cur.get("min_price"))
+                has_sale = cur.get("sale_price") is not None or cur.get("salePrice") is not None
+                sale_val = cur.get("sale_price") if cur.get("sale_price") is not None else cur.get("salePrice")
+                regular_val = cur.get("price") if cur.get("price") is not None else cur.get("list_price")
+                price = parse_price(sale_val if has_sale and parse_price(sale_val) is not None else (regular_val if regular_val is not None else cur.get("min_price")))
+                orig_candidates = [cur.get(k) for k in _STATE_ORIGINAL_KEYS]
+                if has_sale and regular_val is not None:
+                    orig_candidates.append(regular_val)
+                original_price = _pick_original_price(price, *orig_candidates)
+                stock_status = _availability_from_dict(cur)
+                quantity = _quantity_from_dict(cur)
                 imgs = cur.get("images") or cur.get("image") or cur.get("gallery") or cur.get("image_keys") or []
                 if isinstance(imgs, str):
                     imgs = [imgs]
@@ -885,7 +1123,10 @@ def _next_data_product(html: str) -> dict[str, Any]:
                         "description": _clean_text(desc),
                         "images": [x for x in flat if x.startswith("http")][:5],
                         "price": price,
+                        "original_price": original_price,
                         "brand": _clean_text(brand),
+                        "stock_status": stock_status,
+                        "quantity": quantity,
                     }
             for v in cur.values():
                 if isinstance(v, (dict, list)):
@@ -1053,55 +1294,207 @@ def _itemprop_value(html: str, prop: str) -> str | None:
     return None
 
 
+def _state_price_meta(blob: Any, effective: float | None) -> dict[str, Any]:
+    """Extract original/list price, stock and quantity tied to the accepted state price."""
+    meta: dict[str, Any] = {"original_price": None, "stock_status": None, "quantity": None}
+    if effective is None:
+        return meta
+    stack: list[Any] = [blob]
+    seen = 0
+    matching: list[dict[str, Any]] = []
+    ctx: list[dict[str, Any]] = []
+    stock_keys = (
+        "availability", "stock_status", "stockStatus", "in_stock", "inStock",
+        "is_in_stock", "isInStock", "out_of_stock", "outOfStock",
+    )
+    qty_keys = _QUANTITY_KEYS
+    while stack and seen < 12000:
+        cur = stack.pop()
+        seen += 1
+        if isinstance(cur, dict):
+            p_raw = next((cur[k] for k in _PRICE_KEYS if cur.get(k) is not None), None)
+            p = parse_price(p_raw)
+            if p is not None and abs(p - effective) < 0.005:
+                matching.append(cur)
+            elif any(k in cur for k in stock_keys + qty_keys) and any(
+                k in cur for k in ("name", "title", "sku", "product", "productName", "variants", "offers", "price")
+            ):
+                ctx.append(cur)
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+    orig: list[float] = []
+    for d in matching:
+        for k in _STATE_ORIGINAL_KEYS + ("price",):
+            v = parse_price(d.get(k))
+            if v is not None and v > effective:
+                orig.append(v)
+    if orig:
+        meta["original_price"] = max(orig)
+    for d in matching + ctx:
+        if meta["stock_status"] is None:
+            meta["stock_status"] = _availability_from_dict(d)
+        if meta["quantity"] is None:
+            meta["quantity"] = _quantity_from_dict(d)
+        if meta["stock_status"] is not None and meta["quantity"] is not None:
+            break
+    return meta
+
+
+def _microdata_availability(html: str) -> str | None:
+    if not html:
+        return None
+    for m in re.finditer(r"<([A-Za-z][A-Za-z0-9:-]*)\b([^>]*)>", html):
+        attrs = _html_tag_attrs(m.group(2))
+        if (attrs.get("itemprop") or "").strip().lower() != "availability":
+            continue
+        for key in ("content", "href"):
+            val = attrs.get(key)
+            if val:
+                st = _normalize_stock_status(unescape(val))
+                if st:
+                    return st
+        tag = m.group(1).lower()
+        if tag in ("meta", "link", "img", "input", "br", "hr", "source"):
+            continue
+        close = html.lower().find(f"</{tag}>", m.end())
+        if close != -1 and close - m.end() <= 200:
+            st = _normalize_stock_status(unescape(html[m.end():close]))
+            if st:
+                return st
+    return None
+
+
 def _html_price(html: str, url: str | None = None) -> dict[str, Any]:
     """Extract the main product price from HTML with currency/offer validation.
 
     Checks embedded page state (__NEXT_DATA__/__INITIAL_STATE__/etc., preferring
     ?o=<offer_code> and the page's currency), JSON-LD Product offers, OpenGraph
     price meta tags, schema.org microdata and finally visible page text. Returns
-    ``{"price": float|None, "currency": str|None, "source": str, "warning": str|None}``.
+    ``{"price": float|None, "currency": str|None, "source": str, "warning": str|None,
+    "original_price": float|None, "stock_status": str|None, "quantity": int|None}``.
+    ``price`` is the effective (selling/sale) price shown on the page; when a
+    higher list/regular price exists it is returned in ``original_price``.
     """
-    out: dict[str, Any] = {"price": None, "currency": None, "source": None, "warning": None}
+    out: dict[str, Any] = {
+        "price": None,
+        "currency": None,
+        "source": None,
+        "warning": None,
+        "original_price": None,
+        "stock_status": None,
+        "quantity": None,
+    }
     if not html:
         return out
     expected = _noon_url_currency(url) if (url and _is_noon_url(url)) else None
     wanted_offer = _wanted_offer_code(url or "")
 
-    def _accept(price: Any, currency: str | None, source: str) -> bool:
+    def _accept(
+        price: Any,
+        currency: str | None,
+        source: str,
+        *,
+        original: Any = None,
+        stock: Any = None,
+        quantity: Any = None,
+    ) -> bool:
         p = parse_price(price)
         if p is None or p <= 0:
             return False
         if expected and currency and currency != expected:
             out["warning"] = f"html_price_currency_mismatch:{currency}_vs_{expected}"
             return False
+        orig = parse_price(original)
         out.update({"price": p, "currency": currency or expected, "source": source, "warning": None})
+        out["original_price"] = orig if (orig is not None and orig > p) else None
+        out["stock_status"] = _normalize_stock_status(stock) if stock is not None else None
+        out["quantity"] = _normalize_quantity(quantity) if quantity is not None else None
         return True
 
     for kind, blob in _state_json_blobs(html):
         for rank, p, cur_currency in _state_price_candidates(blob, expected, wanted_offer):
             if rank >= 2 or not expected or (cur_currency and cur_currency == expected):
-                if _accept(p, cur_currency, kind):
+                meta = _state_price_meta(blob, p)
+                if _accept(
+                    p,
+                    cur_currency,
+                    kind,
+                    original=meta.get("original_price"),
+                    stock=meta.get("stock_status"),
+                    quantity=meta.get("quantity"),
+                ):
                     return out
 
     product = _jsonld_product(_extract_jsonld(html))
-    if product.get("price") is not None and _accept(product["price"], product.get("currency"), "jsonld"):
+    if product.get("price") is not None and _accept(
+        product["price"],
+        product.get("currency"),
+        "jsonld",
+        original=product.get("original_price"),
+        stock=product.get("stock_status"),
+        quantity=product.get("quantity"),
+    ):
         return out
 
-    meta_props = ("product:price:amount", "og:price:amount", "product:sale_price:amount", "og:price:price")
     meta_currency = (
         _meta_content(html, "product:price:currency")
         or _meta_content(html, "og:price:currency")
     )
-    for prop in meta_props:
-        meta_price = parse_price(_meta_content(html, prop))
-        if meta_price is not None and _accept(meta_price, meta_currency, "meta"):
+    prod_price = parse_price(_meta_content(html, "product:price:amount"))
+    og_price = parse_price(_meta_content(html, "og:price:amount"))
+    prod_sale = parse_price(_meta_content(html, "product:sale_price:amount"))
+    og_sale = parse_price(_meta_content(html, "og:price:sale_price:amount"))
+    meta_effective: float | None = None
+    meta_original: float | None = None
+    if prod_price is not None:
+        if prod_sale is not None and prod_sale < prod_price:
+            meta_effective, meta_original = prod_sale, prod_price
+        else:
+            meta_effective = prod_price
+    elif og_price is not None:
+        if og_sale is not None and og_sale < og_price:
+            meta_effective, meta_original = og_sale, og_price
+        else:
+            meta_effective = og_price
+    elif prod_sale is not None:
+        meta_effective = prod_sale
+    elif og_sale is not None:
+        meta_effective = og_sale
+    elif parse_price(_meta_content(html, "og:price:price")) is not None:
+        meta_effective = parse_price(_meta_content(html, "og:price:price"))
+    if meta_effective is not None:
+        if meta_original is None:
+            meta_original = _pick_original_price(
+                meta_effective,
+                _meta_content(html, "product:original_price:amount"),
+                _meta_content(html, "og:price:original_price:amount"),
+                _meta_content(html, "product:list_price:amount"),
+                _meta_content(html, "og:price:list_price:amount"),
+                _meta_content(html, "product:compare_at_price:amount"),
+                _meta_content(html, "og:price:compare_at_price:amount"),
+                _meta_content(html, "product:regular_price:amount"),
+            )
+        meta_stock = None
+        for prop in ("product:availability", "og:availability", "product:stock_status", "og:stock_status"):
+            val = _meta_content(html, prop)
+            if val:
+                st = _normalize_stock_status(val)
+                if st:
+                    meta_stock = st
+                    break
+        if _accept(meta_effective, meta_currency, "meta", original=meta_original, stock=meta_stock):
             return out
 
     micro_price = parse_price(_itemprop_value(html, "price"))
     if micro_price is not None:
         micro_currency = _itemprop_value(html, "priceCurrency") or ""
         micro_currency = micro_currency.strip().upper() if re.fullmatch(r"[A-Za-z]{3}", micro_currency.strip()) else None
-        if _accept(micro_price, micro_currency, "microdata"):
+        if _accept(micro_price, micro_currency, "microdata", stock=_microdata_availability(html)):
             return out
 
     text_price, text_currency = _text_page_price(html)
@@ -1296,23 +1689,52 @@ def _shopify_raw_price(raw: Any, *, cents: bool = False) -> float | None:
 
 def _shopify_price_from_variants(variants: Any, *, cents: bool = False) -> float | None:
     """Pick the cheapest available variant price (fallback: cheapest any variant)."""
+    return _shopify_pricing_from_variants(variants, cents=cents).get("price")
+
+
+def _shopify_pricing_from_variants(variants: Any, *, cents: bool = False) -> dict[str, Any]:
+    """Return effective price, compare-at original price, stock and tracked quantity."""
+    out: dict[str, Any] = {"price": None, "original_price": None, "stock_status": None, "quantity": None}
     if not isinstance(variants, list):
-        return None
-    priced: list[tuple[bool, float]] = []
+        return out
+    priced: list[tuple[bool, float, float | None, dict[str, Any]]] = []
+    avail_flags: list[bool] = []
     for v in variants:
         if not isinstance(v, dict):
             continue
         price = _shopify_raw_price(v.get("price"), cents=cents)
+        raw_compare = v.get("compare_at_price")
+        compare = _shopify_raw_price(raw_compare, cents=cents) if raw_compare not in (None, "") else None
+        avail = v.get("available")
+        if isinstance(avail, bool):
+            avail_flags.append(avail)
         if price is None:
             continue
-        avail = v.get("available")
-        priced.append((True if avail is True else False, price))
+        priced.append((avail is True, price, compare, v))
+    if avail_flags:
+        out["stock_status"] = STOCK_INSTOCK if any(avail_flags) else STOCK_OUTOFSTOCK
+    qty_total = 0
+    tracked = 0
+    for _, _, _, v in priced:
+        mgmt = v.get("inventory_management")
+        if not (mgmt is True or (isinstance(mgmt, str) and mgmt.strip())):
+            continue
+        q = _normalize_quantity(v.get("inventory_quantity"))
+        if q is None:
+            continue
+        tracked += 1
+        qty_total += q
+    if tracked:
+        out["quantity"] = qty_total
     if not priced:
-        return None
-    available = [price for avail, price in priced if avail]
-    if available:
-        return min(available)
-    return min(price for _, price in priced)
+        return out
+    available = [x for x in priced if x[0]]
+    chosen = min(available or priced, key=lambda x: x[1])
+    eff, compare = chosen[1], chosen[2]
+    out["price"] = eff
+    if compare is not None and compare > eff:
+        out["original_price"] = compare
+    return out
 
 
 def _shopify_product_fields_from_payload(data: Any, *, cents: bool = False) -> dict[str, Any]:
@@ -1346,9 +1768,13 @@ def _shopify_product_fields_from_payload(data: Any, *, cents: bool = False) -> d
         if src.startswith(("http://", "https://")):
             images.append(src)
     variants = prod.get("variants") if isinstance(prod.get("variants"), list) else []
-    price = _shopify_price_from_variants(variants, cents=cents)
+    pricing = _shopify_pricing_from_variants(variants, cents=cents)
+    price = pricing.get("price")
     if price is None and prod.get("price") is not None:
         price = _shopify_raw_price(prod.get("price"), cents=cents)
+    stock = pricing.get("stock_status")
+    if stock is None and isinstance(prod.get("available"), bool):
+        stock = STOCK_INSTOCK if prod["available"] else STOCK_OUTOFSTOCK
     sku = None
     for v in variants:
         if isinstance(v, dict) and v.get("sku"):
@@ -1359,6 +1785,9 @@ def _shopify_product_fields_from_payload(data: Any, *, cents: bool = False) -> d
         "scraped_description": desc,
         "scraped_images": _clean_image_urls(images, limit=_max_images()),
         "scraped_price": price,
+        "scraped_original_price": pricing.get("original_price"),
+        "scraped_stock_status": stock,
+        "scraped_quantity": pricing.get("quantity"),
         "brand": _clean_text(prod.get("vendor")) or None,
         "sku": sku,
     }
@@ -1456,11 +1885,22 @@ def _html_page_fields(html: str, url: str) -> dict[str, Any]:
         images = [og_img] + [i for i in images if i != og_img]
     uniq = _clean_image_urls(images, limit=_max_images())
     hp = _html_price(html, url)
+    effective = hp.get("price")
+    original = hp.get("original_price") or _pick_original_price(
+        effective, product.get("original_price"), nd.get("original_price")
+    )
+    stock = hp.get("stock_status") or product.get("stock_status") or nd.get("stock_status") or _microdata_availability(html)
+    quantity = hp.get("quantity")
+    if quantity is None:
+        quantity = product.get("quantity") if product.get("quantity") is not None else nd.get("quantity")
     return {
         "scraped_name": _clean_text(name),
         "scraped_description": _clean_text(desc),
         "scraped_images": uniq,
-        "scraped_price": hp.get("price"),
+        "scraped_price": effective,
+        "scraped_original_price": original,
+        "scraped_stock_status": stock,
+        "scraped_quantity": quantity,
         "currency": hp.get("currency"),
         "brand": _clean_text(product.get("brand") or nd.get("brand")),
         "price_warning": hp.get("warning"),
@@ -1532,11 +1972,21 @@ def scrape_product_page(url: str) -> dict[str, Any]:
     noon = _scrape_noon_api(url)
     if noon or noon_html:
         fields = _html_page_fields(noon_html, url) if noon_html else {}
+        noon_qty = (noon_price or {}).get("quantity")
+        if noon_qty is None:
+            noon_qty = fields.get("scraped_quantity")
         result.update({
             "scraped_name": fields.get("scraped_name") or (noon or {}).get("name"),
             "scraped_description": fields.get("scraped_description") or (noon or {}).get("description"),
             "scraped_images": fields.get("scraped_images") or (noon or {}).get("images") or [],
             "scraped_price": (noon_price or {}).get("price"),
+            "scraped_original_price": _pick_original_price(
+                (noon_price or {}).get("price"),
+                (noon_price or {}).get("original_price"),
+                fields.get("scraped_original_price"),
+            ),
+            "scraped_stock_status": (noon_price or {}).get("stock_status") or fields.get("scraped_stock_status"),
+            "scraped_quantity": noon_qty,
             "currency": (noon_price or {}).get("currency"),
             "brand": fields.get("brand") or (noon or {}).get("brand"),
             "product_id": (noon or {}).get("product_id") or result.get("product_id"),
@@ -1617,9 +2067,20 @@ def scrape_product_page(url: str) -> dict[str, Any]:
                 fields["brand"] = sj["brand"]
             if fields.get("scraped_price") is None and sj.get("scraped_price") is not None:
                 fields["scraped_price"] = sj["scraped_price"]
+                if sj.get("scraped_original_price") is not None:
+                    fields["scraped_original_price"] = sj["scraped_original_price"]
                 cur = _dominant_currency(html) or fields.get("currency") or sj.get("currency")
                 if cur:
                     fields["currency"] = cur
+            elif not fields.get("scraped_original_price") and sj.get("scraped_original_price"):
+                sjp = parse_price(sj.get("scraped_price"))
+                fp = parse_price(fields.get("scraped_price"))
+                if sjp is not None and fp is not None and abs(sjp - fp) < 0.005:
+                    fields["scraped_original_price"] = sj["scraped_original_price"]
+            if not fields.get("scraped_stock_status") and sj.get("scraped_stock_status"):
+                fields["scraped_stock_status"] = sj["scraped_stock_status"]
+            if fields.get("scraped_quantity") is None and sj.get("scraped_quantity") is not None:
+                fields["scraped_quantity"] = sj["scraped_quantity"]
             sj_src = str(sj.get("extraction_source") or "").strip()
             if sj_src:
                 source = (source + "+" + sj_src) if source else sj_src
@@ -1637,10 +2098,17 @@ def scrape_product_page(url: str) -> dict[str, Any]:
             if pw_fields.get("scraped_price") is not None:
                 fields["scraped_price"] = pw_fields["scraped_price"]
                 fields["currency"] = pw_fields.get("currency") or fields.get("currency")
+                if pw_fields.get("scraped_original_price") is not None:
+                    fields["scraped_original_price"] = pw_fields["scraped_original_price"]
                 warning = None
                 source = (source + "+playwright") if source else "playwright"
             elif pw_warning and not warning:
                 warning = pw_warning
+            elif pw_fields.get("scraped_original_price") and not fields.get("scraped_original_price"):
+                po = parse_price(pw_fields.get("scraped_original_price"))
+                fe = parse_price(fields.get("scraped_price"))
+                if po is not None and fe is not None and po > fe:
+                    fields["scraped_original_price"] = po
             for k in ("scraped_name", "scraped_description", "brand"):
                 if not fields.get(k) and pw_fields.get(k):
                     fields[k] = pw_fields[k]
@@ -1648,6 +2116,10 @@ def scrape_product_page(url: str) -> dict[str, Any]:
                 fields["scraped_images"] = list(pw_fields["scraped_images"])
             if not fields.get("currency") and pw_fields.get("currency"):
                 fields["currency"] = pw_fields.get("currency")
+            if not fields.get("scraped_stock_status") and pw_fields.get("scraped_stock_status"):
+                fields["scraped_stock_status"] = pw_fields["scraped_stock_status"]
+            if fields.get("scraped_quantity") is None and pw_fields.get("scraped_quantity") is not None:
+                fields["scraped_quantity"] = pw_fields["scraped_quantity"]
         else:
             pw_err = str((pw_info or {}).get("error") or "")
             if pw_err and pw_err != "disabled":
@@ -2248,7 +2720,7 @@ def _write_outputs(job_id: int) -> dict[str, str]:
         "row_index", "sku", "source_url", "url_type", "domain", "product_id", "source_name", "source_price",
         "scraped_name", "scraped_description", "name_ar", "name_en", "desc_ar", "desc_en",
         "marketing_name_ar", "marketing_name_en", "marketing_desc_ar", "marketing_desc_en",
-        "price", "page_price", "currency", "brand",
+        "price", "sale_price", "page_price", "quantity", "stock_status", "currency", "brand",
         "image_urls", "downloaded_images", "extraction_source", "ai_provider", "confidence", "status", "error_reason", "duration_ms", "notes",
     ]
     ws.append(headers)
@@ -2263,7 +2735,7 @@ def _write_outputs(job_id: int) -> dict[str, str]:
             res.get("scraped_name"), res.get("scraped_description"),
             res.get("name_ar"), res.get("name_en"), res.get("desc_ar"), res.get("desc_en"),
             res.get("marketing_name_ar"), res.get("marketing_name_en"), res.get("marketing_desc_ar"), res.get("marketing_desc_en"),
-            res.get("price"), res.get("page_price"), res.get("currency"), res.get("brand"),
+            res.get("price"), res.get("sale_price"), res.get("page_price"), res.get("quantity"), res.get("stock_status"), res.get("currency"), res.get("brand"),
             img_urls, img_paths, res.get("extraction_source"), res.get("ai_provider"), res.get("confidence"),
             r.get("status"), r.get("error"), res.get("duration_ms"), res.get("notes"),
         ])
@@ -2641,6 +3113,9 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
         disc_name = _clean_text(row.get("source_name")) or None
         disc_desc = _clean_text(row.get("source_description")) or None
         disc_price = row.get("source_price")
+        disc_effective, disc_original, _disc_sale = _resolve_source_pricing(disc_price, row.get("source_sale_price"))
+        disc_stock = _normalize_stock_status(row.get("source_stock_status"))
+        disc_qty = _normalize_quantity(row.get("source_quantity"))
         disc_currency = row.get("source_currency")
         # All valid images (newline-separated in the Excel Image cell or list field).
         image_urls = _clean_image_urls(
@@ -2667,7 +3142,10 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                 "scraped_name": disc_name,
                 "scraped_description": disc_desc,
                 "scraped_images": list(image_urls),
-                "scraped_price": disc_price,
+                "scraped_price": disc_effective,
+                "scraped_original_price": disc_original,
+                "scraped_stock_status": disc_stock,
+                "scraped_quantity": disc_qty,
                 "currency": disc_currency,
                 "extraction_source": "discovered",
             }
@@ -2692,8 +3170,22 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                     if not scraped.get("scraped_images") and page.get("scraped_images"):
                         scraped["scraped_images"] = _clean_image_urls(page["scraped_images"])
                         used_page = True
-                    if disc_price is None and page.get("scraped_price") is not None:
+                    if scraped.get("scraped_price") is None and page.get("scraped_price") is not None:
                         scraped["scraped_price"] = page["scraped_price"]
+                        if page.get("scraped_original_price") is not None:
+                            scraped["scraped_original_price"] = page["scraped_original_price"]
+                        used_page = True
+                    if scraped.get("scraped_original_price") is None and page.get("scraped_original_price") is not None:
+                        po = parse_price(page.get("scraped_original_price"))
+                        pe = parse_price(scraped.get("scraped_price"))
+                        if po is not None and pe is not None and po > pe:
+                            scraped["scraped_original_price"] = po
+                            used_page = True
+                    if not scraped.get("scraped_stock_status") and page.get("scraped_stock_status"):
+                        scraped["scraped_stock_status"] = page["scraped_stock_status"]
+                        used_page = True
+                    if scraped.get("scraped_quantity") is None and page.get("scraped_quantity") is not None:
+                        scraped["scraped_quantity"] = page["scraped_quantity"]
                         used_page = True
                     if not scraped.get("currency") and page.get("currency"):
                         scraped["currency"] = page["currency"]
@@ -2726,6 +3218,8 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                 "domain": _domain(source_url or image_url or ""),
                 "product_id": _product_id_from_url(source_url or ""),
                 "scraped_images": list(image_urls),
+                "scraped_stock_status": disc_stock,
+                "scraped_quantity": disc_qty,
                 "extraction_source": "source_row",
             }
             if mode == "fallback":
@@ -2739,11 +3233,21 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                 noon = _scrape_noon_api(source_url)
                 html, page_price = _noon_html_page(source_url)
                 fields = _html_page_fields(html, source_url) if html else {}
+                noon_qty = (page_price or {}).get("quantity")
+                if noon_qty is None:
+                    noon_qty = fields.get("scraped_quantity")
                 scraped.update({
                     "scraped_name": fields.get("scraped_name") or (noon or {}).get("name"),
                     "scraped_description": fields.get("scraped_description") or (noon or {}).get("description"),
                     "scraped_images": fields.get("scraped_images") or (noon or {}).get("images") or scraped["scraped_images"],
                     "scraped_price": (page_price or {}).get("price"),
+                    "scraped_original_price": _pick_original_price(
+                        (page_price or {}).get("price"),
+                        (page_price or {}).get("original_price"),
+                        fields.get("scraped_original_price"),
+                    ) or scraped.get("scraped_original_price"),
+                    "scraped_stock_status": (page_price or {}).get("stock_status") or fields.get("scraped_stock_status") or scraped.get("scraped_stock_status"),
+                    "scraped_quantity": noon_qty if noon_qty is not None else scraped.get("scraped_quantity"),
                     "currency": (page_price or {}).get("currency"),
                     "brand": fields.get("brand") or (noon or {}).get("brand"),
                     "product_id": (noon or {}).get("product_id") or scraped.get("product_id"),
@@ -2771,7 +3275,10 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                     "scraped_name": disc_name,
                     "scraped_description": disc_desc,
                     "scraped_images": list(image_urls),
-                    "scraped_price": disc_price,
+                    "scraped_price": disc_effective,
+                    "scraped_original_price": disc_original,
+                    "scraped_stock_status": disc_stock,
+                    "scraped_quantity": disc_qty,
                     "currency": disc_currency,
                     "extraction_source": "discovered_fallback",
                 }
@@ -2793,7 +3300,10 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
                         "scraped_name": disc_name,
                         "scraped_description": disc_desc,
                         "scraped_images": list(image_urls),
-                        "scraped_price": disc_price,
+                        "scraped_price": disc_effective,
+                        "scraped_original_price": disc_original,
+                        "scraped_stock_status": disc_stock,
+                        "scraped_quantity": disc_qty,
                         "currency": disc_currency,
                         "extraction_source": "discovered_fallback",
                     }
@@ -2888,6 +3398,9 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
             "image_url": image_url,
             "source_name": row.get("source_name"),
             "source_price": row.get("source_price"),
+            "source_sale_price": row.get("source_sale_price"),
+            "source_quantity": row.get("source_quantity"),
+            "source_stock_status": row.get("source_stock_status"),
             "source_currency": row.get("source_currency"),
             "has_currency_column": bool(row.get("has_currency_column")),
             "scraped": scraped,
@@ -2913,6 +3426,9 @@ def _prepare_link_row(job_dir: Path, row: dict[str, Any], use_ai: bool, website_
             "image_url": image_url,
             "source_name": row.get("source_name"),
             "source_price": row.get("source_price"),
+            "source_sale_price": row.get("source_sale_price"),
+            "source_quantity": row.get("source_quantity"),
+            "source_stock_status": row.get("source_stock_status"),
             "source_currency": row.get("source_currency"),
             "has_currency_column": bool(row.get("has_currency_column")),
             "scraped": {},
@@ -2985,12 +3501,40 @@ def _finalize_link_row(prep: dict[str, Any], ai_out: dict[str, Any] | None) -> t
 
     # Prefer the actual price on the product page (Noon API / JSON-LD / meta)
     # over the input sheet's price, which may be outdated or wrong.
-    page_price = scraped.get("scraped_price")
-    price = page_price if page_price is not None else prep.get("source_price")
+    # ``price`` is the original/regular price when the page shows a discount;
+    # ``sale_price`` is the discounted selling price (empty when no discount);
+    # ``page_price`` is the effective selling price seen on the page.
+    effective = parse_price(scraped.get("scraped_price"))
+    original = parse_price(scraped.get("scraped_original_price"))
+    page_price = effective
+    sale_price = None
+    if effective is not None:
+        if original is not None and original > effective:
+            price = original
+            sale_price = effective
+        else:
+            price = effective
+    else:
+        source_price = parse_price(prep.get("source_price"))
+        source_sale = parse_price(prep.get("source_sale_price"))
+        if source_price is not None and source_sale is not None and source_sale < source_price:
+            price = source_price
+            sale_price = source_sale
+        elif source_price is not None:
+            price = source_price
+        elif source_sale is not None:
+            price = source_sale
+        else:
+            price = None
     currency = scraped.get("currency") or prep.get("source_currency")
     if currency is None and price is not None and not prep.get("has_currency_column"):
         currency = "EGP"
     brand = scraped.get("brand") or ai_out.get("brand_guess")
+    quantity = scraped.get("scraped_quantity")
+    if quantity is None:
+        quantity = prep.get("source_quantity")
+    quantity = _normalize_quantity(quantity)
+    stock_status = _normalize_stock_status(scraped.get("scraped_stock_status")) or _normalize_stock_status(prep.get("source_stock_status"))
 
     status = "ok"
     error = None
@@ -3000,6 +3544,8 @@ def _finalize_link_row(prep: dict[str, Any], ai_out: dict[str, Any] | None) -> t
     elif scraped.get("error") and not (name_ar or name_en):
         status = "partial_error"
         error = scraped.get("error")
+    if stock_status is None and status == "ok":
+        stock_status = STOCK_INSTOCK
 
     result = {
         "row_index": prep.get("row_index"),
@@ -3023,7 +3569,10 @@ def _finalize_link_row(prep: dict[str, Any], ai_out: dict[str, Any] | None) -> t
         "marketing_desc_ar": marketing_desc_ar,
         "marketing_desc_en": marketing_desc_en,
         "price": price,
+        "sale_price": sale_price,
         "page_price": page_price,
+        "quantity": quantity,
+        "stock_status": stock_status,
         "currency": currency,
         "brand": brand,
         "downloaded_images": downloaded,
@@ -4033,9 +4582,23 @@ def retry_link_job(
                 except Exception as e:
                     scraped_new = {"error": f"fetch_failed:{type(e).__name__}", "source_url": source_url}
                 if scraped_new.get("scraped_price") is not None:
-                    cur["page_price"] = scraped_new.get("scraped_price")
-                    cur["price"] = scraped_new.get("scraped_price")
+                    eff_new = parse_price(scraped_new.get("scraped_price"))
+                    orig_new = parse_price(scraped_new.get("scraped_original_price"))
+                    cur["page_price"] = eff_new
+                    if eff_new is not None and orig_new is not None and orig_new > eff_new:
+                        cur["price"] = orig_new
+                        cur["sale_price"] = eff_new
+                    else:
+                        cur["price"] = eff_new
+                        cur["sale_price"] = None
                     cur["currency"] = scraped_new.get("currency") or cur.get("currency")
+                new_stock = _normalize_stock_status(scraped_new.get("scraped_stock_status"))
+                if new_stock:
+                    cur["stock_status"] = new_stock
+                elif scraped_new.get("scraped_price") is not None and not cur.get("stock_status"):
+                    cur["stock_status"] = STOCK_INSTOCK
+                if scraped_new.get("scraped_quantity") is not None:
+                    cur["quantity"] = _normalize_quantity(scraped_new.get("scraped_quantity"))
                 # Fill missing scraped text only (never overwrite good data).
                 if not str(cur.get("scraped_name") or "").strip() and scraped_new.get("scraped_name"):
                     cur["scraped_name"] = scraped_new.get("scraped_name")
